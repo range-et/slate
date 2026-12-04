@@ -767,13 +767,16 @@ export class HarnessPanel implements vscode.Disposable {
     private packet(unitId: string, options?: ForgeOptions): GenerationPacket {
         if (!this.snapshot) throw new Error('The graph is not indexed yet.');
         const settings = this.generationSettings();
+        const effectiveOptions = options?.forge && options.inputBudgetTokens === undefined && settings.inputBudgetTokens !== undefined
+            ? { ...options, inputBudgetTokens: settings.inputBudgetTokens }
+            : options;
         return buildGenerationPacket(
             this.snapshot,
             this.sources,
             unitId,
             settings.contextWindowTokens,
             settings.outputTokens,
-            options,
+            effectiveOptions,
         );
     }
 

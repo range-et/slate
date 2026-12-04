@@ -1,3 +1,6 @@
+import { parser } from '@lezer/python';
+import type { SyntaxNode } from '@lezer/common';
+
 import { assertSafeFlowId, branchOutputsMatch, compileValueToPython, flowSignature, MAIN_FLOW, outputPorts, parseEndpoint, regionPorts, repeatStatePortNames, unitSignature, validateFlowValueForPython, type CallableSignature, type RegionPorts } from '../flow';
 import type { FlowRegion, SlateFlow } from '../harness_protocol';
 import { isSlateGeneratedContent, normalizeCompileOutputPath, normalizeExistingFiles } from '../language_types';
@@ -56,17 +59,485 @@ function comment(label: string, text: string): string[] {
 }
 
 /** `lib:<path>:<name>` → `from <module> import <name>` (the library root must be importable). */
-export function libraryImport(target: string): string | null {
+export function libraryImport(target: string, outDir?: string): string | null {
     const match = target.match(/^lib:(.+\.py):([A-Za-z_][A-Za-z0-9_]*)$/);
     if (!match) return null;
-    const module = match[1].slice(0, -'.py'.length).replace(/\/__init__$/, '').replace(/\//g, '.');
+    let relPath = match[1].replace(/\\/g, '/');
+    if (outDir) {
+        const normOutDir = outDir
+            .replace(/\\/g, '/')
+            .replace(/^(?:\.\/)+/, '')
+            .replace(/\/+$/, '');
+        const normRelPath = relPath.replace(/^(?:\.\/)+/, '');
+        if (normOutDir && normOutDir !== '.' && normRelPath.startsWith(`${normOutDir}/`)) {
+            relPath = normRelPath.slice(normOutDir.length + 1);
+        }
+    }
+    const module = relPath.slice(0, -'.py'.length).replace(/\/__init__$/, '').replace(/\//g, '.');
     return `from ${module} import ${match[2]}`;
+}
+
+type LexicalScope = {
+    bound: Set<string>;
+    isComprehension: boolean;
+    isClass: boolean;
+};
+
+const COMPREHENSION_TYPES = new Set([
+    'ArrayComprehensionExpression',
+    'DictionaryComprehensionExpression',
+    'SetComprehensionExpression',
+    'ComprehensionExpression',
+]);
+
+function directChildren(node: SyntaxNode): SyntaxNode[] {
+    const children: SyntaxNode[] = [];
+    for (let child = node.firstChild; child; child = child.nextSibling) children.push(child);
+    return children;
+}
+
+function firstDirect(node: SyntaxNode, name: string): SyntaxNode | null {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+        if (child.name === name) return child;
+    }
+    return null;
+}
+
+function treeHasSyntaxError(node: SyntaxNode): boolean {
+    if (node.type.isError) return true;
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+        if (treeHasSyntaxError(child)) return true;
+    }
+    return false;
+}
+
+function collectTargetNames(node: SyntaxNode, source: string, bound: Set<string>): void {
+    if (node.name === 'VariableName') {
+        bound.add(source.slice(node.from, node.to));
+        return;
+    }
+    if (
+        node.name === 'TupleExpression'
+        || node.name === 'ArrayExpression'
+        || node.name === 'ParenthesizedExpression'
+    ) {
+        for (let child = node.firstChild; child; child = child.nextSibling) {
+            collectTargetNames(child, source, bound);
+        }
+    }
+}
+
+function parseParamGroups(paramList: SyntaxNode): SyntaxNode[][] {
+    const groups: SyntaxNode[][] = [];
+    let current: SyntaxNode[] = [];
+    for (let child = paramList.firstChild; child; child = child.nextSibling) {
+        if (child.name === '(' || child.name === ')') continue;
+        if (child.name === ',') {
+            if (current.length > 0) groups.push(current);
+            current = [];
+        } else {
+            current.push(child);
+        }
+    }
+    if (current.length > 0) groups.push(current);
+    return groups;
+}
+
+function collectMatchPatternNames(node: SyntaxNode, source: string, bound: Set<string>): void {
+    if (node.name === 'CapturePattern') {
+        const nameNode = firstDirect(node, 'VariableName');
+        if (nameNode) bound.add(source.slice(nameNode.from, nameNode.to));
+        return;
+    }
+    if (node.name === 'AsPattern') {
+        const children = directChildren(node);
+        const asIdx = children.findIndex(c => c.name === 'as');
+        if (asIdx >= 0 && children[asIdx + 1]?.name === 'VariableName') {
+            bound.add(source.slice(children[asIdx + 1].from, children[asIdx + 1].to));
+        }
+        for (let i = 0; i < (asIdx >= 0 ? asIdx : children.length); i++) {
+            collectMatchPatternNames(children[i], source, bound);
+        }
+        return;
+    }
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+        collectMatchPatternNames(child, source, bound);
+    }
+}
+
+function collectWalrusBindingsInSubtree(node: SyntaxNode, source: string, bound: Set<string>): void {
+    if (node.name === 'FunctionDefinition' || node.name === 'ClassDefinition' || node.name === 'LambdaExpression') {
+        return;
+    }
+    if (node.name === 'NamedExpression') {
+        const target = firstDirect(node, 'VariableName');
+        if (target) bound.add(source.slice(target.from, target.to));
+    } else if (node.name === 'ArgList') {
+        const children = directChildren(node);
+        for (let i = 0; i < children.length; i++) {
+            if (
+                children[i].name === 'VariableName'
+                && children[i + 1]?.name === 'AssignOp'
+                && source.slice(children[i + 1].from, children[i + 1].to) === ':='
+            ) {
+                bound.add(source.slice(children[i].from, children[i].to));
+            }
+        }
+    }
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+        collectWalrusBindingsInSubtree(child, source, bound);
+    }
+}
+
+function collectScopeBindings(
+    node: SyntaxNode,
+    source: string,
+    targetScope: LexicalScope,
+    nonCompScope: LexicalScope,
+): void {
+    if (node.name === 'FunctionDefinition' || node.name === 'ClassDefinition') {
+        const nameNode = firstDirect(node, 'VariableName');
+        if (nameNode) targetScope.bound.add(source.slice(nameNode.from, nameNode.to));
+        return;
+    }
+    if (node.name === 'LambdaExpression') {
+        return;
+    }
+    if (COMPREHENSION_TYPES.has(node.name)) {
+        collectWalrusBindingsInSubtree(node, source, nonCompScope.bound);
+        return;
+    }
+    if (node.name === 'ImportStatement') {
+        for (const item of splitImport(source.slice(node.from, node.to))) {
+            if (item.binding) targetScope.bound.add(item.binding);
+        }
+        return;
+    }
+    if (node.name === 'AssignStatement') {
+        const children = directChildren(node);
+        const lastAssignIdx = children.map(c => c.name).lastIndexOf('AssignOp');
+        const targetNodes = lastAssignIdx >= 0
+            ? children.slice(0, lastAssignIdx)
+            : children.filter(c => c.name !== 'TypeDef');
+        for (const child of targetNodes) {
+            if (child.name !== 'TypeDef' && child.name !== 'AssignOp') {
+                collectTargetNames(child, source, targetScope.bound);
+            }
+        }
+        for (const child of children) {
+            collectScopeBindings(child, source, targetScope, nonCompScope);
+        }
+        return;
+    }
+    if (node.name === 'ForStatement') {
+        const children = directChildren(node);
+        const forIdx = children.findIndex(c => c.name === 'for');
+        const inIdx = children.findIndex((c, idx) => idx > forIdx && c.name === 'in');
+        if (forIdx >= 0 && inIdx > forIdx) {
+            for (const child of children.slice(forIdx + 1, inIdx)) {
+                collectTargetNames(child, source, targetScope.bound);
+            }
+        }
+        for (const child of children) {
+            collectScopeBindings(child, source, targetScope, nonCompScope);
+        }
+        return;
+    }
+    if (node.name === 'WithStatement' || node.name === 'TryStatement') {
+        const children = directChildren(node);
+        for (let i = 0; i < children.length; i++) {
+            if (children[i].name === 'as' && children[i + 1]) {
+                collectTargetNames(children[i + 1], source, targetScope.bound);
+            }
+        }
+        for (const child of children) {
+            collectScopeBindings(child, source, targetScope, nonCompScope);
+        }
+        return;
+    }
+    if (node.name === 'NamedExpression') {
+        const target = firstDirect(node, 'VariableName');
+        if (target) nonCompScope.bound.add(source.slice(target.from, target.to));
+        for (let child = node.firstChild; child; child = child.nextSibling) {
+            collectScopeBindings(child, source, targetScope, nonCompScope);
+        }
+        return;
+    }
+    if (node.name === 'ArgList') {
+        const children = directChildren(node);
+        for (let i = 0; i < children.length; i++) {
+            if (
+                children[i].name === 'VariableName'
+                && children[i + 1]?.name === 'AssignOp'
+                && source.slice(children[i + 1].from, children[i + 1].to) === ':='
+            ) {
+                nonCompScope.bound.add(source.slice(children[i].from, children[i].to));
+            }
+            collectScopeBindings(children[i], source, targetScope, nonCompScope);
+        }
+        return;
+    }
+    if (node.name === 'MatchClause') {
+        const children = directChildren(node);
+        const bodyIdx = children.findIndex(c => c.name === 'Body');
+        const patternEnd = bodyIdx >= 0 ? bodyIdx : children.length;
+        for (let i = 0; i < patternEnd; i++) {
+            collectMatchPatternNames(children[i], source, targetScope.bound);
+        }
+        if (bodyIdx >= 0) {
+            collectScopeBindings(children[bodyIdx], source, targetScope, nonCompScope);
+        }
+        return;
+    }
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+        collectScopeBindings(child, source, targetScope, nonCompScope);
+    }
+}
+
+/**
+ * Scope-aware free identifier references in Python source: excludes parameters,
+ * local assignments/loops/with/except/comprehension bindings, nested definitions,
+ * function-local imports, attribute names, and keyword-argument labels.
+ */
+export function freeIdentifierNames(source: string): Set<string> {
+    const free = new Set<string>();
+    const tree = parser.parse(source);
+    const moduleScope: LexicalScope = { bound: new Set(), isComprehension: false, isClass: false };
+    collectScopeBindings(tree.topNode, source, moduleScope, moduleScope);
+
+    const isBound = (name: string, scopes: LexicalScope[]): boolean =>
+        scopes.some(scope => scope.bound.has(name));
+
+    const nearestNonCompScope = (scopes: LexicalScope[]): LexicalScope => {
+        for (let i = scopes.length - 1; i >= 0; i--) {
+            if (!scopes[i].isComprehension) return scopes[i];
+        }
+        return scopes[0];
+    };
+
+    const visitComprehension = (node: SyntaxNode, scopes: LexicalScope[]): void => {
+        const children = directChildren(node);
+        const firstForRawIdx = children.findIndex(child => child.name === 'for');
+        if (firstForRawIdx < 0) {
+            for (const child of children) visitNode(child, scopes);
+            return;
+        }
+        const firstClauseIdx = firstForRawIdx > 0 && children[firstForRawIdx - 1].name === 'async'
+            ? firstForRawIdx - 1
+            : firstForRawIdx;
+        const compScope: LexicalScope = { bound: new Set(), isComprehension: true, isClass: false };
+        const compScopes = [...scopes.filter(s => !s.isClass), compScope];
+
+        let i = firstClauseIdx;
+        let isFirstFor = true;
+        while (i < children.length) {
+            const child = children[i];
+            if (child.name === 'async' && children[i + 1]?.name === 'for') {
+                i++;
+                continue;
+            }
+            if (child.name === 'for') {
+                const inIdx = children.findIndex((c, idx) => idx > i && c.name === 'in');
+                if (inIdx < 0) {
+                    for (let k = i + 1; k < children.length; k++) visitNode(children[k], compScopes);
+                    break;
+                }
+                const targetNodes = children.slice(i + 1, inIdx);
+                for (const target of targetNodes) collectTargetNames(target, source, compScope.bound);
+                for (const target of targetNodes) visitNode(target, compScopes);
+                let nextClause = children.findIndex((c, idx) =>
+                    idx > inIdx && (
+                        c.name === 'for'
+                        || c.name === 'if'
+                        || (c.name === 'async' && children[idx + 1]?.name === 'for')
+                    ));
+                if (nextClause < 0) nextClause = children.length;
+                const iterScopes = isFirstFor ? scopes : compScopes;
+                for (let k = inIdx + 1; k < nextClause; k++) {
+                    visitNode(children[k], iterScopes);
+                }
+                isFirstFor = false;
+                i = nextClause;
+                continue;
+            }
+            if (child.name === 'if') {
+                let nextClause = children.findIndex((c, idx) =>
+                    idx > i && (
+                        c.name === 'for'
+                        || c.name === 'if'
+                        || (c.name === 'async' && children[idx + 1]?.name === 'for')
+                    ));
+                if (nextClause < 0) nextClause = children.length;
+                for (let k = i + 1; k < nextClause; k++) {
+                    visitNode(children[k], compScopes);
+                }
+                i = nextClause;
+                continue;
+            }
+            i++;
+        }
+        for (let k = 0; k < firstClauseIdx; k++) {
+            visitNode(children[k], compScopes);
+        }
+    };
+
+    const visitNode = (node: SyntaxNode, scopes: LexicalScope[]): void => {
+        if (node.name === 'VariableName') {
+            const name = source.slice(node.from, node.to);
+            if (!isBound(name, scopes)) free.add(name);
+            return;
+        }
+        if (node.name === 'PropertyName' || node.name === 'ImportStatement' || node.name === 'ScopeStatement') {
+            return;
+        }
+        if (node.name === 'NamedExpression') {
+            const target = firstDirect(node, 'VariableName');
+            if (target) nearestNonCompScope(scopes).bound.add(source.slice(target.from, target.to));
+            for (let child = node.firstChild; child; child = child.nextSibling) {
+                visitNode(child, scopes);
+            }
+            return;
+        }
+        if (node.name === 'FunctionDefinition') {
+            const fnScope: LexicalScope = { bound: new Set(), isComprehension: false, isClass: false };
+            const nonClassScopes = scopes.filter(s => !s.isClass);
+            const paramList = firstDirect(node, 'ParamList');
+            if (paramList) {
+                for (const group of parseParamGroups(paramList)) {
+                    const assignIdx = group.findIndex(child => child.name === 'AssignOp');
+                    const headerEnd = assignIdx >= 0 ? assignIdx : group.length;
+                    const paramName = group.slice(0, headerEnd).find(child => child.name === 'VariableName');
+                    if (paramName) fnScope.bound.add(source.slice(paramName.from, paramName.to));
+                    const typeDef = group.find(child => child.name === 'TypeDef');
+                    if (typeDef) visitNode(typeDef, scopes);
+                    if (assignIdx >= 0) {
+                        for (const defChild of group.slice(assignIdx + 1)) {
+                            visitNode(defChild, scopes);
+                        }
+                    }
+                }
+            }
+            for (const child of directChildren(node)) {
+                if (child.name === 'TypeDef') {
+                    visitNode(child, scopes);
+                } else if (child.name === 'Body') {
+                    collectScopeBindings(child, source, fnScope, fnScope);
+                    visitNode(child, [...nonClassScopes, fnScope]);
+                }
+            }
+            return;
+        }
+        if (node.name === 'LambdaExpression') {
+            const lambdaScope: LexicalScope = { bound: new Set(), isComprehension: false, isClass: false };
+            const nonClassScopes = scopes.filter(s => !s.isClass);
+            const paramList = firstDirect(node, 'ParamList');
+            if (paramList) {
+                for (const group of parseParamGroups(paramList)) {
+                    const assignIdx = group.findIndex(child => child.name === 'AssignOp');
+                    const headerEnd = assignIdx >= 0 ? assignIdx : group.length;
+                    const paramName = group.slice(0, headerEnd).find(child => child.name === 'VariableName');
+                    if (paramName) lambdaScope.bound.add(source.slice(paramName.from, paramName.to));
+                    if (assignIdx >= 0) {
+                        for (const defChild of group.slice(assignIdx + 1)) {
+                            visitNode(defChild, scopes);
+                        }
+                    }
+                }
+            }
+            const children = directChildren(node);
+            const colonIdx = children.findIndex(child => child.name === ':');
+            if (colonIdx >= 0) {
+                const lambdaScopes = [...nonClassScopes, lambdaScope];
+                for (const child of children.slice(colonIdx + 1)) {
+                    visitNode(child, lambdaScopes);
+                }
+            }
+            return;
+        }
+        if (node.name === 'ClassDefinition') {
+            for (const child of directChildren(node)) {
+                if (child.name === 'ArgList') {
+                    visitNode(child, scopes);
+                } else if (child.name === 'Body') {
+                    const classScope: LexicalScope = { bound: new Set(), isComprehension: false, isClass: true };
+                    collectScopeBindings(child, source, classScope, classScope);
+                    visitNode(child, [...scopes, classScope]);
+                }
+            }
+            return;
+        }
+        if (COMPREHENSION_TYPES.has(node.name)) {
+            visitComprehension(node, scopes);
+            return;
+        }
+        if (node.name === 'ArgList') {
+            const children = directChildren(node);
+            for (let i = 0; i < children.length; i++) {
+                const child = children[i];
+                const next = children[i + 1];
+                if (child.name === 'VariableName' && next?.name === 'AssignOp') {
+                    const op = source.slice(next.from, next.to);
+                    if (op === '=') {
+                        i++;
+                        continue;
+                    }
+                    if (op === ':=') {
+                        nearestNonCompScope(scopes).bound.add(source.slice(child.from, child.to));
+                        i++;
+                        continue;
+                    }
+                }
+                visitNode(child, scopes);
+            }
+            return;
+        }
+        if (node.name === 'KeywordPattern') {
+            for (const child of directChildren(node)) {
+                if (child.name !== 'VariableName') visitNode(child, scopes);
+            }
+            return;
+        }
+        for (let child = node.firstChild; child; child = child.nextSibling) {
+            visitNode(child, scopes);
+        }
+    };
+
+    visitNode(tree.topNode, [moduleScope]);
+    return free;
+}
+
+/** True when a class frame node's code ends at a `class ...:` header without a suite body. */
+export function isHeaderOnlyClassFrame(node: SlateNode): boolean {
+    if (node.kind !== 'class') return false;
+    const raw = node.code.join('\n');
+    if (parseModule(`${raw}\n`, '<class-header>').valid) return false;
+    const withPassSource = `${raw}\n    pass\n`;
+    const withPass = parseModule(withPassSource, '<class-header>');
+    if (!withPass.valid) return false;
+    const topUnits = withPass.units.filter(unit => unit.parentId === null);
+    if (topUnits.length !== 1 || topUnits[0].kind !== 'class') return false;
+    const tree = parser.parse(withPassSource);
+    if (treeHasSyntaxError(tree.topNode)) return false;
+    const topStatements = directChildren(tree.topNode).filter(child => child.name !== 'Comment');
+    if (topStatements.length !== 1) return false;
+    const classNode = topStatements[0].name === 'DecoratedStatement'
+        ? firstDirect(topStatements[0], 'ClassDefinition')
+        : topStatements[0].name === 'ClassDefinition'
+            ? topStatements[0]
+            : null;
+    if (!classNode) return false;
+    const body = firstDirect(classNode, 'Body');
+    if (!body) return false;
+    const bodyStatements = directChildren(body).filter(child => child.name !== ':' && child.name !== 'Comment');
+    return bodyStatements.length === 1 && bodyStatements[0].name === 'PassStatement';
 }
 
 /** Signature of a definition node from its code, or null. */
 export function nodeSignature(node: SlateNode): CallableSignature | null {
     if (node.kind && node.kind !== 'class') return null;
-    const units = parseModule(`${node.code.join('\n')}\n`, '<signature>').units;
+    const raw = node.code.join('\n');
+    const source = isHeaderOnlyClassFrame(node) ? `${raw}\n    pass\n` : `${raw}\n`;
+    const units = parseModule(source, '<signature>').units;
     const unit = units.find(item => item.parentId === null && item.name === node.name);
     return unit ? unitSignature(unit, units) : null;
 }
@@ -766,11 +1237,20 @@ export function compilePython(
         if (node) nodes.set(flowId, node);
     }
     const valid = new Map<string, SlateNode>();
+    const headerOnlyClasses = new Set<string>();
     for (const [nodeId, node] of nodes) {
         const language = node.language ?? config.language;
-        if (language !== 'python') error(`${nodeId}: no compiler for language "${language}".`);
-        else if (!parseModule(`${node.code.join('\n')}\n`, nodeId).valid) error(`${nodeId}: code is not valid Python.`);
-        else valid.set(nodeId, node);
+        if (language !== 'python') {
+            error(`${nodeId}: no compiler for language "${language}".`);
+            continue;
+        }
+        const headerOnly = isHeaderOnlyClassFrame(node);
+        const moduleSource = headerOnly ? `${node.code.join('\n')}\n    pass\n` : `${node.code.join('\n')}\n`;
+        if (!parseModule(moduleSource, nodeId).valid) error(`${nodeId}: code is not valid Python.`);
+        else {
+            valid.set(nodeId, node);
+            if (headerOnly) headerOnlyClasses.add(nodeId);
+        }
     }
 
     const topLevelValid = new Map<string, SlateNode>();
@@ -828,7 +1308,9 @@ export function compilePython(
     if (options?.checkJpl60) {
         for (const [nodeId, node] of valid) {
             if (node.kind === 'prelude' || node.kind === 'epilogue') continue;
-            const jpl = checkJpl60(node);
+            const jpl = headerOnlyClasses.has(nodeId)
+                ? checkJpl60(node, `${node.code.join('\n')}\n    pass\n`)
+                : checkJpl60(node);
             for (const diag of jpl.diagnostics) {
                 diagnostics.push({ severity: 'warning', message: `${nodeId}: ${diag.message}` });
             }
@@ -899,7 +1381,7 @@ export function compilePython(
                 }
             }
             for (const [nodeId, node, owningClassName] of unitsToResolve) {
-                const names = identifierNames(node.code.join('\n'));
+                const names = freeIdentifierNames(node.code.join('\n'));
                 const own = new Set<string>();
                 for (const line of node.imports) {
                     const parsed = splitImport(line);
@@ -920,7 +1402,7 @@ export function compilePython(
                     moduleEdges.set(folder, (moduleEdges.get(folder) ?? new Set()).add(folderOf(target)));
                 };
                 for (const rawTarget of node.uses) {
-                    const externalLib = libraryImport(rawTarget);
+                    const externalLib = libraryImport(rawTarget, config.compile?.outDir);
                     if (externalLib) {
                         if (!library.has(rawTarget)) error(`${nodeId} uses ${rawTarget}, which is not in the library.`);
                         const item = splitImport(externalLib)[0];
@@ -959,7 +1441,9 @@ export function compilePython(
                 const ownedMethods = ownedMethodsByOwner.get(nodeId) ?? [];
                 const classHeaderLines = ownedMethods.length > 0
                     ? stripTrailingPlaceholderPass(node.code)
-                    : node.code;
+                    : headerOnlyClasses.has(nodeId)
+                        ? [...node.code, '    pass']
+                        : node.code;
                 const classBlock = [
                     `# slate: nodes/${nodeId}`,
                     ...comment('intent', node.intent),

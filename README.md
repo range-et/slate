@@ -187,7 +187,7 @@ npm run verify:launch     # Full launch gate (verify:baseline + Playwright + Ext
 npm run demo:llama        # Local llama.cpp demo loop (see DEMO.md)
 ```
 
-For external repositories (such as scientific Python or PyTorch codebases), configure optional `pythonPath` (e.g. `".venv/bin/python"`) and `ci: { "srcRoots": ["pkg"], "testRoots": ["tests"], "requireTests": true }` in `slate/slate.json`, and call the reusable GitHub Actions template [`.github/workflows/slate-ci.yml`](.github/workflows/slate-ci.yml).
+For external repositories (such as scientific Python or PyTorch codebases), configure optional `pythonPath` (e.g. `".venv/bin/python"`) and `ci: { "srcRoots": ["pkg"], "testRoots": ["tests"], "requireTests": true, "allowLibraryInOutDir": true }` in `slate/slate.json` (`allowLibraryInOutDir` / `--allow-library-in-out-dir` enables incremental burn-down of `library` files inside `compile.outDir` with `[LIBRARY_BURN_DOWN]` warnings), and call the reusable GitHub Actions template [`.github/workflows/slate-ci.yml`](.github/workflows/slate-ci.yml).
 
 Run the automated Two-Tier offload benchmark (offline `fake` or live provider):
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
     SlateFormatError, checkJpl60, checkNodeCode, classFrameFromHeader, codeLines, codeText,
     emptyLayout, extractClassFrameMetadata, indexNode, isMethodReceiverParam, nodeFromSignature,
-    nodeIdForPath, parseConfig, parseLayout, parseNode, pathForNodeId, serializeLayout, serializeNode,
+    nodeIdForPath, parseConfig, parseLayout, parseNode, pathForNodeId, serializeConfig, serializeLayout, serializeNode,
 } from '../vscode-extension/src/slate_folder';
 
 const base = { slate: 3, name: 'run', code: ['def run(x: int) -> int:', '    return x'] };
@@ -101,6 +101,7 @@ describe('config, layout, and path matrix', () => {
                 srcRoots: ['hawa', 'solvers\\flux/'],
                 testRoots: ['tests'],
                 requireTests: true,
+                allowLibraryInOutDir: true,
             },
         }));
         expect(parsed.pythonPath).toBe('.venv/bin/python');
@@ -108,9 +109,10 @@ describe('config, layout, and path matrix', () => {
             srcRoots: ['hawa', 'solvers/flux'],
             testRoots: ['tests'],
             requireTests: true,
+            allowLibraryInOutDir: true,
         });
         expect(parseConfig(
-            `{"slate":3,"name":"hawa_cfd","language":"python","compile":{"outDir":"hawa"},"pythonPath":".venv/bin/python","ci":{"srcRoots":["hawa","solvers/flux"],"testRoots":["tests"],"requireTests":true}}`,
+            `{"slate":3,"name":"hawa_cfd","language":"python","compile":{"outDir":"hawa"},"pythonPath":".venv/bin/python","ci":{"srcRoots":["hawa","solvers/flux"],"testRoots":["tests"],"requireTests":true,"allowLibraryInOutDir":true}}`,
         )).toEqual(parsed);
 
         for (const bad of [
@@ -122,6 +124,7 @@ describe('config, layout, and path matrix', () => {
             { slate: 3, name: 'x', ci: { srcRoots: ['/abs/path'] } },
             { slate: 3, name: 'x', ci: { testRoots: ['C:\\abs'] } },
             { slate: 3, name: 'x', ci: { requireTests: 'yes' } },
+            { slate: 3, name: 'x', ci: { allowLibraryInOutDir: 'yes' } },
         ]) {
             expect(() => parseConfig(JSON.stringify(bad))).toThrow(SlateFormatError);
         }
@@ -329,5 +332,44 @@ describe('class frame format, owned methods, and JPL-60 boundaries', () => {
         expect(() => checkNodeCode(frame, 'ConvBlock', 'class ConvBlock:\n    def f(self) -> None:\n        pass')).toThrow(/cannot contain method definitions/);
         expect(() => classFrameFromHeader('def wrong(x: int) -> int', 'Nope')).toThrow(SlateFormatError);
         expect(() => classFrameFromHeader('class Foo', 'Bad', ['def bar(self): pass'])).toThrow(/Move methods into owned method nodes/);
+    });
+
+    it('round-trips llm.inputBudgetTokens and verification.validateCall while rejecting invalid values', () => {
+        const cfg = parseConfig(JSON.stringify({
+            slate: 3,
+            name: 'cfg_test',
+            language: 'python',
+            llm: {
+                provider: 'llama.cpp',
+                contextWindow: 4096,
+                outputTokens: 1024,
+                inputBudgetTokens: 1800,
+            },
+            verification: {
+                validateCall: 'lax',
+            },
+        }));
+        expect(cfg.llm?.inputBudgetTokens).toBe(1800);
+        expect(cfg.verification).toEqual({ validateCall: 'lax' });
+        expect(parseConfig(serializeConfig(cfg))).toEqual(cfg);
+
+        for (const mode of ['strict', 'lax', 'off'] as const) {
+            expect(parseConfig(JSON.stringify({
+                slate: 3,
+                name: 'cfg_mode',
+                verification: { validateCall: mode },
+            })).verification?.validateCall).toBe(mode);
+        }
+
+        for (const bad of [
+            { slate: 3, name: 'x', llm: { inputBudgetTokens: 200 } },
+            { slate: 3, name: 'x', llm: { inputBudgetTokens: 600.5 } },
+            { slate: 3, name: 'x', llm: { inputBudgetTokens: '1200' } },
+            { slate: 3, name: 'x', verification: 'strict' },
+            { slate: 3, name: 'x', verification: { validateCall: 'warn' } },
+            { slate: 3, name: 'x', verification: { validateCall: true } },
+        ]) {
+            expect(() => parseConfig(JSON.stringify(bad))).toThrow(SlateFormatError);
+        }
     });
 });

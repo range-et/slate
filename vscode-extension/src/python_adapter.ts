@@ -79,12 +79,166 @@ function normalizeParameters(raw: string): string {
     return closedOnOwnLine ? `${value}\n` : value;
 }
 
+/**
+ * Normalizes trailing-dot Python float literals (e.g., `0.`, `1.`, `[1., 0.]`) to `0.0` outside strings and comments
+ * so `@lezer/python` (which rejects `1.` without a trailing fractional digit) can parse valid Python modules and stubs.
+ */
+export function normalizeTrailingDotFloats(source: string): { text: string; insertedOffsets: number[] } {
+    const out: string[] = [];
+    const insertedOffsets: number[] = [];
+    let outLen = 0;
+    let i = 0;
+
+    const pushSlice = (from: number, to: number) => {
+        if (to <= from) return;
+        out.push(source.slice(from, to));
+        outLen += to - from;
+    };
+
+    while (i < source.length) {
+        const ch = source[i];
+        if (ch === '#') {
+            const nl = source.indexOf('\n', i);
+            const end = nl >= 0 ? nl : source.length;
+            pushSlice(i, end);
+            i = end;
+            continue;
+        }
+
+        let quotePrefixLen = -1;
+        if (ch === '\'' || ch === '"') {
+            quotePrefixLen = 0;
+        } else if (i === 0 || !/[A-Za-z0-9_]/.test(source[i - 1])) {
+            const prefixMatch = source.slice(i, i + 3).match(/^(rf|fr|rb|br|[rufb])(['"])/i);
+            if (prefixMatch) {
+                quotePrefixLen = prefixMatch[1].length;
+            }
+        }
+        if (quotePrefixLen >= 0) {
+            const quotePos = i + quotePrefixLen;
+            const quoteChar = source[quotePos];
+            const isTriple = source.slice(quotePos, quotePos + 3) === quoteChar.repeat(3);
+            let j = quotePos + (isTriple ? 3 : 1);
+            while (j < source.length) {
+                if (source[j] === '\\') {
+                    j += 2;
+                    continue;
+                }
+                if (isTriple) {
+                    if (source.slice(j, j + 3) === quoteChar.repeat(3)) {
+                        j += 3;
+                        break;
+                    }
+                    j++;
+                } else {
+                    if (source[j] === quoteChar) {
+                        j++;
+                        break;
+                    }
+                    if (source[j] === '\n' || source[j] === '\r') {
+                        break;
+                    }
+                    j++;
+                }
+            }
+            pushSlice(i, j);
+            i = j;
+            continue;
+        }
+
+        if (ch >= '0' && ch <= '9') {
+            const prev = i > 0 ? source[i - 1] : '';
+            let j = i + 1;
+            while (j < source.length && ((source[j] >= '0' && source[j] <= '9') || source[j] === '_')) {
+                j++;
+            }
+            if (!/[A-Za-z0-9_.]/.test(prev) && source[j - 1] !== '_' && source[j] === '.') {
+                const next = j + 1 < source.length ? source[j + 1] : '';
+                if (!/[A-Za-z0-9_.]/.test(next)) {
+                    pushSlice(i, j + 1);
+                    insertedOffsets.push(outLen);
+                    out.push('0');
+                    outLen += 1;
+                    i = j + 1;
+                    continue;
+                }
+            }
+            pushSlice(i, j);
+            i = j;
+            continue;
+        }
+
+        let j = i + 1;
+        while (j < source.length) {
+            const c = source[j];
+            if (c === '#' || c === '\'' || c === '"' || (c >= '0' && c <= '9') || c === 'r' || c === 'R' || c === 'u' || c === 'U' || c === 'f' || c === 'F' || c === 'b' || c === 'B') {
+                break;
+            }
+            j++;
+        }
+        pushSlice(i, j);
+        i = j;
+    }
+
+    return { text: out.join(''), insertedOffsets };
+}
+
+/** Maps a character offset in normalized Python text back to the original unnormalized source offset. */
+export function mapNormalizedOffset(normOffset: number, insertedOffsets: readonly number[]): number {
+    if (insertedOffsets.length === 0) return normOffset;
+    let low = 0;
+    let high = insertedOffsets.length;
+    while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (insertedOffsets[mid] < normOffset) low = mid + 1;
+        else high = mid;
+    }
+    return normOffset - low;
+}
+
+/**
+ * Parses Python source with `@lezer/python`, falling back to trailing-dot float normalization only
+ * when the raw source has syntax errors that normalization resolves cleanly.
+ */
+export function parseNormalizedPython(source: string): {
+    tree: Tree;
+    text: string;
+    insertedOffsets: number[];
+    errors: SyntaxNode[];
+} {
+    const tree = parser.parse(source);
+    const errors = syntaxErrors(tree);
+    if (errors.length === 0) {
+        return { tree, text: source, insertedOffsets: [], errors };
+    }
+    const normalized = normalizeTrailingDotFloats(source);
+    if (normalized.insertedOffsets.length > 0) {
+        const normTree = parser.parse(normalized.text);
+        const normErrors = syntaxErrors(normTree);
+        if (normErrors.length === 0) {
+            return {
+                tree: normTree,
+                text: normalized.text,
+                insertedOffsets: normalized.insertedOffsets,
+                errors: [],
+            };
+        }
+    }
+    return { tree, text: source, insertedOffsets: [], errors };
+}
+
+/** Parses Python source to a Lezer `Tree`, normalizing trailing-dot float literals when needed. */
+export function parseNormalizedPythonTree(source: string): Tree {
+    return parseNormalizedPython(source).tree;
+}
+
 /** Split a ParamList at top-level commas; a lone `/` marks the preceding params positional-only. */
-function structuredParams(list: SyntaxNode, source: string): UnitParam[] {
+function structuredParams(list: SyntaxNode, source: string, insertedOffsets: readonly number[] = []): UnitParam[] {
+    const mapOffset = (offset: number) => mapNormalizedOffset(offset, insertedOffsets);
     const params: UnitParam[] = [];
     const children = directChildren(list).filter(child => child.name !== '(' && child.name !== ')');
     let group: SyntaxNode[] = [];
-    let from = list.from + 1;
+    let from = mapOffset(list.from) + 1;
     const flush = (to: number) => {
         const text = source.slice(from, to).trim();
         if (text === '/') params.forEach(param => { if (param.kind === 'keyword') param.kind = 'positional'; });
@@ -94,18 +248,25 @@ function structuredParams(list: SyntaxNode, source: string): UnitParam[] {
             const assign = group.findIndex(child => child.name === 'AssignOp');
             const star = group.find(child => child.name === '*' || child.name === '**');
             params.push({
-                name: source.slice(name.from, name.to),
-                annotation: type ? source.slice(type.from, type.to).replace(/^\s*:\s*/, '').trim() : null,
-                default: assign >= 0 && group[assign + 1] ? source.slice(group[assign + 1].from, group.at(-1)!.to).trim() : null,
+                name: source.slice(mapOffset(name.from), mapOffset(name.to)),
+                annotation: type ? source.slice(mapOffset(type.from), mapOffset(type.to)).replace(/^\s*:\s*/, '').trim() : null,
+                default: assign >= 0 && group[assign + 1]
+                    ? source.slice(mapOffset(group[assign + 1].from), mapOffset(group.at(-1)!.to)).trim()
+                    : null,
                 kind: star?.name === '**' ? 'kwvar' : star ? 'var' : 'keyword',
             });
         }
         group = [];
     };
     for (const child of children) {
-        if (child.name === ',') { flush(child.from); from = child.to; } else group.push(child);
+        if (child.name === ',') {
+            flush(mapOffset(child.from));
+            from = mapOffset(child.to);
+        } else {
+            group.push(child);
+        }
     }
-    flush(list.to - 1);
+    flush(mapOffset(list.to) - 1);
     return params;
 }
 
@@ -127,9 +288,8 @@ function syntaxErrors(tree: Tree): SyntaxNode[] {
 // the file (the last path segment of nodeId) takes nodeId as its durable id.
 function parseDetailed(source: string, documentPath: string, nodeId?: string): ParsedDetails {
     const nodeName = nodeId?.split('/').pop();
-    const tree = parser.parse(source);
+    const { tree, insertedOffsets, errors } = parseNormalizedPython(source);
     const starts = lineStarts(source);
-    const errors = syntaxErrors(tree);
     if (errors.length > 0) {
         const first = errors[0];
         return {
@@ -147,6 +307,7 @@ function parseDetailed(source: string, documentPath: string, nodeId?: string): P
         };
     }
 
+    const mapOffset = (offset: number) => mapNormalizedOffset(offset, insertedOffsets);
     const units: ParsedUnit[] = [];
     const offsets: ParsedDetails['offsets'] = new Map();
 
@@ -154,7 +315,9 @@ function parseDetailed(source: string, documentPath: string, nodeId?: string): P
         const isClass = node.name === 'ClassDefinition';
         const nameNode = firstDirect(node, 'VariableName');
         if (!nameNode) throw new AdapterError(`Python declaration in ${documentPath} has no name`);
-        const name = source.slice(nameNode.from, nameNode.to);
+        const nameFrom = mapOffset(nameNode.from);
+        const nameTo = mapOffset(nameNode.to);
+        const name = source.slice(nameFrom, nameTo);
         const qualifiedName = parent ? `${parent.qualifiedName}.${name}` : name;
         let kind: ParsedUnit['kind'];
         if (isClass) kind = parent ? 'nested_class' : 'class';
@@ -162,12 +325,13 @@ function parseDetailed(source: string, documentPath: string, nodeId?: string): P
         else kind = parent ? 'nested_function' : 'function';
         const isNode = !parent && nodeName !== undefined && name === nodeName;
         const id = isNode ? nodeId! : stableId(documentPath, kind, qualifiedName);
-        const declarationTo = meaningfulEnd(source, node.to);
-        const declaration = rangeAt(starts, wrapper.from, declarationTo);
+        const declarationFrom = mapOffset(wrapper.from);
+        const declarationTo = meaningfulEnd(source, mapOffset(node.to));
+        const declaration = rangeAt(starts, declarationFrom, declarationTo);
         const decorators = wrapper.name === 'DecoratedStatement'
             ? directChildren(wrapper)
                 .filter(child => child.name === 'Decorator')
-                .map(child => source.slice(child.from, child.to).trim().replace(/^@/, ''))
+                .map(child => source.slice(mapOffset(child.from), mapOffset(child.to)).trim().replace(/^@/, ''))
             : [];
         const unit: ParsedUnit = {
             id,
@@ -177,7 +341,7 @@ function parseDetailed(source: string, documentPath: string, nodeId?: string): P
             qualifiedName,
             parentId: parent?.id ?? null,
             ranges: {
-                name: rangeAt(starts, nameNode.from, nameNode.to),
+                name: rangeAt(starts, nameFrom, nameTo),
                 declaration,
             },
             annotation: null,
@@ -186,21 +350,21 @@ function parseDetailed(source: string, documentPath: string, nodeId?: string): P
         if (!isClass) {
             const params = firstDirect(node, 'ParamList');
             const returnType = directChildren(node).find(child => child.name === 'TypeDef' && child.from > (params?.to ?? 0));
-            const rawParams = params ? source.slice(params.from + 1, params.to - 1) : '';
+            const rawParams = params ? source.slice(mapOffset(params.from) + 1, mapOffset(params.to) - 1) : '';
             const parameters = normalizeParameters(rawParams);
             const returnAnnotation = returnType
-                ? source.slice(returnType.from, returnType.to).replace(/^\s*->\s*/, '').trim()
+                ? source.slice(mapOffset(returnType.from), mapOffset(returnType.to)).replace(/^\s*->\s*/, '').trim()
                 : null;
             const asynchronous = directChildren(node).some(child => child.name === 'async');
             unit.async = asynchronous;
             unit.parameters = parameters;
-            unit.params = params ? structuredParams(params, source) : [];
+            unit.params = params ? structuredParams(params, source, insertedOffsets) : [];
             unit.returnAnnotation = returnAnnotation;
             unit.signature = `${asynchronous ? 'async ' : ''}def ${name}(${parameters})${returnAnnotation ? ` -> ${returnAnnotation}` : ''}`;
         }
         units.push(unit);
         offsets.set(id, {
-            code: { from: node.from, to: declarationTo },
+            code: { from: mapOffset(node.from), to: declarationTo },
         });
         return unit;
     };
@@ -389,9 +553,10 @@ export function hoistLeadingPythonImports(source: string): {
 /** Every `VariableName` in the source: references, parameters, and assignment targets. */
 export function identifierNames(source: string): Set<string> {
     const names = new Set<string>();
-    const cursor = parser.parse(source).cursor();
+    const { tree, text } = parseNormalizedPython(source);
+    const cursor = tree.cursor();
     do {
-        if (cursor.name === 'VariableName') names.add(source.slice(cursor.from, cursor.to));
+        if (cursor.name === 'VariableName') names.add(text.slice(cursor.from, cursor.to));
     } while (cursor.next());
     return names;
 }
@@ -399,36 +564,38 @@ export function identifierNames(source: string): Set<string> {
 /** Names bound by top-level statements: assignment targets, definitions (also conditional ones), and imports. */
 export function topLevelBindings(source: string): Set<string> {
     const names = new Set<string>();
+    const { tree, text } = parseNormalizedPython(source);
     const visit = (node: SyntaxNode) => {
         if (node.name === 'AssignStatement') {
             const assignAt = directChildren(node).map(child => child.name).lastIndexOf('AssignOp');
             directChildren(node).slice(0, assignAt)
                 .filter(child => child.name === 'VariableName')
-                .forEach(child => names.add(source.slice(child.from, child.to)));
+                .forEach(child => names.add(text.slice(child.from, child.to)));
         } else if (node.name === 'FunctionDefinition' || node.name === 'ClassDefinition') {
             const name = firstDirect(node, 'VariableName');
-            if (name) names.add(source.slice(name.from, name.to));
+            if (name) names.add(text.slice(name.from, name.to));
             return;
         } else if (node.name === 'ImportStatement') {
-            for (const item of splitImport(source.slice(node.from, node.to))) if (item.binding) names.add(item.binding);
+            for (const item of splitImport(text.slice(node.from, node.to))) if (item.binding) names.add(item.binding);
             return;
         }
         if (['Script', 'Body', 'IfStatement', 'TryStatement', 'WithStatement', 'DecoratedStatement'].includes(node.name)) {
             for (const child of directChildren(node)) visit(child);
         }
     };
-    visit(parser.parse(source).topNode);
+    visit(tree.topNode);
     return names;
 }
 
 /** Return names of nested functions or classes defined directly inside a function body (excluding methods inside local classes). */
 export function findNestedPythonDefinitions(source: string): string[] {
     const names: string[] = [];
+    const { tree, text } = parseNormalizedPython(source);
     const visit = (node: SyntaxNode, scope: 'module' | 'function' | 'class') => {
         if (node.name === 'FunctionDefinition') {
             if (scope === 'function') {
                 const name = firstDirect(node, 'VariableName');
-                if (name) names.push(source.slice(name.from, name.to));
+                if (name) names.push(text.slice(name.from, name.to));
             }
             for (const child of directChildren(node)) visit(child, 'function');
             return;
@@ -436,14 +603,14 @@ export function findNestedPythonDefinitions(source: string): string[] {
         if (node.name === 'ClassDefinition') {
             if (scope === 'function') {
                 const name = firstDirect(node, 'VariableName');
-                if (name) names.push(source.slice(name.from, name.to));
+                if (name) names.push(text.slice(name.from, name.to));
             }
             for (const child of directChildren(node)) visit(child, 'class');
             return;
         }
         for (const child of directChildren(node)) visit(child, scope);
     };
-    visit(parser.parse(source).topNode, 'module');
+    visit(tree.topNode, 'module');
     return names;
 }
 

@@ -1,3 +1,5 @@
+import * as ts from 'typescript';
+
 import {
     flowSignature,
     MAIN_FLOW,
@@ -20,6 +22,7 @@ import type { SlateConfig, SlateNode } from '../slate_folder';
 import {
     checkTsNodeCode,
     parseTsModule,
+    scriptKindForPath,
     splitTsImport,
     tsIdentifierNames,
     tsTopLevelBindings,
@@ -188,6 +191,525 @@ function relativeModuleSpecifier(fromFile: string, toFile: string): string {
     ];
     const rel = relParts.join('/');
     return rel === '.' ? './index' : rel;
+}
+
+/**
+ * `lib:<path>:<name>` -> `import { <name> } from "<relativeModule>";` relative to `fromOutFile`.
+ */
+export function tsLibraryImport(target: string, fromOutFile: string, outDir?: string): string | null {
+    const match = target.match(/^lib:(.+\.(?:ts|tsx|js|jsx|mjs|cjs)):([A-Za-z_$][A-Za-z0-9_$]*)$/);
+    if (!match) return null;
+    let relPath = match[1].replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+    if (outDir) {
+        const normOutDir = outDir
+            .replace(/\\/g, '/')
+            .replace(/^(?:\.\/)+/, '')
+            .replace(/\/+$/, '');
+        if (normOutDir && normOutDir !== '.' && relPath.startsWith(`${normOutDir}/`)) {
+            relPath = relPath.slice(normOutDir.length + 1);
+        }
+    }
+    const normFrom = fromOutFile.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+    const relSpec = relativeModuleSpecifier(normFrom, relPath);
+    return `import { ${match[2]} } from "${relSpec}";`;
+}
+
+type TsLexicalScope = {
+    bound: Set<string>;
+};
+
+function isVarScopeBoundary(node: ts.Node): boolean {
+    return (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node) ||
+        ts.isGetAccessorDeclaration(node) ||
+        ts.isSetAccessorDeclaration(node) ||
+        ts.isConstructorDeclaration(node) ||
+        ts.isClassStaticBlockDeclaration(node) ||
+        ts.isModuleDeclaration(node)
+    );
+}
+
+function collectBindingNames(nameNode: ts.BindingName, bound: Set<string>): void {
+    if (ts.isIdentifier(nameNode)) {
+        bound.add(nameNode.text);
+        return;
+    }
+    if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+        for (const el of nameNode.elements) {
+            if (ts.isBindingElement(el)) collectBindingNames(el.name, bound);
+        }
+    }
+}
+
+function collectVarBindings(node: ts.Node, bound: Set<string>): void {
+    if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) {
+        for (const decl of node.declarations) {
+            collectBindingNames(decl.name, bound);
+        }
+        return;
+    }
+    ts.forEachChild(node, child => {
+        if (!isVarScopeBoundary(child)) collectVarBindings(child, bound);
+    });
+}
+
+function collectImportBindings(stmt: ts.ImportDeclaration, bound: Set<string>, sf: ts.SourceFile): void {
+    const parsed = splitTsImport(stmt.getText(sf));
+    if (parsed.length > 0) {
+        for (const item of parsed) {
+            if (item.binding) bound.add(item.binding);
+        }
+        return;
+    }
+    const clause = stmt.importClause;
+    if (!clause) return;
+    if (clause.name) bound.add(clause.name.text);
+    if (clause.namedBindings) {
+        if (ts.isNamespaceImport(clause.namedBindings)) {
+            bound.add(clause.namedBindings.name.text);
+        } else if (ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) {
+                bound.add(el.name.text);
+            }
+        }
+    }
+}
+
+function collectDirectLexicalBindings(
+    statements: readonly ts.Statement[],
+    bound: Set<string>,
+    sf: ts.SourceFile,
+): void {
+    const visitStmt = (stmt: ts.Statement): void => {
+        if (ts.isLabeledStatement(stmt)) {
+            visitStmt(stmt.statement);
+            return;
+        }
+        if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+                collectBindingNames(decl.name, bound);
+            }
+            return;
+        }
+        if (
+            (ts.isFunctionDeclaration(stmt) ||
+                ts.isClassDeclaration(stmt) ||
+                ts.isInterfaceDeclaration(stmt) ||
+                ts.isTypeAliasDeclaration(stmt) ||
+                ts.isEnumDeclaration(stmt)) &&
+            stmt.name
+        ) {
+            bound.add(stmt.name.text);
+            return;
+        }
+        if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
+            bound.add(stmt.name.text);
+            return;
+        }
+        if (ts.isImportDeclaration(stmt)) {
+            collectImportBindings(stmt, bound, sf);
+            return;
+        }
+        if (ts.isImportEqualsDeclaration(stmt)) {
+            bound.add(stmt.name.text);
+        }
+    };
+    for (const stmt of statements) visitStmt(stmt);
+}
+
+function collectInferTypeNames(node: ts.Node, bound: Set<string>): void {
+    if (ts.isInferTypeNode(node)) {
+        bound.add(node.typeParameter.name.text);
+    }
+    ts.forEachChild(node, child => collectInferTypeNames(child, bound));
+}
+
+/**
+ * Scope-aware free identifier references in TypeScript/JavaScript source: excludes
+ * parameters, local variables, destructuring targets, loop/catch bindings, type
+ * parameters, nested declarations, imports, property/JSX attribute names, and
+ * lowercase intrinsic JSX tags.
+ */
+export function tsFreeIdentifierNames(source: string, documentPath = '<memory>'): Set<string> {
+    const free = new Set<string>();
+    const sf = ts.createSourceFile(
+        documentPath,
+        source,
+        ts.ScriptTarget.Latest,
+        true,
+        scriptKindForPath(documentPath, source),
+    );
+
+    const isBound = (name: string, scopes: TsLexicalScope[]): boolean =>
+        scopes.some(scope => scope.bound.has(name));
+
+    const visitDecorators = (node: ts.Node, scopes: TsLexicalScope[]): void => {
+        if (!ts.canHaveDecorators(node)) return;
+        const decorators = ts.getDecorators(node);
+        if (!decorators) return;
+        for (const dec of decorators) visit(dec, scopes);
+    };
+
+    const visitBindingPatternExpressions = (nameNode: ts.BindingName, scopes: TsLexicalScope[]): void => {
+        if (ts.isIdentifier(nameNode)) return;
+        if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+            for (const el of nameNode.elements) {
+                if (!ts.isBindingElement(el)) continue;
+                if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) {
+                    visit(el.propertyName.expression, scopes);
+                }
+                visitBindingPatternExpressions(el.name, scopes);
+                if (el.initializer) visit(el.initializer, scopes);
+            }
+        }
+    };
+
+    const visitTypeParameters = (
+        typeParams: ts.NodeArray<ts.TypeParameterDeclaration> | undefined,
+        scopes: TsLexicalScope[],
+    ): TsLexicalScope[] => {
+        if (!typeParams || typeParams.length === 0) return scopes;
+        const tpScope: TsLexicalScope = { bound: new Set(typeParams.map(tp => tp.name.text)) };
+        const tpScopes = [...scopes, tpScope];
+        for (const tp of typeParams) {
+            if (tp.constraint) visit(tp.constraint, tpScopes);
+            if (tp.default) visit(tp.default, tpScopes);
+        }
+        return tpScopes;
+    };
+
+    const visitParameters = (
+        parameters: ts.NodeArray<ts.ParameterDeclaration>,
+        typeScopes: TsLexicalScope[],
+        paramScope: TsLexicalScope,
+        outerScopes: TsLexicalScope[],
+    ): TsLexicalScope[] => {
+        const paramScopes = [...typeScopes, paramScope];
+        for (const param of parameters) {
+            visitDecorators(param, outerScopes);
+            if (param.type) visit(param.type, typeScopes);
+            collectBindingNames(param.name, paramScope.bound);
+            visitBindingPatternExpressions(param.name, paramScopes);
+            if (param.initializer) visit(param.initializer, paramScopes);
+        }
+        return paramScopes;
+    };
+
+    const visitFunctionLike = (node: ts.FunctionLikeDeclarationBase, scopes: TsLexicalScope[]): void => {
+        visitDecorators(node, scopes);
+        if (
+            (ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) &&
+            node.name &&
+            ts.isComputedPropertyName(node.name)
+        ) {
+            visit(node.name.expression, scopes);
+        }
+        const typeScopes = visitTypeParameters(node.typeParameters, scopes);
+        const fnScope: TsLexicalScope = { bound: new Set() };
+        if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.name) {
+            fnScope.bound.add(node.name.text);
+        }
+        const fnScopes = visitParameters(node.parameters, typeScopes, fnScope, scopes);
+        if (node.type) visit(node.type, fnScopes);
+        if (node.body) {
+            if (ts.isBlock(node.body)) {
+                collectVarBindings(node.body, fnScope.bound);
+            }
+            visit(node.body, fnScopes);
+        }
+    };
+
+    const visitSignatureLike = (
+        node:
+            | ts.FunctionTypeNode
+            | ts.ConstructorTypeNode
+            | ts.CallSignatureDeclaration
+            | ts.ConstructSignatureDeclaration
+            | ts.MethodSignature
+            | ts.IndexSignatureDeclaration,
+        scopes: TsLexicalScope[],
+    ): void => {
+        if (ts.isMethodSignature(node) && ts.isComputedPropertyName(node.name)) {
+            visit(node.name.expression, scopes);
+        }
+        const typeScopes = visitTypeParameters(node.typeParameters, scopes);
+        const sigScope: TsLexicalScope = { bound: new Set() };
+        const sigScopes = visitParameters(node.parameters, typeScopes, sigScope, scopes);
+        if (node.type) visit(node.type, sigScopes);
+    };
+
+    const visitVariableDeclarationList = (
+        declList: ts.VariableDeclarationList,
+        targetScope: TsLexicalScope | null,
+        scopes: TsLexicalScope[],
+    ): void => {
+        if (targetScope && (declList.flags & ts.NodeFlags.BlockScoped) !== 0) {
+            for (const decl of declList.declarations) {
+                collectBindingNames(decl.name, targetScope.bound);
+            }
+        }
+        for (const decl of declList.declarations) {
+            if (decl.type) visit(decl.type, scopes);
+            visitBindingPatternExpressions(decl.name, scopes);
+            if (decl.initializer) visit(decl.initializer, scopes);
+        }
+    };
+
+    const visit = (node: ts.Node, scopes: TsLexicalScope[]): void => {
+        if (ts.isIdentifier(node)) {
+            if (!isBound(node.text, scopes)) free.add(node.text);
+            return;
+        }
+        if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isMetaProperty(node) || ts.isBreakOrContinueStatement(node) || ts.isJsxClosingElement(node)) {
+            return;
+        }
+        if (ts.isExportDeclaration(node)) {
+            if (!node.moduleSpecifier && node.exportClause && ts.isNamedExports(node.exportClause)) {
+                for (const el of node.exportClause.elements) {
+                    visit(el.propertyName ?? el.name, scopes);
+                }
+            }
+            return;
+        }
+        if (ts.isPropertyAccessExpression(node)) {
+            visit(node.expression, scopes);
+            return;
+        }
+        if (ts.isQualifiedName(node)) {
+            visit(node.left, scopes);
+            return;
+        }
+        if (ts.isShorthandPropertyAssignment(node)) {
+            visit(node.name, scopes);
+            if (node.objectAssignmentInitializer) visit(node.objectAssignmentInitializer, scopes);
+            return;
+        }
+        if (ts.isPropertyAssignment(node)) {
+            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes);
+            visit(node.initializer, scopes);
+            return;
+        }
+        if (ts.isPropertyDeclaration(node)) {
+            visitDecorators(node, scopes);
+            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes);
+            if (node.type) visit(node.type, scopes);
+            if (node.initializer) visit(node.initializer, scopes);
+            return;
+        }
+        if (ts.isPropertySignature(node)) {
+            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes);
+            if (node.type) visit(node.type, scopes);
+            return;
+        }
+        if (ts.isEnumDeclaration(node)) {
+            visitDecorators(node, scopes);
+            for (const member of node.members) {
+                if (ts.isComputedPropertyName(member.name)) visit(member.name.expression, scopes);
+                if (member.initializer) visit(member.initializer, scopes);
+            }
+            return;
+        }
+        if (ts.isEnumMember(node)) {
+            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes);
+            if (node.initializer) visit(node.initializer, scopes);
+            return;
+        }
+        if (ts.isNamedTupleMember(node)) {
+            visit(node.type, scopes);
+            return;
+        }
+        if (ts.isLabeledStatement(node)) {
+            visit(node.statement, scopes);
+            return;
+        }
+        if (ts.isJsxAttribute(node)) {
+            if (node.initializer) visit(node.initializer, scopes);
+            return;
+        }
+        if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+            if (ts.isIdentifier(node.tagName)) {
+                if (!/^[a-z]/.test(node.tagName.text)) visit(node.tagName, scopes);
+            } else if (ts.isPropertyAccessExpression(node.tagName)) {
+                visit(node.tagName, scopes);
+            }
+            if (node.typeArguments) {
+                for (const ta of node.typeArguments) visit(ta, scopes);
+            }
+            visit(node.attributes, scopes);
+            return;
+        }
+        if (ts.isImportTypeNode(node)) {
+            if (node.typeArguments) {
+                for (const ta of node.typeArguments) visit(ta, scopes);
+            }
+            return;
+        }
+        if (ts.isTypePredicateNode(node)) {
+            if (node.type) visit(node.type, scopes);
+            return;
+        }
+        if (ts.isInferTypeNode(node)) {
+            if (node.typeParameter.constraint) visit(node.typeParameter.constraint, scopes);
+            return;
+        }
+        if (ts.isConditionalTypeNode(node)) {
+            visit(node.checkType, scopes);
+            visit(node.extendsType, scopes);
+            const inferScope: TsLexicalScope = { bound: new Set() };
+            collectInferTypeNames(node.extendsType, inferScope.bound);
+            visit(node.trueType, inferScope.bound.size > 0 ? [...scopes, inferScope] : scopes);
+            visit(node.falseType, scopes);
+            return;
+        }
+        if (ts.isMappedTypeNode(node)) {
+            if (node.typeParameter.constraint) visit(node.typeParameter.constraint, scopes);
+            if (node.typeParameter.default) visit(node.typeParameter.default, scopes);
+            const mappedScope: TsLexicalScope = { bound: new Set([node.typeParameter.name.text]) };
+            const mappedScopes = [...scopes, mappedScope];
+            if (node.nameType) visit(node.nameType, mappedScopes);
+            if (node.type) visit(node.type, mappedScopes);
+            return;
+        }
+        if (
+            ts.isFunctionDeclaration(node) ||
+            ts.isFunctionExpression(node) ||
+            ts.isArrowFunction(node) ||
+            ts.isMethodDeclaration(node) ||
+            ts.isGetAccessorDeclaration(node) ||
+            ts.isSetAccessorDeclaration(node) ||
+            ts.isConstructorDeclaration(node)
+        ) {
+            visitFunctionLike(node, scopes);
+            return;
+        }
+        if (
+            ts.isFunctionTypeNode(node) ||
+            ts.isConstructorTypeNode(node) ||
+            ts.isCallSignatureDeclaration(node) ||
+            ts.isConstructSignatureDeclaration(node) ||
+            ts.isMethodSignature(node) ||
+            ts.isIndexSignatureDeclaration(node)
+        ) {
+            visitSignatureLike(node, scopes);
+            return;
+        }
+        if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+            visitDecorators(node, scopes);
+            const typeScopes = visitTypeParameters(node.typeParameters, scopes);
+            if (node.heritageClauses) {
+                for (const hc of node.heritageClauses) visit(hc, typeScopes);
+            }
+            const classScope: TsLexicalScope = { bound: new Set() };
+            if (ts.isClassExpression(node) && node.name) classScope.bound.add(node.name.text);
+            const classScopes = [...typeScopes, classScope];
+            for (const member of node.members) visit(member, classScopes);
+            return;
+        }
+        if (ts.isClassStaticBlockDeclaration(node)) {
+            const staticScope: TsLexicalScope = { bound: new Set() };
+            collectVarBindings(node.body, staticScope.bound);
+            visit(node.body, [...scopes, staticScope]);
+            return;
+        }
+        if (ts.isInterfaceDeclaration(node)) {
+            const typeScopes = visitTypeParameters(node.typeParameters, scopes);
+            if (node.heritageClauses) {
+                for (const hc of node.heritageClauses) visit(hc, typeScopes);
+            }
+            for (const member of node.members) visit(member, typeScopes);
+            return;
+        }
+        if (ts.isTypeAliasDeclaration(node)) {
+            const typeScopes = visitTypeParameters(node.typeParameters, scopes);
+            visit(node.type, typeScopes);
+            return;
+        }
+        if (ts.isBlock(node)) {
+            const blockScope: TsLexicalScope = { bound: new Set() };
+            collectDirectLexicalBindings(node.statements, blockScope.bound, sf);
+            const blockScopes = [...scopes, blockScope];
+            for (const stmt of node.statements) visit(stmt, blockScopes);
+            return;
+        }
+        if (ts.isCaseBlock(node)) {
+            const caseScope: TsLexicalScope = { bound: new Set() };
+            for (const clause of node.clauses) {
+                collectDirectLexicalBindings(clause.statements, caseScope.bound, sf);
+            }
+            const caseScopes = [...scopes, caseScope];
+            for (const clause of node.clauses) visit(clause, caseScopes);
+            return;
+        }
+        if (ts.isModuleDeclaration(node)) {
+            if (node.body) visit(node.body, scopes);
+            return;
+        }
+        if (ts.isModuleBlock(node)) {
+            const modScope: TsLexicalScope = { bound: new Set() };
+            for (const stmt of node.statements) {
+                if (!isVarScopeBoundary(stmt)) collectVarBindings(stmt, modScope.bound);
+            }
+            collectDirectLexicalBindings(node.statements, modScope.bound, sf);
+            const modScopes = [...scopes, modScope];
+            for (const stmt of node.statements) visit(stmt, modScopes);
+            return;
+        }
+        if (ts.isForStatement(node)) {
+            const forScope: TsLexicalScope = { bound: new Set() };
+            const forScopes = [...scopes, forScope];
+            if (node.initializer) {
+                if (ts.isVariableDeclarationList(node.initializer)) {
+                    visitVariableDeclarationList(node.initializer, forScope, forScopes);
+                } else {
+                    visit(node.initializer, scopes);
+                }
+            }
+            if (node.condition) visit(node.condition, forScopes);
+            if (node.incrementor) visit(node.incrementor, forScopes);
+            visit(node.statement, forScopes);
+            return;
+        }
+        if (ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+            const forScope: TsLexicalScope = { bound: new Set() };
+            const forScopes = [...scopes, forScope];
+            if (ts.isVariableDeclarationList(node.initializer)) {
+                visitVariableDeclarationList(node.initializer, forScope, forScopes);
+            } else {
+                visit(node.initializer, scopes);
+            }
+            visit(node.expression, forScopes);
+            visit(node.statement, forScopes);
+            return;
+        }
+        if (ts.isCatchClause(node)) {
+            const catchScope: TsLexicalScope = { bound: new Set() };
+            const catchScopes = [...scopes, catchScope];
+            if (node.variableDeclaration) {
+                if (node.variableDeclaration.type) visit(node.variableDeclaration.type, scopes);
+                collectBindingNames(node.variableDeclaration.name, catchScope.bound);
+                visitBindingPatternExpressions(node.variableDeclaration.name, catchScopes);
+            }
+            visit(node.block, catchScopes);
+            return;
+        }
+        if (ts.isVariableDeclarationList(node)) {
+            visitVariableDeclarationList(node, null, scopes);
+            return;
+        }
+        ts.forEachChild(node, child => visit(child, scopes));
+    };
+
+    const moduleScope: TsLexicalScope = { bound: new Set() };
+    for (const stmt of sf.statements) {
+        if (!isVarScopeBoundary(stmt)) collectVarBindings(stmt, moduleScope.bound);
+    }
+    collectDirectLexicalBindings(sf.statements, moduleScope.bound, sf);
+    const rootScopes = [moduleScope];
+    for (const stmt of sf.statements) visit(stmt, rootScopes);
+    return free;
 }
 
 /**
@@ -893,7 +1415,7 @@ export function compileTypeScript(
         }
 
         for (const [nodeId, node] of members) {
-            const names = tsIdentifierNames(node.code.join('\n'), outFilePath);
+            const names = tsFreeIdentifierNames(node.code.join('\n'), outFilePath);
             const own = new Set<string>();
             for (const line of node.imports) {
                 const parsed = splitTsImport(line);
@@ -923,6 +1445,21 @@ export function compileTypeScript(
             };
 
             for (const target of node.uses) {
+                if (target.startsWith('lib:')) {
+                    const externalLib = tsLibraryImport(target, outFilePath, config.compile?.outDir);
+                    if (externalLib) {
+                        if (!library.has(target)) {
+                            error(`${nodeId} uses ${target}, which is not in the library.`);
+                        }
+                        const item = splitTsImport(externalLib)[0];
+                        if (item?.binding && names.has(item.binding)) {
+                            crossModule.push(externalLib);
+                            own.add(item.binding);
+                            bind(item.binding, `"${externalLib}"`, nodeId);
+                        }
+                        continue;
+                    }
+                }
                 const used = valid.get(target);
                 if (!used) {
                     error(`${nodeId} uses ${target}, which ${nodes.has(target) ? 'did not compile' : 'does not exist'}.`);

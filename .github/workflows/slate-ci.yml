@@ -42,6 +42,11 @@ on:
         required: false
         type: string
         default: ''
+      allow_library_in_out_dir:
+        description: 'Optional boolean string ("true" or "false") overriding slate.json ci.allowLibraryInOutDir for incremental burn-down'
+        required: false
+        type: string
+        default: ''
       node_version:
         description: 'Node.js version used to compile and execute the standalone Slate CI CLI'
         required: false
@@ -109,6 +114,7 @@ jobs:
           SRC_ROOTS: ${{ inputs.src_roots || '' }}
           TEST_ROOTS: ${{ inputs.test_roots || '' }}
           REQUIRE_TESTS: ${{ inputs.require_tests || '' }}
+          ALLOW_LIBRARY_IN_OUT_DIR: ${{ inputs.allow_library_in_out_dir || '' }}
         run: |
           ARGS=(--workspace "$PROJECT_DIR")
           if [ -n "$SRC_ROOTS" ]; then
@@ -121,6 +127,11 @@ jobs:
             ARGS+=(--require-tests)
           elif [ "$REQUIRE_TESTS" = "false" ]; then
             ARGS+=(--no-require-tests)
+          fi
+          if [ "$ALLOW_LIBRARY_IN_OUT_DIR" = "true" ]; then
+            ARGS+=(--allow-library-in-out-dir)
+          elif [ "$ALLOW_LIBRARY_IN_OUT_DIR" = "false" ]; then
+            ARGS+=(--no-allow-library-in-out-dir)
           fi
           node .slate-ci-tool/vscode-extension/out/cli/slate_verify_ci.js "${ARGS[@]}"
 

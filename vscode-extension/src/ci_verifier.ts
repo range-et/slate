@@ -15,12 +15,14 @@ export interface ResolvedCiConfig {
     srcRoots: string[];
     testRoots: string[];
     requireTests: boolean;
+    allowLibraryInOutDir: boolean;
 }
 
 export interface CiVerifyOptions {
     srcRoots?: string[];
     testRoots?: string[];
     requireTests?: boolean;
+    allowLibraryInOutDir?: boolean;
 }
 
 export interface SchemaCheckResult {
@@ -52,7 +54,9 @@ export interface ParityCheckResult {
 export interface DriftCheckResult {
     valid: boolean;
     errors: string[];
+    warnings: string[];
     filesChecked: string[];
+    skippedLibraryFiles: string[];
 }
 
 export interface TestPillarResult {
@@ -83,6 +87,7 @@ export interface CiVerificationReport {
         code: CiPillarStatus & {
             parityFilesChecked: string[];
             driftFilesChecked: string[];
+            skippedLibraryFiles?: string[];
         };
         test: TestPillarResult;
     };
@@ -190,7 +195,11 @@ export function resolveCiConfig(config?: SlateConfig | null, overrides?: Partial
         ? overrides.requireTests
         : (config?.ci?.requireTests === true);
 
-    return { srcRoots, testRoots, requireTests };
+    const allowLibraryInOutDir = typeof overrides?.allowLibraryInOutDir === 'boolean'
+        ? overrides.allowLibraryInOutDir
+        : (config?.ci?.allowLibraryInOutDir === true);
+
+    return { srcRoots, testRoots, requireTests, allowLibraryInOutDir };
 }
 
 /** Validate a node object against `contracts/slate-node.schema.json` using Ajv plus whitespace/JPL-60 checks. */
@@ -581,24 +590,27 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
 }
 
 /** Verify compiled output matches committed disk output in `compile.outDir` (default `src`). */
-export function checkProjectDrift(projectDir: string): DriftCheckResult {
+export function checkProjectDrift(projectDir: string, options?: { allowLibraryInOutDir?: boolean }): DriftCheckResult {
     const errors: string[] = [];
+    const warnings: string[] = [];
     const filesChecked: string[] = [];
+    const skippedLibraryFiles: string[] = [];
     const configPath = path.join(projectDir, 'slate', 'slate.json');
     if (!fs.existsSync(configPath)) {
-        return { valid: true, errors: [], filesChecked };
+        return { valid: true, errors: [], warnings: [], filesChecked, skippedLibraryFiles };
     }
 
     const config = parseConfig(fs.readFileSync(configPath, 'utf8'));
     if (!config.compile) {
-        return { valid: true, errors: [], filesChecked };
+        return { valid: true, errors: [], warnings: [], filesChecked, skippedLibraryFiles };
     }
 
+    const { allowLibraryInOutDir } = resolveCiConfig(config, options);
     const outDirRel = (config.compile.outDir ?? 'src').replace(/\\/g, '/').replace(/\/+$/, '');
     const outDir = path.resolve(projectDir, outDirRel);
     if (!fs.existsSync(outDir)) {
         errors.push(`[COMPILE_DRIFT] Output directory "${outDirRel}" does not exist in project ${projectDir}. Compiled output must be generated and committed.`);
-        return { valid: false, errors, filesChecked };
+        return { valid: false, errors, warnings, filesChecked, skippedLibraryFiles };
     }
 
     const nodes = new Map<string, SlateNode>();
@@ -614,7 +626,7 @@ export function checkProjectDrift(projectDir: string): DriftCheckResult {
     }
 
     const library = new Map<string, CallableSignature>();
-    const { documents } = readProjectLibrary(projectDir, config);
+    const { documents, libraryFiles } = readProjectLibrary(projectDir, config);
     for (const doc of documents) {
         for (const unit of doc.units.filter(item => item.parentId === null)) {
             const sig = unitSignature(unit, doc.units);
@@ -652,6 +664,7 @@ export function checkProjectDrift(projectDir: string): DriftCheckResult {
     }
 
     if (fs.existsSync(outDir)) {
+        const cleanOutPrefix = outDirRel.replace(/^\.\//, '');
         const diskFiles = fs.readdirSync(outDir, { recursive: true })
             .map(String)
             .filter(name => (tsMode ? /\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(name) : name.endsWith('.py')))
@@ -659,7 +672,19 @@ export function checkProjectDrift(projectDir: string): DriftCheckResult {
 
         for (const diskRel of diskFiles) {
             if (!compiledRelativePaths.has(diskRel)) {
-                errors.push(`[COMPILE_DRIFT] Unexpected extra file in ${outDirRel}: ${diskRel}`);
+                const cleanDiskRel = diskRel.replace(/^\.\//, '');
+                const projectRel = cleanOutPrefix && cleanOutPrefix !== '.'
+                    ? `${cleanOutPrefix}/${cleanDiskRel}`
+                    : cleanDiskRel;
+                if (libraryFiles.has(projectRel) && allowLibraryInOutDir) {
+                    skippedLibraryFiles.push(projectRel);
+                    warnings.push(`[LIBRARY_BURN_DOWN] Library file "${projectRel}" inside "${outDirRel}" skipped during compile drift check (ci.allowLibraryInOutDir=true).`);
+                    continue;
+                }
+                const hint = libraryFiles.has(projectRel)
+                    ? ' (file is listed in slate.json library; set ci.allowLibraryInOutDir: true or pass --allow-library-in-out-dir during incremental burn-down)'
+                    : '';
+                errors.push(`[COMPILE_DRIFT] Unexpected extra file in ${outDirRel}: ${diskRel}${hint}`);
             }
         }
     }
@@ -667,7 +692,9 @@ export function checkProjectDrift(projectDir: string): DriftCheckResult {
     return {
         valid: errors.length === 0,
         errors,
+        warnings,
         filesChecked,
+        skippedLibraryFiles,
     };
 }
 
@@ -1053,7 +1080,7 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
     }
 
     const parityRes = checkProjectParity(resolvedProjectDir, { srcRoots: resolvedCi.srcRoots });
-    const driftRes = checkProjectDrift(resolvedProjectDir);
+    const driftRes = checkProjectDrift(resolvedProjectDir, { allowLibraryInOutDir: resolvedCi.allowLibraryInOutDir });
     const codeErrors = [...parityRes.errors, ...driftRes.errors];
 
     const testRes = checkProjectTests(resolvedProjectDir, {
@@ -1062,7 +1089,7 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
     });
 
     const errors = [...schemaErrors, ...stubErrors, ...codeErrors, ...testRes.errors];
-    const warnings = [...stubWarnings, ...testRes.warnings];
+    const warnings = [...stubWarnings, ...driftRes.warnings, ...testRes.warnings];
 
     return {
         valid: errors.length === 0,
@@ -1074,8 +1101,10 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
             code: {
                 valid: codeErrors.length === 0,
                 errors: codeErrors,
+                ...(driftRes.warnings.length > 0 ? { warnings: driftRes.warnings } : {}),
                 parityFilesChecked: parityRes.scannedFiles,
                 driftFilesChecked: driftRes.filesChecked,
+                ...(driftRes.skippedLibraryFiles.length > 0 ? { skippedLibraryFiles: driftRes.skippedLibraryFiles } : {}),
             },
             test: testRes,
         },
@@ -1152,7 +1181,7 @@ export function formatCiReportText(report: CiVerificationReport): string {
     const lines: string[] = [];
     const badge = (ok: boolean) => (ok ? 'PASS' : 'FAIL');
     lines.push(`Slate 4-Pillar CI Verification: ${report.valid ? 'PASSED' : 'FAILED'} (${report.projectDir})`);
-    lines.push(`  Scope: srcRoots=[${report.config.srcRoots.join(', ')}], testRoots=[${report.config.testRoots.join(', ')}], requireTests=${report.config.requireTests}`);
+    lines.push(`  Scope: srcRoots=[${report.config.srcRoots.join(', ')}], testRoots=[${report.config.testRoots.join(', ')}], requireTests=${report.config.requireTests}, allowLibraryInOutDir=${report.config.allowLibraryInOutDir}`);
     lines.push(`  [1/4 Schema] ${badge(report.pillars.schema.valid)} (${report.stats.nodesCount} nodes, ${report.stats.flowsCount} flows)`);
     lines.push(`  [2/4 Stub]   ${badge(report.pillars.stub.valid)} (strict typing, JPL-60 <=60 lines, intent+contract)`);
     lines.push(`  [3/4 Code]   ${badge(report.pillars.code.valid)} (parity files=${report.stats.parityFilesChecked}, drift files=${report.stats.driftFilesChecked})`);

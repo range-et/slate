@@ -467,6 +467,177 @@ export function splitTsImport(statement: string): TsImport[] {
     return results;
 }
 
+/** Whether a TypeScript/JavaScript module specifier refers to internal `slate` / `slate.*` pseudo-modules. */
+export function isForbiddenSlateTsModule(moduleName: string): boolean {
+    const clean = moduleName.trim().replace(/\\/g, '/').replace(/^(?:\.+\/)+/, '');
+    return clean === 'slate' || clean.startsWith('slate/') || clean.startsWith('slate.');
+}
+
+/** Find any `slate` / `slate.*` imports (ES imports, `require(...)`, or dynamic `import(...)`) in TypeScript/JavaScript source. */
+export function findForbiddenSlateTsImports(source: string, documentPath = '<memory>.tsx'): string[] {
+    const normalized = source.replace(/\r\n?/g, '\n');
+    const sf = ts.createSourceFile(documentPath, normalized, ts.ScriptTarget.Latest, true, scriptKindForPath(documentPath, normalized));
+    const found: string[] = [];
+    const pushUnique = (line: string) => {
+        if (line && !found.includes(line)) found.push(line);
+    };
+
+    const visit = (node: ts.Node): void => {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
+            if (isForbiddenSlateTsModule(node.moduleSpecifier.text)) {
+                const stmtText = node.getText(sf).trim();
+                const items = splitTsImport(stmtText);
+                if (items.length > 0) {
+                    for (const item of items) {
+                        if (isForbiddenSlateTsModule(item.module)) pushUnique(item.line);
+                    }
+                } else {
+                    pushUnique(stmtText);
+                }
+            }
+        } else if (
+            ts.isCallExpression(node)
+            && node.arguments.length === 1
+            && ts.isStringLiteralLike(node.arguments[0])
+            && (
+                (ts.isIdentifier(node.expression) && node.expression.text === 'require')
+                || node.expression.kind === ts.SyntaxKind.ImportKeyword
+            )
+        ) {
+            if (isForbiddenSlateTsModule(node.arguments[0].text)) {
+                pushUnique(node.getText(sf).trim());
+            }
+        }
+        ts.forEachChild(node, visit);
+    };
+
+    ts.forEachChild(sf, visit);
+    return found;
+}
+
+function hasParseDiagnosticInRange(sf: ts.SourceFile, from: number, to: number): boolean {
+    for (const diag of getParseDiagnostics(sf)) {
+        const start = diag.start ?? 0;
+        const end = start + (diag.length ?? 0);
+        if (start <= to && end >= from) return true;
+    }
+    return false;
+}
+
+/** Hoist valid leading top-level TypeScript/JavaScript imports out of a candidate implementation and flag any `slate.*` imports. */
+export function hoistLeadingTsImports(
+    source: string,
+    documentPath = '<memory>.tsx',
+): { implementation: string; imports: string[]; forbiddenImports: string[] } {
+    const normalized = source.replace(/\r\n?/g, '\n');
+    const sf = ts.createSourceFile(documentPath, normalized, ts.ScriptTarget.Latest, true, scriptKindForPath(documentPath, normalized));
+    const imports: string[] = [];
+    const forbiddenSet = new Set<string>(findForbiddenSlateTsImports(normalized, documentPath));
+    const stripSpans: Array<{ from: number; to: number }> = [];
+
+    for (const stmt of sf.statements) {
+        if (!ts.isImportDeclaration(stmt)) break;
+        const from = stmt.getStart(sf);
+        const to = stmt.getEnd();
+        if (hasParseDiagnosticInRange(sf, from, to)) break;
+        const stmtText = stmt.getText(sf).trim();
+        const items = splitTsImport(stmtText);
+        if (items.length === 0) break;
+        for (const item of items) {
+            if (isForbiddenSlateTsModule(item.module)) {
+                forbiddenSet.add(item.line);
+            } else if (!imports.includes(item.line)) {
+                imports.push(item.line);
+            }
+        }
+        stripSpans.push({ from, to });
+    }
+
+    let stripped = normalized;
+    if (stripSpans.length > 0) {
+        let out = '';
+        let pos = 0;
+        for (const span of stripSpans) {
+            out += normalized.slice(pos, span.from);
+            pos = span.to;
+        }
+        out += normalized.slice(pos);
+        stripped = out;
+    }
+
+    const lines = stripped.split('\n');
+    while (lines.length > 0 && lines[0].trim() === '') lines.shift();
+    while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+
+    return {
+        implementation: lines.join('\n'),
+        imports,
+        forbiddenImports: Array.from(forbiddenSet),
+    };
+}
+
+function unwrapTsExpression(expr: ts.Expression): ts.Expression {
+    let cur = expr;
+    while (
+        ts.isParenthesizedExpression(cur)
+        || ts.isAsExpression(cur)
+        || ts.isSatisfiesExpression(cur)
+        || ts.isTypeAssertionExpression(cur)
+        || ts.isNonNullExpression(cur)
+    ) {
+        cur = cur.expression;
+    }
+    return cur;
+}
+
+/** Return names of nested functions, arrow/function variable bindings, or classes defined directly inside a function body (excluding methods inside local classes). */
+export function findNestedTsDefinitions(source: string, documentPath = '<memory>.tsx'): string[] {
+    const names: string[] = [];
+    const sf = ts.createSourceFile(documentPath, source, ts.ScriptTarget.Latest, true, scriptKindForPath(documentPath, source));
+
+    const visit = (node: ts.Node, scope: 'module' | 'function' | 'class'): void => {
+        if (ts.isFunctionDeclaration(node)) {
+            if (scope === 'function' && node.name) {
+                names.push(node.name.text);
+            }
+            ts.forEachChild(node, child => visit(child, 'function'));
+            return;
+        }
+        if (ts.isClassDeclaration(node)) {
+            if (scope === 'function' && node.name) {
+                names.push(node.name.text);
+            }
+            ts.forEachChild(node, child => visit(child, 'class'));
+            return;
+        }
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+            const init = unwrapTsExpression(node.initializer);
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+                if (scope === 'function') {
+                    names.push(node.name.text);
+                }
+                ts.forEachChild(init, child => visit(child, 'function'));
+                return;
+            }
+        }
+        if (
+            ts.isFunctionExpression(node)
+            || ts.isArrowFunction(node)
+            || ts.isMethodDeclaration(node)
+            || ts.isGetAccessorDeclaration(node)
+            || ts.isSetAccessorDeclaration(node)
+            || ts.isConstructorDeclaration(node)
+        ) {
+            ts.forEachChild(node, child => visit(child, 'function'));
+            return;
+        }
+        ts.forEachChild(node, child => visit(child, scope));
+    };
+
+    ts.forEachChild(sf, child => visit(child, 'module'));
+    return names;
+}
+
 /**
  * Every identifier token (including JSX tag names and type references) referenced in the TypeScript/JS source.
  */

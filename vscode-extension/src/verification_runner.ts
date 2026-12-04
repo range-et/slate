@@ -1,3 +1,4 @@
+import { parser as pyParser } from '@lezer/python';
 import * as child_process from 'child_process';
 import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
@@ -7,8 +8,14 @@ import type { NodeVerificationResult, VerificationState } from './harness_protoc
 import { normalizeCompileOutputPath, tryNormalizeLanguage } from './language_types';
 import type { SlateNode } from './slate_folder';
 import { codeText } from './slate_folder';
-import { identifierNames, parseModule, sourceHash, topLevelBindings } from './python_adapter';
+import { identifierNames, parseModule, sourceHash, splitImport, topLevelBindings, type PythonImport } from './python_adapter';
 import { containsJsxSyntax, parseTsModule, scriptKindForPath, splitTsImport } from './ts_adapter';
+
+export type PythonValidateCallMode = 'strict' | 'lax' | 'off';
+
+function isValidValidateCallMode(value: unknown): value is PythonValidateCallMode {
+    return value === 'strict' || value === 'lax' || value === 'off';
+}
 
 export interface GeneratedVerification {
     moduleContent: string;
@@ -17,15 +24,17 @@ export interface GeneratedVerification {
 }
 
 /**
- * Collects transitive `context` + `uses` dependencies while expanding `classOwner` frames/siblings
- * and split `kind: 'class'` frames with all of their owned methods.
+ * Collects transitive `context` + `uses` dependencies while expanding `classOwner` frames/siblings,
+ * split `kind: 'class'` frames with all of their owned methods, and same-folder `kind: 'prelude'` nodes.
  */
 export function collectExpandedDependencies(
     rootId: string,
     rootNode: SlateNode,
     allNodes: ReadonlyMap<string, SlateNode>,
 ): { dependencies: Map<string, SlateNode>; missingDeps: string[] } {
+    const folderOf = (id: string) => (id.includes('/') ? id.slice(0, id.lastIndexOf('/')) : '');
     const methodsByOwner = new Map<string, string[]>();
+    const preludesByFolder = new Map<string, string[]>();
     for (const [candidateId, candidateNode] of allNodes) {
         if (candidateNode.classOwner) {
             let list = methodsByOwner.get(candidateNode.classOwner);
@@ -35,8 +44,20 @@ export function collectExpandedDependencies(
             }
             list.push(candidateId);
         }
+        if (candidateNode.kind === 'prelude') {
+            const folder = folderOf(candidateId);
+            let list = preludesByFolder.get(folder);
+            if (!list) {
+                list = [];
+                preludesByFolder.set(folder, list);
+            }
+            list.push(candidateId);
+        }
     }
     for (const list of methodsByOwner.values()) {
+        list.sort();
+    }
+    for (const list of preludesByFolder.values()) {
         list.sort();
     }
 
@@ -57,6 +78,9 @@ export function collectExpandedDependencies(
         for (const subId of [...depNode.context, ...depNode.uses]) {
             visit(subId);
         }
+        for (const preludeId of preludesByFolder.get(folderOf(depId)) ?? []) {
+            visit(preludeId);
+        }
         if (depNode.kind === 'class') {
             for (const methodId of methodsByOwner.get(depId) ?? []) {
                 visit(methodId);
@@ -70,7 +94,7 @@ export function collectExpandedDependencies(
         dependencies.set(depId, depNode);
     };
 
-    const extraSeeds: string[] = [];
+    const extraSeeds: string[] = [...(preludesByFolder.get(folderOf(rootId)) ?? [])];
     if (rootNode.classOwner) {
         extraSeeds.push(rootNode.classOwner);
         for (const methodId of methodsByOwner.get(rootNode.classOwner) ?? []) {
@@ -696,11 +720,272 @@ export function formatCasesAsTs(node: SlateNode, cases: unknown[], language: 'ty
     return lines;
 }
 
+function hasRelativePythonImports(source: string): boolean {
+    const normalized = source.replace(/\r\n?/g, '\n');
+    const cursor = pyParser.parse(normalized).cursor();
+    do {
+        if (cursor.name !== 'ImportStatement') continue;
+        const stmt = normalized.slice(cursor.from, cursor.to);
+        if (splitImport(stmt).some(item => item.module.startsWith('.'))) {
+            return true;
+        }
+    } while (cursor.next());
+    return /^[ \t]*from[ \t]+\.+[A-Za-z0-9_.]*[ \t]+import[ \t]+/m.test(normalized);
+}
+
+function resolvePythonPkgSegments(node: SlateNode, nodeId?: string): string[] {
+    const ownerOrId = node.classOwner ?? nodeId ?? '';
+    const norm = normalizeCompileOutputPath(ownerOrId);
+    if (!norm) return [];
+    const parts = norm.split('/');
+    if (parts.length <= 1) return [];
+    const folderParts = parts.slice(0, -1);
+    return folderParts.every(seg => PY_IDENTIFIER.test(seg)) ? folderParts : [];
+}
+
+function extractCheckFutureAndImports(checkLines: readonly string[]): {
+    futureImports: string[];
+    bodyLines: string[];
+    importedLines: Set<string>;
+} {
+    const normalized = checkLines.join('\n').replace(/\r\n?/g, '\n');
+    const tree = pyParser.parse(normalized);
+    const futureImports: string[] = [];
+    const seenFuture = new Set<string>();
+    const importedLines = new Set<string>();
+    const removeSpans: Array<{ from: number; to: number }> = [];
+
+    for (let child = tree.topNode.firstChild; child; child = child.nextSibling) {
+        if (child.name !== 'ImportStatement') continue;
+        const stmt = normalized.slice(child.from, child.to);
+        const items = splitImport(stmt);
+        if (items.length === 0) continue;
+        if (items.every(item => item.module === '__future__')) {
+            for (const item of items) {
+                if (!seenFuture.has(item.line)) {
+                    seenFuture.add(item.line);
+                    futureImports.push(item.line);
+                }
+            }
+            let spanFrom = child.from;
+            let spanTo = child.to;
+            const lineStart = normalized.lastIndexOf('\n', spanFrom - 1) + 1;
+            if (/^[ \t]*$/.test(normalized.slice(lineStart, spanFrom))) {
+                spanFrom = lineStart;
+            }
+            if (normalized[spanTo] === '\n') {
+                spanTo += 1;
+            }
+            removeSpans.push({ from: spanFrom, to: spanTo });
+        } else {
+            for (const item of items) {
+                importedLines.add(item.line);
+            }
+        }
+    }
+
+    if (removeSpans.length === 0) {
+        return { futureImports, bodyLines: [...checkLines], importedLines };
+    }
+
+    let stripped = '';
+    let pos = 0;
+    for (const span of removeSpans) {
+        stripped += normalized.slice(pos, span.from);
+        pos = span.to;
+    }
+    stripped += normalized.slice(pos);
+    const bodyLines = stripped.split('\n');
+    while (bodyLines.length > 0 && bodyLines[0].trim() === '') bodyLines.shift();
+    while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1].trim() === '') bodyLines.pop();
+    return { futureImports, bodyLines, importedLines };
+}
+
+function buildPythonValidateCallBlock(
+    targetExpr: string,
+    mode: PythonValidateCallMode,
+    kind: 'function' | 'ownerMember',
+    memberName?: string,
+): string {
+    if (mode === 'off') return '';
+    const strictFlag = mode === 'strict' ? 'True' : 'False';
+    const applyLines = kind === 'ownerMember'
+        ? [
+            `    _slate_raw_member = ${targetExpr}.__dict__.get(${JSON.stringify(memberName)})`,
+            `    if isinstance(_slate_raw_member, staticmethod):`,
+            `        setattr(${targetExpr}, ${JSON.stringify(memberName)}, staticmethod(_slate_wrap_validate_call(_slate_raw_member.__func__, _slate_cfg)))`,
+            `    elif isinstance(_slate_raw_member, classmethod):`,
+            `        setattr(${targetExpr}, ${JSON.stringify(memberName)}, classmethod(_slate_wrap_validate_call(_slate_raw_member.__func__, _slate_cfg)))`,
+            `    elif _slate_raw_member is not None and not isinstance(_slate_raw_member, property):`,
+            `        setattr(${targetExpr}, ${JSON.stringify(memberName)}, _slate_wrap_validate_call(_slate_raw_member, _slate_cfg))`,
+        ].join('\n')
+        : `    ${targetExpr} = _slate_wrap_validate_call(${targetExpr}, _slate_cfg)`;
+
+    return `
+# Pydantic contract validation (S-513)
+try:
+    import functools as _slate_functools, inspect as _slate_inspect, numbers as _slate_numbers, types as _slate_types
+    from typing import Any as _slate_Any
+    from pydantic import ConfigDict, validate_call
+    def _slate_norm_ret(_slate_v):
+        if isinstance(_slate_v, bool):
+            return _slate_v
+        if type(_slate_v).__module__ == 'numpy' and isinstance(_slate_v, _slate_numbers.Integral):
+            return int(_slate_v)
+        if type(_slate_v) is tuple:
+            return tuple(_slate_norm_ret(_slate_x) for _slate_x in _slate_v)
+        if isinstance(_slate_v, list):
+            return [_slate_norm_ret(_slate_x) for _slate_x in _slate_v]
+        if isinstance(_slate_v, dict):
+            return {_slate_norm_ret(_slate_k): _slate_norm_ret(_slate_val) for _slate_k, _slate_val in _slate_v.items()}
+        return _slate_v
+    def _slate_patch_reval_validator(_slate_vc):
+        try:
+            from pydantic._internal._generate_schema import GenerateSchema as _SlateGenerateSchema
+            from pydantic.plugin._schema_validator import create_schema_validator as _slate_create_sv
+            import pydantic_core as _slate_pc
+            _slate_w = _slate_vc.__closure__[0].cell_contents.__self__
+            if getattr(_slate_w.config_wrapper, 'revalidate_instances', 'never') != 'never':
+                return _slate_vc
+            def _slate_patch_schema(_slate_obj):
+                _slate_changed = False
+                if isinstance(_slate_obj, dict):
+                    _slate_out = {}
+                    for _slate_k, _slate_v in _slate_obj.items():
+                        _slate_pv, _slate_c = _slate_patch_schema(_slate_v)
+                        _slate_out[_slate_k] = _slate_pv
+                        if _slate_c:
+                            _slate_changed = True
+                    if _slate_out.get('type') == 'model' and isinstance(_slate_out.get('cls'), type):
+                        _slate_mcfg = _slate_out.get('config')
+                        if isinstance(_slate_mcfg, dict) and _slate_mcfg.get('revalidate_instances') in ('always', 'subclass-instances'):
+                            _slate_changed = True
+                            _slate_cls = _slate_out['cls']
+                            _slate_ref = _slate_out.pop('ref', None)
+                            _slate_wrapped_schema = _slate_pc.core_schema.union_schema([
+                                _slate_pc.core_schema.is_instance_schema(_slate_cls),
+                                _slate_out,
+                            ])
+                            if _slate_ref is not None:
+                                _slate_wrapped_schema['ref'] = _slate_ref
+                            return _slate_wrapped_schema, True
+                    return _slate_out, _slate_changed
+                if isinstance(_slate_obj, list):
+                    _slate_list = []
+                    for _slate_item in _slate_obj:
+                        _slate_pv, _slate_c = _slate_patch_schema(_slate_item)
+                        _slate_list.append(_slate_pv)
+                        if _slate_c:
+                            _slate_changed = True
+                    return _slate_list, _slate_changed
+                return _slate_obj, False
+            _slate_core_cfg = _slate_w.config_wrapper.core_config(title=_slate_w.qualname)
+            _slate_gs = _SlateGenerateSchema(_slate_w.config_wrapper, _slate_w.ns_resolver)
+            _slate_patched, _slate_did = _slate_patch_schema(_slate_gs.clean_schema(_slate_gs.generate_schema(_slate_w.function)))
+            if _slate_did:
+                _slate_w.__pydantic_validator__ = _slate_create_sv(
+                    _slate_patched, _slate_w.schema_type, _slate_w.module, _slate_w.qualname,
+                    'validate_call', _slate_core_cfg, _slate_w.config_wrapper.plugin_settings,
+                )
+            if _slate_w.validate_return:
+                _slate_sig = _slate_inspect.signature(_slate_w.function)
+                _slate_rt = _slate_sig.return_annotation if _slate_sig.return_annotation is not _slate_sig.empty else _slate_Any
+                _slate_gs_ret = _SlateGenerateSchema(_slate_w.config_wrapper, _slate_w.ns_resolver)
+                _slate_patched_ret, _slate_did_ret = _slate_patch_schema(_slate_gs_ret.clean_schema(_slate_gs_ret.generate_schema(_slate_rt)))
+                if _slate_did_ret:
+                    _slate_ret_sv = _slate_create_sv(
+                        _slate_patched_ret, _slate_w.schema_type, _slate_w.module, _slate_w.qualname,
+                        'validate_call', _slate_core_cfg, _slate_w.config_wrapper.plugin_settings,
+                    )
+                    _slate_w.__return_pydantic_validator__ = _slate_ret_sv.validate_python
+        except Exception:
+            pass
+        return _slate_vc
+    def _slate_wrap_validate_call(_slate_fn, _slate_cfg):
+        if isinstance(_slate_fn, type) or not hasattr(_slate_fn, '__globals__'):
+            try:
+                return _slate_patch_reval_validator(validate_call(config=_slate_cfg, validate_return=True)(_slate_fn))
+            except Exception:
+                return _slate_fn
+        _slate_sig = _slate_inspect.signature(_slate_fn)
+        _slate_parts = []
+        _slate_in_posonly = False
+        _slate_seen_kw_star = False
+        for _slate_p in _slate_sig.parameters.values():
+            if _slate_p.kind == _slate_inspect.Parameter.POSITIONAL_ONLY:
+                _slate_in_posonly = True
+                _slate_parts.append(f'{_slate_p.name}=None' if _slate_p.default is not _slate_inspect.Parameter.empty else _slate_p.name)
+                continue
+            if _slate_in_posonly:
+                _slate_parts.append('/')
+                _slate_in_posonly = False
+            if _slate_p.kind == _slate_inspect.Parameter.POSITIONAL_OR_KEYWORD:
+                _slate_parts.append(f'{_slate_p.name}=None' if _slate_p.default is not _slate_inspect.Parameter.empty else _slate_p.name)
+            elif _slate_p.kind == _slate_inspect.Parameter.VAR_POSITIONAL:
+                _slate_parts.append(f'*{_slate_p.name}')
+                _slate_seen_kw_star = True
+            elif _slate_p.kind == _slate_inspect.Parameter.KEYWORD_ONLY:
+                if not _slate_seen_kw_star:
+                    _slate_parts.append('*')
+                    _slate_seen_kw_star = True
+                _slate_parts.append(f'{_slate_p.name}=None' if _slate_p.default is not _slate_inspect.Parameter.empty else _slate_p.name)
+            elif _slate_p.kind == _slate_inspect.Parameter.VAR_KEYWORD:
+                _slate_parts.append(f'**{_slate_p.name}')
+        if _slate_in_posonly:
+            _slate_parts.append('/')
+        _slate_ns = {}
+        exec(f"def _slate_arg_stub({', '.join(_slate_parts)}): return None", _slate_ns)
+        _slate_arg_fn = _slate_types.FunctionType(_slate_ns['_slate_arg_stub'].__code__, _slate_fn.__globals__, _slate_fn.__name__, _slate_fn.__defaults__)
+        _slate_arg_fn.__kwdefaults__ = _slate_fn.__kwdefaults__
+        _slate_anns = getattr(_slate_fn, '__annotations__', {})
+        _slate_arg_fn.__annotations__ = {k: v for k, v in _slate_anns.items() if k != 'return'}
+        _slate_arg_fn.__qualname__ = _slate_fn.__qualname__
+        _slate_arg_fn.__module__ = _slate_fn.__module__
+        if hasattr(_slate_fn, '__type_params__'):
+            _slate_arg_fn.__type_params__ = _slate_fn.__type_params__
+        _slate_arg_validator = _slate_patch_reval_validator(validate_call(config=_slate_cfg, validate_return=False)(_slate_arg_fn))
+        _slate_ret_validator = None
+        _slate_ret_ann = _slate_anns.get('return', _slate_inspect.Signature.empty)
+        if _slate_ret_ann is not _slate_inspect.Signature.empty and _slate_ret_ann is not None and _slate_ret_ann != 'None' and _slate_ret_ann is not _slate_Any and _slate_ret_ann != 'Any':
+            _slate_rns = {}
+            exec('def _slate_ret_stub(_slate_ret_val): return _slate_ret_val', _slate_rns)
+            _slate_ret_fn = _slate_types.FunctionType(_slate_rns['_slate_ret_stub'].__code__, _slate_fn.__globals__, _slate_fn.__name__)
+            _slate_ret_fn.__annotations__ = {'_slate_ret_val': _slate_ret_ann, 'return': _slate_ret_ann}
+            _slate_ret_fn.__qualname__ = _slate_fn.__qualname__
+            _slate_ret_fn.__module__ = _slate_fn.__module__
+            if hasattr(_slate_fn, '__type_params__'):
+                _slate_ret_fn.__type_params__ = _slate_fn.__type_params__
+            _slate_ret_validator = _slate_patch_reval_validator(validate_call(config=_slate_cfg, validate_return=True)(_slate_ret_fn))
+        if _slate_inspect.iscoroutinefunction(_slate_fn):
+            @_slate_functools.wraps(_slate_fn)
+            async def _slate_wrapped(*_slate_args, **_slate_kwargs):
+                _slate_arg_validator(*_slate_args, **_slate_kwargs)
+                _slate_res = await _slate_fn(*_slate_args, **_slate_kwargs)
+                if _slate_ret_validator is not None:
+                    _slate_ret_validator(_slate_norm_ret(_slate_res))
+                return _slate_res
+        else:
+            @_slate_functools.wraps(_slate_fn)
+            def _slate_wrapped(*_slate_args, **_slate_kwargs):
+                _slate_arg_validator(*_slate_args, **_slate_kwargs)
+                _slate_res = _slate_fn(*_slate_args, **_slate_kwargs)
+                if _slate_ret_validator is not None:
+                    _slate_ret_validator(_slate_norm_ret(_slate_res))
+                return _slate_res
+        return _slate_wrapped
+    _slate_cfg = ConfigDict(strict=${strictFlag}, arbitrary_types_allowed=True, revalidate_instances='never')
+${applyLines}
+except Exception:
+    pass
+`;
+}
+
 /** Generates python module and pytest test code for scoped per-node verification. */
 export function generateVerificationFiles(
     node: SlateNode,
     dependencies?: Map<string, SlateNode>,
     nodeId?: string,
+    options?: { validateCall?: PythonValidateCallMode; configOutDir?: string },
 ): GeneratedVerification {
     const hasCases = Array.isArray(node.cases) && node.cases.length > 0;
     const hasCheck = Array.isArray(node.check) && node.check.length > 0;
@@ -712,6 +997,9 @@ export function generateVerificationFiles(
     if (!PY_IDENTIFIER.test(node.name)) {
         throw new Error(`Invalid Python identifier for verification: "${node.name}".`);
     }
+
+    const validateCallMode: PythonValidateCallMode = options?.validateCall
+        ?? (isValidValidateCallMode(node.extra?.validateCall) ? node.extra.validateCall : 'strict');
 
     const futureImports: string[] = ['from __future__ import annotations'];
     const regularImports: string[] = ['import sys', 'import typing'];
@@ -757,6 +1045,7 @@ export function generateVerificationFiles(
     const siblingMethods: Array<[string, SlateNode]> = [];
     const emittedDepEntries: Array<[string, SlateNode]> = [];
     const depExportNames = new Set<string>();
+    const preludeExportNames = new Set<string>();
     if (dependencies && dependencies.size > 0) {
         for (const [depId, depNode] of dependencies.entries()) {
             if (depNode === node || (nodeId ? depId === nodeId : depId === node.name)) continue;
@@ -801,9 +1090,14 @@ export function generateVerificationFiles(
         if (depNode.code.length > 0) {
             targetBlocks.push(`\n# Context: ${depNode.name}`);
             targetBlocks.push(...depNode.code);
-            if (
-                depNode.kind !== 'prelude'
-                && !depNode.classOwner
+            if (depNode.kind === 'prelude') {
+                for (const binding of topLevelBindings(codeText(depNode))) {
+                    if (PY_IDENTIFIER.test(binding)) {
+                        preludeExportNames.add(binding);
+                    }
+                }
+            } else if (
+                !depNode.classOwner
                 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(depNode.name)
                 && topLevelBindings(codeText(depNode)).has(depNode.name)
             ) {
@@ -847,21 +1141,10 @@ export function generateVerificationFiles(
         const parsedMethod = parseModule(`${codeText(node)}\n`, '<verify-method>', node.name);
         const methodUnit = parsedMethod.units.find(u => u.parentId === null && u.name === node.name);
         ownerIsStaticMethod = Boolean(methodUnit?.decorators.some(d => d === 'staticmethod' || d.endsWith('.staticmethod')));
-        moduleParts.push(`
-# Pydantic contract validation (S-513)
-try:
-    from pydantic import ConfigDict, validate_call
-    _slate_raw_member = ${ownerNode.name}.__dict__.get(${JSON.stringify(node.name)})
-    _slate_cfg = ConfigDict(strict=True, arbitrary_types_allowed=True)
-    if isinstance(_slate_raw_member, staticmethod):
-        setattr(${ownerNode.name}, ${JSON.stringify(node.name)}, staticmethod(validate_call(config=_slate_cfg, validate_return=True)(_slate_raw_member.__func__)))
-    elif isinstance(_slate_raw_member, classmethod):
-        setattr(${ownerNode.name}, ${JSON.stringify(node.name)}, classmethod(validate_call(config=_slate_cfg, validate_return=True)(_slate_raw_member.__func__)))
-    elif _slate_raw_member is not None and not isinstance(_slate_raw_member, property):
-        setattr(${ownerNode.name}, ${JSON.stringify(node.name)}, validate_call(config=_slate_cfg, validate_return=True)(_slate_raw_member))
-except Exception:
-    pass
-`);
+        const validateBlock = buildPythonValidateCallBlock(ownerNode.name, validateCallMode, 'ownerMember', node.name);
+        if (validateBlock) {
+            moduleParts.push(validateBlock);
+        }
         if (postOwnerDepBlocks.length > 0) {
             moduleParts.push('# Dependent subclass/downstream nodes');
             moduleParts.push(...postOwnerDepBlocks);
@@ -873,24 +1156,85 @@ except Exception:
         moduleParts.push(`\n# Target implementation: ${node.name}`);
         moduleParts.push(...node.code);
 
-        // Pydantic strict parameter & return contract validation wrapper
-        moduleParts.push(`
-# Pydantic contract validation (S-513)
-try:
-    from pydantic import ConfigDict, validate_call
-    ${node.name} = validate_call(config=ConfigDict(strict=True, arbitrary_types_allowed=True), validate_return=True)(${node.name})
-except Exception:
-    pass
-`);
+        const validateBlock = buildPythonValidateCallBlock(node.name, validateCallMode, 'function');
+        if (validateBlock) {
+            moduleParts.push(validateBlock);
+        }
+    }
+
+    const moduleContent = moduleParts.join('\n') + '\n';
+    const pkgSegments = hasRelativePythonImports(moduleContent) ? resolvePythonPkgSegments(node, nodeId) : [];
+    const implImportModule = pkgSegments.length > 0
+        ? `${pkgSegments.join('.')}.${node.name}_impl`
+        : `${node.name}_impl`;
+
+    const checkExtracted = hasCheck && node.check
+        ? extractCheckFutureAndImports(node.check)
+        : { futureImports: [] as string[], bodyLines: [] as string[], importedLines: new Set<string>() };
+
+    let casesLines: string[] = [];
+    if (hasCases && node.cases) {
+        const parsedTarget = parseModule(`${codeText(node)}\n`, '<verify>', node.name);
+        const targetUnit = parsedTarget.units.find(u => u.parentId === null && u.name === node.name);
+        casesLines = formatCasesAsPython(node.name, node.cases, {
+            returnAnnotation: targetUnit?.returnAnnotation,
+            ownerClassName: ownerNode?.name,
+            isStaticMethod: ownerIsStaticMethod,
+        });
     }
 
     const primaryExportName = ownerNode ? ownerNode.name : node.name;
-    const checkTopBindings = hasCheck && node.check
-        ? topLevelBindings(node.check.join('\n'))
+    const checkBodyText = checkExtracted.bodyLines.join('\n');
+    const checkTopBindings = checkBodyText.length > 0
+        ? topLevelBindings(checkBodyText)
         : new Set<string>();
-    const extraTestImports = Array.from(depExportNames)
-        .filter(name => name !== primaryExportName && name !== node.name && name !== 'pytest' && !checkTopBindings.has(name))
-        .sort();
+    const referencedTestNames = new Set<string>();
+    if (checkBodyText.length > 0) {
+        for (const ident of identifierNames(checkBodyText)) {
+            referencedTestNames.add(ident);
+        }
+    }
+    if (casesLines.length > 0) {
+        for (const ident of identifierNames(casesLines.join('\n'))) {
+            referencedTestNames.add(ident);
+        }
+    }
+
+    const extraTestImportSet = new Set<string>();
+    for (const name of depExportNames) {
+        if (name !== primaryExportName && name !== node.name && name !== 'pytest' && !checkTopBindings.has(name)) {
+            extraTestImportSet.add(name);
+        }
+    }
+    for (const name of preludeExportNames) {
+        if (
+            referencedTestNames.has(name)
+            && name !== primaryExportName
+            && name !== node.name
+            && name !== 'pytest'
+            && !checkTopBindings.has(name)
+        ) {
+            extraTestImportSet.add(name);
+        }
+    }
+    const extraTestImports = Array.from(extraTestImportSet).sort();
+
+    const referencedNodeImports: string[] = [];
+    const seenTestImportLines = new Set<string>(['import pytest', ...checkExtracted.importedLines]);
+    for (const rawImp of node.imports ?? []) {
+        for (const item of splitImport(rawImp) as PythonImport[]) {
+            if (item.module === '__future__' || item.module.startsWith('.')) continue;
+            if (!item.binding) continue;
+            if (!referencedTestNames.has(item.binding)) continue;
+            if (checkTopBindings.has(item.binding)) continue;
+            if (item.binding === primaryExportName || item.binding === node.name || item.binding === 'pytest') continue;
+            if (extraTestImportSet.has(item.binding)) continue;
+            if (seenTestImportLines.has(item.line)) continue;
+            seenTestImportLines.add(item.line);
+            referencedNodeImports.push(item.line);
+        }
+    }
+
     const isPytestTestName = (name: string) => name.startsWith('test') || name.startsWith('Test');
     const safeTestImports = extraTestImports.filter(name => !isPytestTestName(name));
     const pytestCollidingImports = extraTestImports.filter(isPytestTestName);
@@ -914,9 +1258,10 @@ except Exception:
             'pytest',
             primaryExportName,
             ...depExportNames,
+            ...preludeExportNames,
             ...checkTopBindings,
         ]);
-        const userText = `${(node.check ?? []).join('\n')}\n${hasCases && node.cases ? JSON.stringify(node.cases) : ''}`;
+        const userText = `${checkBodyText}\n${hasCases && node.cases ? JSON.stringify(node.cases) : ''}`;
         for (const match of userText.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
             reservedNames.add(match[0]);
         }
@@ -946,7 +1291,7 @@ except Exception:
             `            _wrapped.__test__ = False`,
             `            return _wrapped`,
             `        return obj`,
-            `from ${node.name}_impl import ${pytestCollidingImports.join(', ')}`,
+            `from ${implImportModule} import ${pytestCollidingImports.join(', ')}`,
             ...pytestCollidingImports.map(name => `${name} = ${helperFnName}(${name})`),
             `del ${helperClsName}, ${helperFnName}`,
         ];
@@ -954,30 +1299,26 @@ except Exception:
 
     const testParts: string[] = [
         '# Auto-generated pytest check file for Slate atomic node',
+        ...checkExtracted.futureImports,
         'import pytest',
-        `from ${node.name}_impl import ${primaryExportName}`,
-        ...(safeTestImports.length > 0 ? [`from ${node.name}_impl import ${safeTestImports.join(', ')}`] : []),
+        ...referencedNodeImports,
+        `from ${implImportModule} import ${primaryExportName}`,
+        ...(safeTestImports.length > 0 ? [`from ${implImportModule} import ${safeTestImports.join(', ')}`] : []),
         ...nonCollectedHelperLines,
     ];
 
-    if (hasCheck && node.check) {
+    if (checkExtracted.bodyLines.length > 0) {
         testParts.push('\n# Target unit check');
-        testParts.push(...node.check);
+        testParts.push(...checkExtracted.bodyLines);
     }
 
     if (hasCases && node.cases) {
-        const parsedTarget = parseModule(`${codeText(node)}\n`, '<verify>', node.name);
-        const targetUnit = parsedTarget.units.find(u => u.parentId === null && u.name === node.name);
         testParts.push('\n# Structured cases');
-        testParts.push(...formatCasesAsPython(node.name, node.cases, {
-            returnAnnotation: targetUnit?.returnAnnotation,
-            ownerClassName: ownerNode?.name,
-            isStaticMethod: ownerIsStaticMethod,
-        }));
+        testParts.push(...casesLines);
     }
 
     return {
-        moduleContent: moduleParts.join('\n') + '\n',
+        moduleContent,
         testContent: testParts.join('\n') + '\n',
         hasChecks: true,
     };
@@ -993,6 +1334,8 @@ export interface VerificationOptions {
     signal?: AbortSignal;
     pythonPath?: string;
     language?: string;
+    validateCall?: PythonValidateCallMode;
+    configOutDir?: string;
     executeCommand?: (cmd: string, args: string[], cwd: string, timeoutMs: number, signal?: AbortSignal) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>;
 }
 
@@ -1109,6 +1452,8 @@ export async function runNodeVerification(options: VerificationOptions): Promise
         isTrusted,
         timeoutMs = 15000,
         pythonPath: rawPythonPath,
+        validateCall,
+        configOutDir: rawConfigOutDir,
         executeCommand = defaultExecute,
         signal,
     } = options;
@@ -1145,9 +1490,24 @@ export async function runNodeVerification(options: VerificationOptions): Promise
         };
     }
 
+    let configOutDir = rawConfigOutDir;
+    if (configOutDir === undefined) {
+        try {
+            const slateCfgPath = path.join(workspaceRoot, 'slate', 'slate.json');
+            if (fs.existsSync(slateCfgPath)) {
+                const rawCfg = JSON.parse(await fs.promises.readFile(slateCfgPath, 'utf8')) as { compile?: { outDir?: unknown } };
+                if (typeof rawCfg?.compile?.outDir === 'string') {
+                    configOutDir = rawCfg.compile.outDir;
+                }
+            }
+        } catch {
+            // Ignore malformed or unreadable slate.json during verification
+        }
+    }
+
     let generated: GeneratedVerification;
     try {
-        generated = generateVerificationFiles(node, dependencies, nodeId);
+        generated = generateVerificationFiles(node, dependencies, nodeId, { validateCall, configOutDir });
     } catch (error) {
         return {
             nodeId,
@@ -1176,11 +1536,74 @@ export async function runNodeVerification(options: VerificationOptions): Promise
         : [`${nodeId.replace(/[^a-zA-Z0-9_-]/g, '_')}-${createHash('sha256').update(nodeId).digest('hex').slice(0, 12)}`];
     const buildDir = path.join(workspaceRoot, '.slate', 'build', 'verify', ...pyRelSegments);
     await fs.promises.mkdir(buildDir, { recursive: true });
-    for (const staleDir of ['__pycache__', '.pytest_cache', '.mutmut-cache', 'mutants']) {
-        await fs.promises.rm(path.join(buildDir, staleDir), { recursive: true, force: true });
+    for (const staleEntry of ['__pycache__', '.pytest_cache', '.mutmut-cache', 'mutants', 'conftest.py']) {
+        await fs.promises.rm(path.join(buildDir, staleEntry), { recursive: true, force: true });
     }
 
-    const moduleFile = path.join(buildDir, `${node.name}_impl.py`);
+    const pkgSegments = hasRelativePythonImports(moduleContent) ? resolvePythonPkgSegments(node, nodeId) : [];
+    const normConfigOutDir = configOutDir ? normalizeCompileOutputPath(configOutDir) : null;
+    let moduleFile: string;
+    let mutmutTargetRel: string;
+
+    if (pkgSegments.length > 0) {
+        const pkgDir = path.join(buildDir, ...pkgSegments);
+        await fs.promises.mkdir(pkgDir, { recursive: true });
+        const rootSearchBases: string[] = [];
+        const addBase = (candidate: string) => {
+            const resolved = path.resolve(candidate);
+            if (!rootSearchBases.includes(resolved) && fs.existsSync(resolved)) {
+                try {
+                    if (fs.statSync(resolved).isDirectory()) rootSearchBases.push(resolved);
+                } catch {}
+            }
+        };
+        if (normConfigOutDir) addBase(path.join(workspaceRoot, normConfigOutDir));
+        addBase(path.join(workspaceRoot, 'src'));
+        addBase(workspaceRoot);
+
+        for (let idx = 0; idx < pkgSegments.length; idx++) {
+            const prefix = pkgSegments.slice(0, idx + 1);
+            const initFile = path.join(buildDir, ...prefix, '__init__.py');
+            assertPathInsideDir(buildDir, initFile, 'initFile');
+            const pkgExtraDirs: string[] = [];
+            for (const base of rootSearchBases) {
+                const candidate = path.join(base, ...prefix);
+                try {
+                    if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+                        pkgExtraDirs.push(candidate);
+                    }
+                } catch {}
+            }
+            const initContent = [
+                `__path__ = __import__('pkgutil').extend_path(__path__, __name__)`,
+                `for _slate_pkg_dir in ${JSON.stringify(pkgExtraDirs)}:`,
+                `    if _slate_pkg_dir not in __path__:`,
+                `        __path__.append(_slate_pkg_dir)`,
+                '',
+            ].join('\n');
+            await fs.promises.writeFile(initFile, initContent, 'utf8');
+        }
+
+        const conftestFile = path.join(buildDir, 'conftest.py');
+        assertPathInsideDir(buildDir, conftestFile, 'conftestFile');
+        const conftestContent = [
+            `import os, sys`,
+            `_slate_build_dir = os.path.dirname(os.path.abspath(__file__))`,
+            `for _slate_p in reversed([_slate_build_dir, *${JSON.stringify(rootSearchBases)}]):`,
+            `    if _slate_p in sys.path:`,
+            `        sys.path.remove(_slate_p)`,
+            `    sys.path.insert(0, _slate_p)`,
+            '',
+        ].join('\n');
+        await fs.promises.writeFile(conftestFile, conftestContent, 'utf8');
+
+        moduleFile = path.join(pkgDir, `${node.name}_impl.py`);
+        mutmutTargetRel = [...pkgSegments, `${node.name}_impl.py`].join('/');
+    } else {
+        moduleFile = path.join(buildDir, `${node.name}_impl.py`);
+        mutmutTargetRel = `${node.name}_impl.py`;
+    }
+
     const testFile = path.join(buildDir, `test_${node.name}.py`);
     assertPathInsideDir(buildDir, moduleFile, 'moduleFile');
     assertPathInsideDir(buildDir, testFile, 'testFile');
@@ -1255,7 +1678,7 @@ export async function runNodeVerification(options: VerificationOptions): Promise
     // Run mutmut against target module
     const mutmutRun = await executeCommand(
         pythonPath,
-        ['-m', 'mutmut', 'run', '--paths-to-mutate', `${node.name}_impl.py`, '--tests-dir', '.'],
+        ['-m', 'mutmut', 'run', '--paths-to-mutate', mutmutTargetRel, '--tests-dir', '.'],
         buildDir,
         timeoutMs,
         signal,
@@ -1986,6 +2409,7 @@ function runStrictTsTypecheck(
     virtualFiles: ReadonlyMap<string, string>,
     checkedFiles: readonly string[],
     useStandaloneJsx: boolean,
+    allowJs = false,
 ): string[] {
     const tsLibDir = resolveTypeScriptLibDir();
     const compilerOptions: ts.CompilerOptions = {
@@ -1997,6 +2421,7 @@ function runStrictTsTypecheck(
         ...(useStandaloneJsx
             ? { jsx: ts.JsxEmit.React, jsxFactory: '__slateJsx', jsxFragmentFactory: '__slateFragment' }
             : { jsx: ts.JsxEmit.ReactJSX }),
+        ...(allowJs ? { allowJs: true } : {}),
         esModuleInterop: true,
         skipLibCheck: true,
         ...(tsLibDir ? { lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'] } : { noLib: true }),
@@ -2025,13 +2450,26 @@ function runStrictTsTypecheck(
     };
 
     const origFileExists = host.fileExists.bind(host);
+    const origDirectoryExists = host.directoryExists?.bind(host);
     const origReadFile = host.readFile.bind(host);
     const origGetSourceFile = host.getSourceFile.bind(host);
+
+    const virtualDirs = new Set<string>();
+    for (const k of virtualFiles.keys()) {
+        let dir = path.dirname(path.resolve(k));
+        for (let i = 0; i < 6; i++) {
+            virtualDirs.add(dir.toLowerCase());
+            const parent = path.dirname(dir);
+            if (parent === dir) break;
+            dir = parent;
+        }
+    }
 
     host.getDefaultLibFileName = (opts) => tsLibDir
         ? path.join(tsLibDir, ts.getDefaultLibFileName(opts))
         : '__slate_lib_none.d.ts';
     host.fileExists = (fileName) => resolveVirtualOrLib(fileName) !== undefined || origFileExists(fileName);
+    host.directoryExists = (dirName) => virtualDirs.has(path.resolve(dirName).toLowerCase()) || Boolean(origDirectoryExists?.(dirName));
     host.readFile = (fileName) => resolveVirtualOrLib(fileName)?.content ?? origReadFile(fileName);
     host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
         const hit = resolveVirtualOrLib(fileName);
@@ -2062,6 +2500,284 @@ function runStrictTsTypecheck(
     return messages;
 }
 
+const WS_EXT_REL_PROBES = [
+    '',
+    '.ts',
+    '.tsx',
+    '.js',
+    '.jsx',
+    '.cjs',
+    '.mjs',
+    '.d.ts',
+    '/index.ts',
+    '/index.tsx',
+    '/index.js',
+    '/index.jsx',
+    '/index.cjs',
+    '/index.mjs',
+    '/index.d.ts',
+] as const;
+
+const MAX_WS_RELATIVE_IMPORT_DEPTH = 16;
+
+interface WsExtModule {
+    canonicalPath: string;
+    moduleBase: string;
+    virtualExt: string;
+    isDeclaration: boolean;
+    needsJsx: boolean;
+    tsPath: string;
+    cjsPath: string;
+    source: string;
+}
+
+function isPathInsideOrEqualDir(baseDir: string, targetPath: string): boolean {
+    const resolvedBase = path.resolve(baseDir);
+    const resolvedTarget = path.resolve(targetPath);
+    const normBase = process.platform === 'win32' ? resolvedBase.toLowerCase() : resolvedBase;
+    const normTarget = process.platform === 'win32' ? resolvedTarget.toLowerCase() : resolvedTarget;
+    if (normTarget === normBase) return true;
+    const rel = path.relative(normBase, normTarget);
+    return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function buildTsWorkspaceSearchDirs(
+    realWsRoot: string,
+    pkgSegments: readonly string[],
+    configOutDir?: string,
+): string[] {
+    const normConfigOutDir = configOutDir ? normalizeCompileOutputPath(configOutDir) : null;
+    const rawBases: string[] = [];
+    if (normConfigOutDir) rawBases.push(path.join(realWsRoot, normConfigOutDir));
+    rawBases.push(path.join(realWsRoot, 'src'));
+    rawBases.push(realWsRoot);
+
+    const candidateDirs: string[] = [];
+    const seen = new Set<string>();
+    const pushIfExistingDir = (dirPath: string): void => {
+        const resolved = path.resolve(dirPath);
+        let realDir: string;
+        try {
+            if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) return;
+            realDir = fs.realpathSync(resolved);
+        } catch {
+            return;
+        }
+        if (!isPathInsideOrEqualDir(realWsRoot, realDir)) return;
+        const key = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+        if (seen.has(key)) return;
+        seen.add(key);
+        candidateDirs.push(realDir);
+    };
+
+    if (pkgSegments.length > 0) {
+        for (const base of rawBases) {
+            pushIfExistingDir(path.join(base, ...pkgSegments));
+        }
+    }
+    for (const base of rawBases) {
+        pushIfExistingDir(base);
+    }
+    return candidateDirs;
+}
+
+function resolveRelativeWorkspaceFile(
+    specifier: string,
+    searchDirs: readonly string[],
+    realWsRoot: string,
+): string | null {
+    if (!specifier || specifier.includes('\0')) {
+        throw new Error(`Invalid relative import specifier "${specifier}".`);
+    }
+    let anyDirStayedInside = false;
+    for (const dir of searchDirs) {
+        const baseTarget = path.resolve(dir, specifier);
+        if (isPathInsideOrEqualDir(realWsRoot, baseTarget)) {
+            anyDirStayedInside = true;
+        }
+        const candidates: string[] = WS_EXT_REL_PROBES.map(ext =>
+            ext === '' ? baseTarget : ext.startsWith('/') ? path.join(baseTarget, ext.slice(1)) : `${baseTarget}${ext}`,
+        );
+        if (/\.(?:js|jsx|mjs|cjs)$/i.test(specifier)) {
+            const stem = baseTarget.replace(/\.(?:js|jsx|mjs|cjs)$/i, '');
+            candidates.push(`${stem}.ts`, `${stem}.tsx`);
+        }
+        for (const candidate of candidates) {
+            let isFile = false;
+            try {
+                isFile = fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+            } catch {
+                isFile = false;
+            }
+            if (!isFile) continue;
+            const realCandidate = fs.realpathSync(candidate);
+            assertPathInsideDir(realWsRoot, realCandidate, 'relativeImport');
+            return realCandidate;
+        }
+    }
+    if (!anyDirStayedInside && searchDirs.length > 0) {
+        assertPathInsideDir(realWsRoot, path.resolve(searchDirs[0], specifier), 'relativeImport');
+    }
+    return null;
+}
+
+function rewriteRelativeModuleSpecifiers(
+    source: string,
+    fileName: string,
+    isInternal: (spec: string) => boolean,
+    resolveSpec: (spec: string) => string | null,
+): string {
+    const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, scriptKindForPath(fileName, source));
+    const edits: Array<{ from: number; to: number; text: string }> = [];
+
+    const considerLiteral = (lit: ts.StringLiteralLike): void => {
+        const spec = lit.text;
+        if (!spec.startsWith('./') && !spec.startsWith('../')) return;
+        if (isInternal(spec)) return;
+        const rewritten = resolveSpec(spec);
+        if (!rewritten || rewritten === spec) return;
+        edits.push({
+            from: lit.getStart(sf),
+            to: lit.getEnd(),
+            text: JSON.stringify(rewritten),
+        });
+    };
+
+    const visit = (astNode: ts.Node): void => {
+        if (ts.isImportDeclaration(astNode) && ts.isStringLiteralLike(astNode.moduleSpecifier)) {
+            considerLiteral(astNode.moduleSpecifier);
+        } else if (ts.isExportDeclaration(astNode) && astNode.moduleSpecifier && ts.isStringLiteralLike(astNode.moduleSpecifier)) {
+            considerLiteral(astNode.moduleSpecifier);
+        } else if (
+            ts.isImportEqualsDeclaration(astNode)
+            && ts.isExternalModuleReference(astNode.moduleReference)
+            && ts.isStringLiteralLike(astNode.moduleReference.expression)
+        ) {
+            considerLiteral(astNode.moduleReference.expression);
+        } else if (ts.isCallExpression(astNode) && astNode.arguments.length >= 1 && ts.isStringLiteralLike(astNode.arguments[0])) {
+            const isStaticRequire = ts.isIdentifier(astNode.expression) && astNode.expression.text === 'require' && astNode.arguments.length === 1;
+            const isDynamicImport = astNode.expression.kind === ts.SyntaxKind.ImportKeyword;
+            if (isStaticRequire || isDynamicImport) {
+                considerLiteral(astNode.arguments[0]);
+            }
+        }
+        ts.forEachChild(astNode, visit);
+    };
+    ts.forEachChild(sf, visit);
+
+    if (edits.length === 0) return source;
+    edits.sort((a, b) => b.from - a.from);
+    let out = source;
+    for (const edit of edits) {
+        out = out.slice(0, edit.from) + edit.text + out.slice(edit.to);
+    }
+    return out;
+}
+
+function classifyWsExtFile(filePath: string): { virtualExt: string; isDeclaration: boolean } {
+    const lower = filePath.toLowerCase();
+    if (lower.endsWith('.d.ts')) return { virtualExt: '.d.ts', isDeclaration: true };
+    if (lower.endsWith('.tsx')) return { virtualExt: '.tsx', isDeclaration: false };
+    if (lower.endsWith('.ts')) return { virtualExt: '.ts', isDeclaration: false };
+    if (lower.endsWith('.jsx')) return { virtualExt: '.jsx', isDeclaration: false };
+    if (lower.endsWith('.js') || lower.endsWith('.cjs') || lower.endsWith('.mjs')) {
+        return { virtualExt: '.js', isDeclaration: false };
+    }
+    return { virtualExt: '.ts', isDeclaration: false };
+}
+
+function materializeWorkspaceRelativeImports(params: {
+    workspaceRoot: string;
+    buildDir: string;
+    pkgSegments: readonly string[];
+    configOutDir?: string;
+    safeBase: string;
+    depModules: Array<{ tsPath: string; source: string }>;
+    implTsPath: string;
+    implSource: string;
+    testTsPath: string;
+    testSource: string;
+}): { implSource: string; testSource: string; wsExtModules: WsExtModule[] } {
+    const { workspaceRoot, buildDir, pkgSegments, configOutDir, safeBase, depModules, implTsPath, implSource, testTsPath, testSource } = params;
+    const realWsRoot = fs.realpathSync(path.resolve(workspaceRoot));
+    const wsExtDir = path.join(buildDir, '__ws_ext');
+    let cachedRootSearchDirs: string[] | null = null;
+    const getRootSearchDirs = (): string[] => {
+        if (!cachedRootSearchDirs) {
+            cachedRootSearchDirs = buildTsWorkspaceSearchDirs(realWsRoot, pkgSegments, configOutDir);
+        }
+        return cachedRootSearchDirs;
+    };
+
+    const materializedByPath = new Map<string, WsExtModule>();
+    const wsExtModules: WsExtModule[] = [];
+    const isInternalRoot = (spec: string): boolean =>
+        /^\.\/__slate_dep_\d+$/.test(spec)
+        || spec === `./${safeBase}_impl`
+        || spec.startsWith('./__ws_ext/');
+    const isInternalExt = (spec: string): boolean => /^\.\/ws_\d+_[A-Za-z0-9_-]+$/.test(spec);
+
+    const materializeFile = (resolvedAbsPath: string, depth: number): WsExtModule => {
+        if (depth > MAX_WS_RELATIVE_IMPORT_DEPTH) {
+            throw new Error(`Relative workspace import depth exceeded limit (${MAX_WS_RELATIVE_IMPORT_DEPTH}) at "${resolvedAbsPath}".`);
+        }
+        const canonicalPath = fs.realpathSync(resolvedAbsPath);
+        assertPathInsideDir(realWsRoot, canonicalPath, 'relativeImport');
+        const cacheKey = process.platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath;
+        const existing = materializedByPath.get(cacheKey);
+        if (existing) return existing;
+
+        const { virtualExt, isDeclaration } = classifyWsExtFile(canonicalPath);
+        const rawStem = path.basename(canonicalPath)
+            .replace(/\.(?:d\.ts|ts|tsx|js|jsx|cjs|mjs)$/i, '')
+            .replace(/[^a-zA-Z0-9_-]/g, '_') || 'mod';
+        const moduleBase = `ws_${materializedByPath.size}_${rawStem}`;
+        const extTsPath = path.join(wsExtDir, `${moduleBase}${virtualExt}`);
+        const extCjsPath = path.join(wsExtDir, `${moduleBase}.cjs`);
+        assertPathInsideDir(buildDir, extTsPath, 'wsExtTsPath');
+        assertPathInsideDir(buildDir, extCjsPath, 'wsExtCjsPath');
+
+        const rawContent = fs.readFileSync(canonicalPath, 'utf8');
+        const needsJsx = !isDeclaration && (virtualExt === '.tsx' || virtualExt === '.jsx' || containsJsxSyntax(rawContent, virtualExt));
+        const entry: WsExtModule = {
+            canonicalPath,
+            moduleBase,
+            virtualExt,
+            isDeclaration,
+            needsJsx,
+            tsPath: extTsPath,
+            cjsPath: extCjsPath,
+            source: rawContent,
+        };
+        materializedByPath.set(cacheKey, entry);
+        wsExtModules.push(entry);
+
+        const parentDir = path.dirname(canonicalPath);
+        entry.source = rewriteRelativeModuleSpecifiers(rawContent, extTsPath, isInternalExt, (subSpec) => {
+            const subResolved = resolveRelativeWorkspaceFile(subSpec, [parentDir], realWsRoot);
+            if (!subResolved) return null;
+            const subMod = materializeFile(subResolved, depth + 1);
+            return `./${subMod.moduleBase}`;
+        });
+        return entry;
+    };
+
+    const resolveFromRoot = (spec: string): string | null => {
+        const resolved = resolveRelativeWorkspaceFile(spec, getRootSearchDirs(), realWsRoot);
+        if (!resolved) return null;
+        const mod = materializeFile(resolved, 0);
+        return `./__ws_ext/${mod.moduleBase}`;
+    };
+
+    for (const depSpec of depModules) {
+        depSpec.source = rewriteRelativeModuleSpecifiers(depSpec.source, depSpec.tsPath, isInternalRoot, resolveFromRoot);
+    }
+    const nextImplSource = rewriteRelativeModuleSpecifiers(implSource, implTsPath, isInternalRoot, resolveFromRoot);
+    const nextTestSource = rewriteRelativeModuleSpecifiers(testSource, testTsPath, isInternalRoot, resolveFromRoot);
+
+    return { implSource: nextImplSource, testSource: nextTestSource, wsExtModules };
+}
+
 /** Runs scoped TypeScript/JavaScript verification (strict tsc typecheck + isolated Node harness). */
 async function runTsNodeVerification(
     options: VerificationOptions & { language: 'typescript' | 'javascript' },
@@ -2076,6 +2792,7 @@ async function runTsNodeVerification(
         executeCommand = defaultExecute,
         signal,
         language,
+        configOutDir: rawConfigOutDir,
     } = options;
 
     const currentHash = sourceHash(codeText(node));
@@ -2106,6 +2823,21 @@ async function runTsNodeVerification(
             sourceHash: currentHash,
             diagnostics: [`Invalid TypeScript/JavaScript identifier "${node.name}".`],
         };
+    }
+
+    let configOutDir = rawConfigOutDir;
+    if (configOutDir === undefined) {
+        try {
+            const slateCfgPath = path.join(workspaceRoot, 'slate', 'slate.json');
+            if (fs.existsSync(slateCfgPath)) {
+                const rawCfg = JSON.parse(await fs.promises.readFile(slateCfgPath, 'utf8')) as { compile?: { outDir?: unknown } };
+                if (typeof rawCfg?.compile?.outDir === 'string') {
+                    configOutDir = rawCfg.compile.outDir;
+                }
+            }
+        } catch {
+            // Ignore malformed or unreadable slate.json during verification
+        }
     }
 
     const idHash = createHash('sha256').update(nodeId).digest('hex').slice(0, 12);
@@ -2352,8 +3084,22 @@ async function runTsNodeVerification(
             }
         }
         const testHeader: string[] = [`import { ${node.name} } from './${safeBase}_impl';`];
+        for (const line of targetImports.lines) {
+            for (const item of splitTsImport(line)) {
+                if (item.module.startsWith('./') || item.module.startsWith('../')) continue;
+                if (item.module === 'vitest' || item.module === '@jest/globals' || item.module === 'node:test') continue;
+                if (!item.binding) continue;
+                const needsValue = !item.isTypeOnly && testRefs.valueRefs.has(item.binding) && !boundValuesInTest.has(item.binding);
+                const needsType = testRefs.typeRefs.has(item.binding) && !boundTypesInTest.has(item.binding);
+                if (!needsValue && !needsType) continue;
+                if (boundValuesInTest.has(item.binding) || boundTypesInTest.has(item.binding)) continue;
+                testHeader.push(item.line);
+                boundValuesInTest.add(item.binding);
+                boundTypesInTest.add(item.binding);
+            }
+        }
         emitAllDepImports(depModules, testRefs, boundValuesInTest, boundTypesInTest, testHeader);
-        const testSource = [...testHeader, ...testBodyLines].join('\n') + '\n';
+        const rawTestSource = [...testHeader, ...testBodyLines].join('\n') + '\n';
 
         const implTsPath = path.join(buildDir, `${safeBase}_impl${ext}`);
         const testTsPath = path.join(buildDir, `${safeBase}_test${ext}`);
@@ -2361,7 +3107,27 @@ async function runTsNodeVerification(
         assertPathInsideDir(buildDir, implTsPath, 'implTsPath');
         assertPathInsideDir(buildDir, testTsPath, 'testTsPath');
 
-        const anyNeedsJsx = needsJsx || depModules.some(d => d.needsJsx);
+        const ownerOrId = node.classOwner ?? nodeId ?? '';
+        const normOwnerOrId = normalizeCompileOutputPath(ownerOrId);
+        const pkgSegments = normOwnerOrId ? normOwnerOrId.split('/').slice(0, -1) : [];
+
+        const materialized = materializeWorkspaceRelativeImports({
+            workspaceRoot,
+            buildDir,
+            pkgSegments,
+            configOutDir,
+            safeBase,
+            depModules,
+            implTsPath,
+            implSource,
+            testTsPath,
+            testSource: rawTestSource,
+        });
+        const finalImplSource = materialized.implSource;
+        const testSource = materialized.testSource;
+        const wsExtModules = materialized.wsExtModules;
+
+        const anyNeedsJsx = needsJsx || depModules.some(d => d.needsJsx) || wsExtModules.some(m => m.needsJsx);
         const useStandaloneJsx = anyNeedsJsx && !hasWorkspaceReactTypes(workspaceRoot);
         const jsxFallback = useStandaloneJsx
             ? '\ndeclare namespace JSX { interface IntrinsicElements { [elem: string]: unknown; } interface Element { type: unknown; props: Record<string, unknown>; children?: unknown[]; } }\ndeclare function __slateJsx(tag: unknown, props: unknown, ...children: unknown[]): JSX.Element;\ndeclare const __slateFragment: unique symbol;\n'
@@ -2375,11 +3141,15 @@ async function runTsNodeVerification(
                 virtualFiles.set(depSpec.tsPath, depSpec.source);
                 checkedFiles.push(depSpec.tsPath);
             }
-            virtualFiles.set(implTsPath, implSource);
+            for (const extMod of wsExtModules) {
+                virtualFiles.set(extMod.tsPath, extMod.source);
+            }
+            virtualFiles.set(implTsPath, finalImplSource);
             virtualFiles.set(testTsPath, testSource);
             checkedFiles.push(implTsPath, testTsPath);
 
-            const typeErrors = runStrictTsTypecheck(workspaceRoot, virtualFiles, checkedFiles, useStandaloneJsx);
+            const hasJsWorkspaceExt = wsExtModules.some(m => !m.isDeclaration && (m.virtualExt === '.js' || m.virtualExt === '.jsx'));
+            const typeErrors = runStrictTsTypecheck(workspaceRoot, virtualFiles, checkedFiles, useStandaloneJsx, hasJsWorkspaceExt);
             if (typeErrors.length > 0) {
                 return {
                     nodeId,
@@ -2408,10 +3178,17 @@ async function runTsNodeVerification(
             spec: depSpec,
             result: ts.transpileModule(depSpec.source, { ...transpileOpts, fileName: depSpec.tsPath }),
         }));
-        const implTranspiled = ts.transpileModule(implSource, { ...transpileOpts, fileName: implTsPath });
+        const wsExtTranspiled = wsExtModules
+            .filter(extMod => !extMod.isDeclaration)
+            .map(extMod => ({
+                mod: extMod,
+                result: ts.transpileModule(extMod.source, { ...transpileOpts, fileName: extMod.tsPath }),
+            }));
+        const implTranspiled = ts.transpileModule(finalImplSource, { ...transpileOpts, fileName: implTsPath });
         const testTranspiled = ts.transpileModule(testSource, { ...transpileOpts, fileName: testTsPath });
         const syntaxErrors = [
             ...depTranspiled.flatMap(d => d.result.diagnostics ?? []),
+            ...wsExtTranspiled.flatMap(w => w.result.diagnostics ?? []),
             ...(implTranspiled.diagnostics ?? []),
             ...(testTranspiled.diagnostics ?? []),
         ]
@@ -2437,12 +3214,30 @@ async function runTsNodeVerification(
         assertPathInsideDir(buildDir, testCjsPath, 'testCjsPath');
 
         const escapedSafeBase = safeBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const wsExtModuleBases = new Set(wsExtModules.map(m => m.moduleBase));
         const rewriteLocalRequires = (jsCode: string): string =>
             jsCode.replace(
-                new RegExp(`require\\((['"])(\\.\\/(?:__slate_dep_\\d+|${escapedSafeBase}_impl))\\1\\)`, 'g'),
-                "require('$2.cjs')",
+                new RegExp(`require\\((['"])(\\.\\/(?:__slate_dep_\\d+|${escapedSafeBase}_impl|__ws_ext\\/ws_\\d+_[A-Za-z0-9_-]+))\\1\\)`, 'g'),
+                (full, quote: string, target: string) => {
+                    if (target.startsWith('./__ws_ext/')) {
+                        const base = target.slice('./__ws_ext/'.length);
+                        if (!wsExtModuleBases.has(base)) return full;
+                    }
+                    return `require(${quote}${target}.cjs${quote})`;
+                },
+            );
+        const rewriteWsExtRequires = (jsCode: string): string =>
+            jsCode.replace(
+                /require\((['"])\.\/(ws_\d+_[A-Za-z0-9_-]+)\1\)/g,
+                (full, quote: string, base: string) => (wsExtModuleBases.has(base) ? `require(${quote}./${base}.cjs${quote})` : full),
             );
 
+        if (wsExtTranspiled.length > 0) {
+            fs.mkdirSync(path.join(buildDir, '__ws_ext'), { recursive: true });
+            for (const item of wsExtTranspiled) {
+                fs.writeFileSync(item.mod.cjsPath, rewriteWsExtRequires(item.result.outputText), 'utf8');
+            }
+        }
         for (const item of depTranspiled) {
             fs.writeFileSync(item.spec.cjsPath, rewriteLocalRequires(item.result.outputText), 'utf8');
         }

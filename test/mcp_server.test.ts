@@ -1605,5 +1605,49 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             expect(orphanRes.isError).toBe(true);
             expect(orphanRes.content[0].text).toContain('does not exist or is not a class frame');
         });
+
+        it('slate_verify_ci forwards boolean allowLibraryInOutDir and rejects non-boolean values', async () => {
+            await fs.writeFile(
+                path.join(tmpDir, 'slate', 'slate.json'),
+                JSON.stringify({
+                    slate: 3,
+                    name: 'ci_burndown_mcp',
+                    language: 'python',
+                    compile: { outDir: 'src' },
+                    library: ['src/legacy.py'],
+                    ci: { srcRoots: ['src'], testRoots: ['tests'], requireTests: true },
+                }, null, 2),
+                'utf8',
+            );
+            await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+            await fs.writeFile(path.join(tmpDir, 'src', 'legacy.py'), 'def legacy_fn(x: int) -> int:\n    return x\n', 'utf8');
+            await fs.writeFile(
+                path.join(tmpDir, 'slate', 'nodes', 'calc.json'),
+                JSON.stringify({
+                    slate: 3,
+                    name: 'calc',
+                    intent: 'Double input integer',
+                    contract: 'Returns x * 2',
+                    cases: [{ inputs: { x: 3 }, expected: 6 }],
+                    code: ['def calc(x: int) -> int:', '    return x * 2'],
+                }, null, 2),
+                'utf8',
+            );
+            await server.callTool('slate_compile', {});
+
+            const strictRes = await server.callTool('slate_verify_ci', {});
+            expect(strictRes.isError).toBe(false);
+            expect(JSON.parse(strictRes.content[0].text).valid).toBe(false);
+
+            const burnRes = await server.callTool('slate_verify_ci', { allowLibraryInOutDir: true });
+            expect(burnRes.isError).toBe(false);
+            const burnReport = JSON.parse(burnRes.content[0].text);
+            expect(burnReport.valid).toBe(true);
+            expect(burnReport.pillars.code.skippedLibraryFiles).toEqual(['src/legacy.py']);
+
+            const badFlag = await server.callTool('slate_verify_ci', { allowLibraryInOutDir: 'yes' });
+            expect(badFlag.isError).toBe(true);
+            expect(badFlag.content[0].text).toContain('allowLibraryInOutDir must be a boolean');
+        });
     });
 });

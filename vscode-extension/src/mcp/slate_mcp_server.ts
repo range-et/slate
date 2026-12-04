@@ -646,6 +646,10 @@ export const MCP_TOOLS = [
                     type: 'boolean',
                     description: 'Fail if any atomic function node lacks node.cases, node.check, or mapped executable test coverage (defaults to slate.json ci.requireTests or false).',
                 },
+                allowLibraryInOutDir: {
+                    type: 'boolean',
+                    description: 'Soft burn-down flag: skip declared slate.json library files inside compile.outDir during compile drift checks (defaults to slate.json ci.allowLibraryInOutDir or false).',
+                },
             },
         },
     },
@@ -2459,6 +2463,7 @@ export class SlateMcpServer {
         srcRoots?: unknown;
         testRoots?: unknown;
         requireTests?: unknown;
+        allowLibraryInOutDir?: unknown;
     }): Promise<Record<string, unknown>> {
         const parseRootsArg = (raw: unknown, label: string): string[] | undefined => {
             if (raw === undefined) return undefined;
@@ -2476,10 +2481,18 @@ export class SlateMcpServer {
             }
             requireTests = args.requireTests;
         }
+        let allowLibraryInOutDir: boolean | undefined;
+        if (args.allowLibraryInOutDir !== undefined) {
+            if (typeof args.allowLibraryInOutDir !== 'boolean') {
+                throw new Error('allowLibraryInOutDir must be a boolean.');
+            }
+            allowLibraryInOutDir = args.allowLibraryInOutDir;
+        }
         const report = verifyProjectCi(this.workspaceRoot, {
             ...(srcRoots ? { srcRoots } : {}),
             ...(testRoots ? { testRoots } : {}),
             ...(requireTests !== undefined ? { requireTests } : {}),
+            ...(allowLibraryInOutDir !== undefined ? { allowLibraryInOutDir } : {}),
         });
         return report as unknown as Record<string, unknown>;
     }

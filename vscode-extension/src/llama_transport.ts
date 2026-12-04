@@ -55,6 +55,7 @@ export interface ResolvedLlmConfig {
     timeoutMs: number;
     outputTokens: number;
     contextWindowTokens: number;
+    inputBudgetTokens?: number;
 }
 
 export interface ProjectCredentialAccessInput {
@@ -463,6 +464,14 @@ export function resolveLlmConfig(
     const rawOutputTokens = override?.outputTokens ?? projectLlm?.outputTokens ?? fallback?.outputTokens ?? defaultOutputTokens;
     const outputTokens = Math.max(64, Math.trunc(Number.isFinite(rawOutputTokens) ? rawOutputTokens : defaultOutputTokens));
 
+    const rawInputBudget = override?.inputBudgetTokens
+        ?? projectLlm?.inputBudgetTokens
+        ?? fallback?.inputBudgetTokens;
+    const availableInputBudget = Math.max(256, contextWindowTokens - outputTokens);
+    const inputBudgetTokens = rawInputBudget !== undefined && Number.isFinite(rawInputBudget)
+        ? Math.max(256, Math.min(availableInputBudget, Math.trunc(rawInputBudget)))
+        : undefined;
+
     const overrideKey = cleanString(override?.apiKey);
     const fallbackKey = cleanString(fallback?.apiKey);
     const baseFallbackEndpoint = normalizeEndpointForComparison(fallbackEndpoint ?? PROVIDER_DEFAULTS['llama.cpp'].endpoint);
@@ -519,6 +528,7 @@ export function resolveLlmConfig(
         timeoutMs: timeoutSeconds * 1000,
         outputTokens,
         contextWindowTokens,
+        ...(inputBudgetTokens !== undefined ? { inputBudgetTokens } : {}),
     };
 }
 
