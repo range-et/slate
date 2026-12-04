@@ -1197,6 +1197,105 @@ function validatePythonStubSignature(funcNode: SyntaxNode, source: string): Stub
     return null;
 }
 
+function isDottedPythonName(node: SyntaxNode): boolean {
+    if (node.type.isError) return false;
+    if (node.name === 'VariableName') return true;
+    if (node.name === 'MemberExpression') {
+        const kids = directNodeChildren(node).filter(c => c.name !== 'Comment');
+        return kids.length === 3 && kids[1].name === '.' && kids[2].name === 'PropertyName' && isDottedPythonName(kids[0]);
+    }
+    return false;
+}
+
+function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubValidationResult | null {
+    const snippet = source.slice(decNode.from, decNode.to).trim();
+    if (decNode.type.isError || hasSyntaxErrorOrForbiddenChild(decNode, new Set())) {
+        return { valid: false, reason: `Invalid decorator syntax in stub: "${snippet}".` };
+    }
+    const kids = directNodeChildren(decNode).filter(c => c.name !== 'At' && c.name !== '@' && c.name !== 'Comment');
+    if (kids.length === 0) {
+        return { valid: false, reason: `Unsafe or malformed decorator in stub: "${snippet}".` };
+    }
+
+    // In @lezer/python, Decorator holds either flat [VariableName, ('.', VariableName|PropertyName)*, optional ArgList]
+    // or an Expression/MemberExpression/CallExpression child.
+    let argList: SyntaxNode | null = null;
+    if (kids[0].name === 'VariableName') {
+        let idx = 1;
+        while (
+            idx + 1 < kids.length
+            && kids[idx].name === '.'
+            && (kids[idx + 1].name === 'VariableName' || kids[idx + 1].name === 'PropertyName')
+        ) {
+            idx += 2;
+        }
+        if (idx === kids.length - 1 && kids[idx].name === 'ArgList') {
+            argList = kids[idx];
+            idx += 1;
+        }
+        if (idx !== kids.length) {
+            return {
+                valid: false,
+                reason: `Stub decorator callee must be a dotted identifier with literal arguments (refused: "${snippet}").`,
+            };
+        }
+    } else if (kids.length === 1 && isDottedPythonName(kids[0])) {
+        return null;
+    } else if (kids.length === 1 && kids[0].name === 'CallExpression') {
+        const callKids = directNodeChildren(kids[0]).filter(c => c.name !== 'Comment');
+        if (callKids.length !== 2 || !isDottedPythonName(callKids[0]) || callKids[1].name !== 'ArgList') {
+            return {
+                valid: false,
+                reason: `Stub decorator callee must be a dotted identifier with literal arguments (refused: "${snippet}").`,
+            };
+        }
+        argList = callKids[1];
+    } else {
+        return {
+            valid: false,
+            reason: `Arbitrary expressions are refused in stub decorators (refused: "${snippet}").`,
+        };
+    }
+
+    if (!argList) {
+        return null;
+    }
+
+    const argChildren = directNodeChildren(argList).filter(c => c.name !== '(' && c.name !== ')' && c.name !== 'Comment');
+    let group: SyntaxNode[] = [];
+    const validateArgGroup = (): StubValidationResult | null => {
+        if (group.length === 0) return null;
+        if (group.length === 1 && isPurePythonLiteralNode(group[0], source)) {
+            group = [];
+            return null;
+        }
+        if (
+            group.length === 3
+            && group[0].name === 'VariableName'
+            && group[1].name === 'AssignOp'
+            && source.slice(group[1].from, group[1].to).trim() === '='
+            && isPurePythonLiteralNode(group[2], source)
+        ) {
+            group = [];
+            return null;
+        }
+        const argSnippet = group.map(n => source.slice(n.from, n.to)).join(' ').trim();
+        return {
+            valid: false,
+            reason: `Stub decorator arguments must be pure Python literals (refused: "${argSnippet}").`,
+        };
+    };
+    for (const item of argChildren) {
+        if (item.name === ',') {
+            const err = validateArgGroup();
+            if (err) return err;
+        } else {
+            group.push(item);
+        }
+    }
+    return validateArgGroup();
+}
+
 function validateStubSource(
     fullCode: string,
     options?: { expectedHeaderLength?: number; allowDecorators?: boolean },
@@ -1229,6 +1328,10 @@ function validateStubSource(
                     valid: false,
                     reason: 'Decorated stub must wrap a single function definition.',
                 };
+            }
+            for (const dec of children.filter(c => c.name === 'Decorator')) {
+                const decErr = validatePythonStubDecorator(dec, normCode);
+                if (decErr) return decErr;
             }
             funcNode = funcs[0];
             continue;

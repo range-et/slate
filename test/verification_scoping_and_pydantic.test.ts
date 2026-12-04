@@ -982,5 +982,57 @@ describe('Issues #62 & #63: Verification Scoping and Pydantic Validation Semanti
             expect(res.pydanticValid).toBe(true);
             expect(res.testsPassed).toBe(2);
         }, 25_000);
+
+        it('isolates aliased imports in foreign helpers so they do not overwrite target imports', async () => {
+            const workspaceRoot = makeTempWorkspace('slate-foreign-import-alias-');
+            const libPrelude = makeNode({
+                name: '_prelude',
+                kind: 'prelude',
+                code: ['FACTOR = "1.5"'],
+            });
+            const libHelper = makeNode({
+                name: 'helper',
+                imports: ['import decimal as numeric'],
+                code: [
+                    'def helper(x: int) -> float:',
+                    '    return float(numeric.Decimal(str(x)) * numeric.Decimal(FACTOR))',
+                ],
+            });
+            const appRun = makeNode({
+                name: 'run',
+                imports: ['import math as numeric'],
+                uses: ['lib/helper'],
+                code: [
+                    'def run(x: int) -> float:',
+                    '    return numeric.sqrt(helper(x))',
+                ],
+                cases: [
+                    { name: 'six', input: { x: 6 }, expected: 3.0, approx: true },
+                ],
+                check: [
+                    'def test_isolated_alias_imports():',
+                    '    assert run(6) == pytest.approx(3.0)',
+                    '    assert helper(6) == pytest.approx(9.0)',
+                ],
+            });
+
+            const allNodes = new Map<string, SlateNode>([
+                ['lib/_prelude', libPrelude],
+                ['lib/helper', libHelper],
+                ['app/run', appRun],
+            ]);
+            const { dependencies } = collectExpandedDependencies('app/run', appRun, allNodes);
+            const res = await runNodeVerification({
+                workspaceRoot,
+                node: appRun,
+                nodeId: 'app/run',
+                dependencies,
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(res.state, res.traceback).toBe('passed');
+            expect(res.pydanticValid).toBe(true);
+            expect(res.testsPassed).toBe(2);
+        }, 25_000);
     });
 });

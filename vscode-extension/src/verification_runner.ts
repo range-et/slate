@@ -1083,10 +1083,6 @@ export function generateVerificationFiles(
         }
     }
 
-    for (const imp of node.imports ?? []) {
-        pushImport(imp);
-    }
-
     const { preOwnerDeps, postOwnerDeps } = orderDefinitionDependencies(
         emittedDepEntries,
         dependencies ?? new Map<string, SlateNode>(),
@@ -1130,20 +1126,18 @@ export function generateVerificationFiles(
         }
     }
 
-    const isRelativeImportStmt = (line: string): boolean => {
-        const items = splitImport(line);
-        if (items.length > 0) return items.some(item => item.module.startsWith('.'));
-        return /^\s*from\s+\./.test(line);
-    };
-
     for (const [depId, depNode] of emittedDepEntries) {
         const depFolder = folderOf(depId);
         const isIsolated = isolatedForeignFolders.size > 0 && isolatedForeignFolders.has(depFolder);
         const combinedImps = [...(depNode.imports ?? []), ...(depExtraImportsById.get(depId) ?? [])];
         for (const imp of combinedImps) {
-            if (isIsolated && isRelativeImportStmt(imp)) continue;
+            if (isIsolated && !imp.trim().startsWith('from __future__ ')) continue;
             pushImport(imp);
         }
+    }
+
+    for (const imp of node.imports ?? []) {
+        pushImport(imp);
     }
 
     const regularImportBindings = new Set<string>();
@@ -1195,12 +1189,12 @@ export function generateVerificationFiles(
             const depLines = depNode.kind === 'class'
                 ? assemblePythonClassLines(depNode, methodsByClassDep.get(depId) ?? [], undefined)
                 : depNode.code;
-            const relImps = Array.from(new Set(
+            const localImps = Array.from(new Set(
                 [...(depNode.imports ?? []), ...(depExtraImportsById.get(depId) ?? [])]
                     .map(l => l.trim())
-                    .filter(l => l.length > 0 && isRelativeImportStmt(l)),
+                    .filter(l => l.length > 0 && !l.startsWith('from __future__ ')),
             ));
-            if (depLines.length === 0 && relImps.length === 0) return;
+            if (depLines.length === 0 && localImps.length === 0) return;
 
             hasIsolatedForeignDep = true;
             const exportNames: string[] = [];
@@ -1259,7 +1253,7 @@ export function generateVerificationFiles(
 
             const modName = getForeignModName(depFolder);
             const pkgName = foreignPackageForFolder(depFolder);
-            const srcText = [...relImps, ...depLines].join('\n');
+            const srcText = [...localImps, ...depLines].join('\n');
             targetBlocks.push(`\n# Isolated context (${depFolder || 'root'}): ${depNode.name}`);
             targetBlocks.push(
                 `_slate_exec_dep(${JSON.stringify(depFolder)}, ${JSON.stringify(modName)}, ${JSON.stringify(pkgName)}, ${JSON.stringify(srcText)}, ${JSON.stringify(`<dep:${depId}>`)}, ${JSON.stringify(exportNames)}, ${JSON.stringify(explicitPreludeImports)})`,

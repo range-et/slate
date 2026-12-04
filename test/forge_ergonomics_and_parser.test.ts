@@ -190,12 +190,37 @@ describe('Issue #64: parser & stub validation fixes', () => {
         expect(packet.prompt).toContain('def main() -> int:');
     });
 
-    it('accepts decorated Python stubs in validateNodeStub while rejecting decorated class frames or multi-defs (F-12)', () => {
+    it('accepts decorated Python stubs with safe dotted/literal decorators while rejecting executable decorators and decorated class frames (F-12)', () => {
         const decoratedStub: SlateNode = makeStubNode('advance', 'def advance(self) -> None', 'Advance state', undefined, {
             classOwner: 'Sim',
             code: ['@torch.no_grad()', 'def advance(self) -> None:', '    raise NotImplementedError'],
         });
         expect(validateNodeStub(decoratedStub).valid).toBe(true);
+
+        const literalArgDecoratorStub: SlateNode = makeStubNode('cached_step', 'def cached_step(x: int) -> int', 'Cached step', undefined, {
+            code: ['@functools.lru_cache(maxsize=128)', '@route("/v1", methods=["GET"])', 'def cached_step(x: int) -> int:', '    raise NotImplementedError'],
+        });
+        expect(validateNodeStub(literalArgDecoratorStub).valid).toBe(true);
+
+        const execArgDecorator: SlateNode = makeStubNode('evil', 'def evil() -> None', 'Unsafe decorator arg', undefined, {
+            code: ['@register(__import__("os").system("echo x"))', 'def evil() -> None:', '    raise NotImplementedError'],
+        });
+        expect(validateNodeStub(execArgDecorator).valid).toBe(false);
+
+        const lambdaDecorator: SlateNode = makeStubNode('evil_lambda', 'def evil_lambda() -> None', 'Unsafe lambda decorator', undefined, {
+            code: ['@deco(lambda x: x)', 'def evil_lambda() -> None:', '    raise NotImplementedError'],
+        });
+        expect(validateNodeStub(lambdaDecorator).valid).toBe(false);
+
+        const callCalleeDecorator: SlateNode = makeStubNode('evil_callee', 'def evil_callee() -> None', 'Unsafe call callee', undefined, {
+            code: ['@get_deco()()', 'def evil_callee() -> None:', '    raise NotImplementedError'],
+        });
+        expect(validateNodeStub(callCalleeDecorator).valid).toBe(false);
+
+        const varArgDecorator: SlateNode = makeStubNode('evil_var', 'def evil_var() -> None', 'Unsafe variable decorator arg', undefined, {
+            code: ['@deco(CONFIG)', 'def evil_var() -> None:', '    raise NotImplementedError'],
+        });
+        expect(validateNodeStub(varArgDecorator).valid).toBe(false);
 
         const decoratedClass = makeStubNode('Sim', 'class Sim', 'Class', undefined, {
             code: ['@dataclass', 'class Sim:', '    pass'],
