@@ -17,9 +17,11 @@ const HELP_TEXT = [
     '  --workspace <dir>     Project root containing slate/slate.json (default: cwd)',
     '  --src-roots <a,b>     Comma-separated source roots for parity checks',
     '  --test-roots <a,b>    Comma-separated test roots for test coverage checks',
-    '  --require-tests       Fail if any atomic node lacks cases, check, or testRoots coverage',
-    '  --no-require-tests    Warn instead of failing on missing test coverage',
-    '  --json                Emit structured JSON report',
+    '  --require-tests              Fail if any atomic node lacks cases, check, or testRoots coverage',
+    '  --no-require-tests           Warn instead of failing on missing test coverage',
+    '  --allow-library-in-out-dir   Skip declared slate.json library files inside compile.outDir during drift checks (burn-down mode)',
+    '  --no-allow-library-in-out-dir  Enforce strict drift checks even for library files in compile.outDir',
+    '  --json                       Emit structured JSON report',
     '  -h, --help            Show help',
 ].join('\n');
 
@@ -52,6 +54,14 @@ export function runSlateVerifyCiCli(
         }
         if (arg === '--no-require-tests') {
             options.requireTests = false;
+            continue;
+        }
+        if (arg === '--allow-library-in-out-dir') {
+            options.allowLibraryInOutDir = true;
+            continue;
+        }
+        if (arg === '--no-allow-library-in-out-dir') {
+            options.allowLibraryInOutDir = false;
             continue;
         }
         if (arg === '--workspace' && argv[i + 1]) {

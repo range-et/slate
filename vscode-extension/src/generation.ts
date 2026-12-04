@@ -1,11 +1,18 @@
 import { HarnessDocument, HarnessSnapshot, ParsedUnit, SourcePosition } from './harness_protocol';
 import { tryNormalizeLanguage } from './language_types';
-import { findForbiddenSlateImports, findNestedPythonDefinitions, hoistLeadingPythonImports, parseModule } from './python_adapter';
-import { parseTsModule, containsJsxSyntax } from './ts_adapter';
+import { findForbiddenSlateImports, findNestedPythonDefinitions, hoistLeadingPythonImports, mapNormalizedOffset, parseModule, parseNormalizedPython } from './python_adapter';
+import {
+    containsJsxSyntax,
+    findForbiddenSlateTsImports,
+    findNestedTsDefinitions,
+    hoistLeadingTsImports,
+    parseTsModule,
+} from './ts_adapter';
 
 export const FORGE_INPUT_BUDGET_TOKENS = 600;
 export const DEFAULT_FORGE_OUTPUT_TOKENS = 1536;
 export const JPL60_MAX_LINES = 60;
+export const UNIT_CHECK_MAX_LINES = 180;
 
 export interface PacketItem {
     id: string;
@@ -65,6 +72,7 @@ export interface ForgeOptions {
     retryFeedback?: string;
     inputBudgetTokens?: number;
     boundInputs?: boolean;
+    stubifyTarget?: boolean;
     neighbors?: Array<{ id: string; signature: string; intent: string }>;
     occurrence?: { flowId: string; instanceId: string };
     fullContextIds?: string[];
@@ -318,6 +326,39 @@ function buildCompactedOwnerFrame(
     return `### Owning class frame: ${ownerClassName}\n\`\`\`python\n${compactedLines.join('\n')}\n\`\`\``;
 }
 
+function stubifyTargetSource(rawSource: string, unit: ParsedUnit, langKind: ForgeLanguageKind): string {
+    if (langKind === 'python') {
+        const { tree, insertedOffsets, errors } = parseNormalizedPython(rawSource);
+        if (errors.length === 0) {
+            let funcNode = tree.topNode.firstChild;
+            while (funcNode && funcNode.name === 'Comment') funcNode = funcNode.nextSibling;
+            if (funcNode?.name === 'DecoratedStatement') {
+                let inner = funcNode.firstChild;
+                while (inner && inner.name !== 'FunctionDefinition') inner = inner.nextSibling;
+                funcNode = inner;
+            }
+            if (funcNode?.name === 'FunctionDefinition') {
+                let bodyNode = funcNode.firstChild;
+                while (bodyNode && bodyNode.name !== 'Body') bodyNode = bodyNode.nextSibling;
+                if (bodyNode) {
+                    const headerEnd = mapNormalizedOffset(bodyNode.from, insertedOffsets);
+                    return `${rawSource.slice(0, headerEnd).trimEnd()}:\n    raise NotImplementedError`;
+                }
+            }
+        }
+        const decLines = (unit.decorators ?? []).map(d => `@${d}`);
+        const sig = unit.signature?.trim().replace(/:\s*$/, '') || `def ${unit.name}(${unit.parameters ?? ''})${unit.returnAnnotation ? ` -> ${unit.returnAnnotation}` : ''}`;
+        return [...decLines, `${sig}:`, '    raise NotImplementedError'].join('\n');
+    }
+    const rawSig = unit.signature?.trim();
+    if (rawSig) {
+        const sig = rawSig.replace(/\{\s*$/, '').trimEnd();
+        const suffix = sig.endsWith('=>') ? ';' : '';
+        return `${sig} {\n    throw new Error('Not implemented');\n}${suffix}`;
+    }
+    return rawSource;
+}
+
 export function buildGenerationPacket(
     snapshot: HarnessSnapshot,
     sources: ReadonlyMap<string, string>,
@@ -335,7 +376,7 @@ export function buildGenerationPacket(
         throw new PacketError('Generation currently supports top-level functions and methods.');
     }
     if (langKind === 'python') {
-        if (!target.unit.returnAnnotation || !target.unit.parameters) {
+        if (!target.unit.returnAnnotation || target.unit.parameters == null) {
             throw new PacketError('Generation requires a typed parameter list and return annotation.');
         }
     } else if (langKind === 'typescript') {
@@ -389,14 +430,24 @@ export function buildGenerationPacket(
     const occurrenceNeighbors = options?.occurrence
         ? getOccurrenceNeighbors(snapshot, options.occurrence)
         : [];
+    const rawContext = Array.isArray(target.unit.annotation.context)
+        ? (target.unit.annotation.context as string[]).filter((value): value is string => typeof value === 'string')
+        : [];
+    const rawDependencies = Array.isArray(target.unit.annotation.dependencies)
+        ? target.unit.annotation.dependencies.filter((value): value is string => typeof value === 'string')
+        : [];
     const dependencies = options?.occurrence
         ? occurrenceNeighbors
-        : Array.isArray(target.unit.annotation.dependencies)
-            ? target.unit.annotation.dependencies.filter((value): value is string => typeof value === 'string')
-            : targetUses;
+        : options?.forge
+            ? Array.from(new Set([...rawDependencies, ...targetUses]))
+            : Array.isArray(target.unit.annotation.dependencies)
+                ? rawDependencies
+                : targetUses;
     const targetContext = Array.isArray(target.unit.annotation.context)
-        ? (target.unit.annotation.context as string[])
+        ? rawContext
         : dependencies;
+    const explicitContextIds = new Set(targetContext);
+    const hasExplicitContext = targetContext.length > 0;
 
     const items: PacketItem[] = [{
         id: target.unit.id,
@@ -441,6 +492,9 @@ export function buildGenerationPacket(
         const inputBudgetTokens = options.inputBudgetTokens ?? Math.min(contextWindowTokens - outputBudgetTokens, FORGE_INPUT_BUDGET_TOKENS);
         if (inputBudgetTokens <= 0) throw new PacketError('The output budget must be smaller than the context window.');
 
+        const promptTargetSource = options.stubifyTarget
+            ? stubifyTargetSource(items[0].source, target.unit, langKind)
+            : items[0].source;
         const casesFormatted = cases && cases.length > 0 ? formatCases(cases) : '';
         const feedbackFormatted = retryFeedback ? `### Bounded Retry Feedback (revised code must fix these issues):\n${retryFeedback}` : '';
         const ownerClassName = ownerUnit?.name ?? (ownerId ? ownerId.split('/').pop() : undefined);
@@ -497,7 +551,7 @@ export function buildGenerationPacket(
                     siblingSection,
                     neighborSection,
                     signatureOnlySection,
-                    `### Target stub: ${target.unit.qualifiedName}\n\`\`\`python\n${items[0].source}\n\`\`\``,
+                    `### Target stub: ${target.unit.qualifiedName}\n\`\`\`python\n${promptTargetSource}\n\`\`\``,
                     [
                         `Output format (use these exact section headers):`,
                         `### Implementation`,
@@ -523,18 +577,19 @@ export function buildGenerationPacket(
                         `Implement exactly the ${langDisplay} function below and forge its corresponding standalone unit check.`,
                         `Intent: ${intent}`,
                         contract ? `Contract: ${contract}` : '',
+                        targetImports.length > 0 ? `Pre-declared imports (already at module top): ${targetImports.join('; ')}` : '',
                         casesFormatted ? `Structured Cases:\n${casesFormatted}` : '',
                         feedbackFormatted,
                         [
                             `Rules:`,
                             `- Preserve export modifiers, function name, signature, and parameter/return${typeRule}.`,
                             `- The implementation MUST be <=60 lines${strictRule} with bounded control flow (JPL-60).`,
-                            `- Only call dependencies provided in Reference neighbor signatures or standard ${langDisplay} built-ins; NEVER redefine listed dependencies locally.`,
+                            `- Only call dependencies provided in Reference neighbor signatures or standard ${langDisplay} built-ins; NEVER import from slate.* or redefine listed dependencies locally.`,
                             `- The unit check MUST use test('${target.unit.name}', () => { ... }) with expect(...) assertions (no imports needed).`,
                         ].join('\n'),
                         neighborSection,
                         signatureOnlySection,
-                        `### Target stub: ${target.unit.qualifiedName}\n\`\`\`${fenceTag}\n${items[0].source}\n\`\`\``,
+                        `### Target stub: ${target.unit.qualifiedName}\n\`\`\`${fenceTag}\n${promptTargetSource}\n\`\`\``,
                         [
                             `Output format (use these exact section headers):`,
                             `### Implementation`,
@@ -565,7 +620,7 @@ export function buildGenerationPacket(
             coreTokens = Math.ceil(basePrompt.length / 4);
         }
         if (coreTokens > inputBudgetTokens && ownerDoc && ownerSource) {
-            const relevanceText = [items[0].source, intent, contract, casesFormatted].filter(Boolean).join('\n');
+            const relevanceText = [promptTargetSource, intent, contract, casesFormatted].filter(Boolean).join('\n');
             const label = ownerClassName ?? ownerDoc.id;
             const limits: Array<number | undefined> = [undefined, 8, 4, 2, 1, 0];
             for (const limit of limits) {
@@ -585,6 +640,7 @@ export function buildGenerationPacket(
         }
 
         const allCandidates: NeighborSignatureContext[] = [];
+        const usesOnlyIds = new Set<string>();
         const neighborSignatures: Record<string, { signature: string; sourceHash: string }> = {};
         if (ownerId && ownerDoc) {
             neighborSignatures[ownerId] = {
@@ -595,8 +651,36 @@ export function buildGenerationPacket(
 
         for (const dependencyId of dependencies) {
             if (dependencyId === targetId || dependencyId === ownerId) continue;
+            const isUsesOnly = hasExplicitContext && !explicitContextIds.has(dependencyId);
             const dependency = findAnyUnit(snapshot, dependencyId);
-            if (!dependency) continue;
+            if (!dependency) {
+                const preludeDoc = snapshot.documents.find(doc =>
+                    (doc.nodeKind === 'prelude' || doc.nodeKind === 'epilogue' || doc.units.length === 0)
+                    && (doc.path === `slate/nodes/${dependencyId}.json` || doc.id === `node:${dependencyId}`),
+                );
+                const preludeSource = preludeDoc ? sources.get(preludeDoc.path) : undefined;
+                if (preludeDoc && typeof preludeSource === 'string') {
+                    const nonEmptyLines = cleanLines(preludeSource).filter(l => l.trim().length > 0 && !l.trim().startsWith('#'));
+                    const maxLines = 15;
+                    const shown = nonEmptyLines.slice(0, maxLines).map(l => (l.length > 120 ? `${l.slice(0, 117)}...` : l));
+                    if (nonEmptyLines.length > maxLines) {
+                        shown.push(`# ... (${nonEmptyLines.length - maxLines} more line(s))`);
+                    }
+                    const preludeSnippet = shown.join('\n');
+                    const preludeSig = `# ${preludeDoc.nodeKind ?? 'prelude'} bindings from ${dependencyId}`;
+                    neighborSignatures[dependencyId] = { signature: preludeSig, sourceHash: preludeDoc.sourceHash };
+                    if (isUsesOnly) usesOnlyIds.add(dependencyId);
+                    allCandidates.push({
+                        id: dependencyId,
+                        path: preludeDoc.path,
+                        qualifiedName: dependencyId,
+                        signature: preludeSig,
+                        intent: preludeSnippet,
+                        sourceHash: preludeDoc.sourceHash as `sha256:${string}`,
+                    });
+                }
+                continue;
+            }
             const depUnit = dependency.unit;
             let sig = depUnit.signature;
             if (!sig) {
@@ -614,6 +698,8 @@ export function buildGenerationPacket(
             const depIntent = textField(depUnit, 'intent');
             const depContract = textField(depUnit, 'contract');
             neighborSignatures[dependencyId] = { signature: sig, sourceHash: dependency.document.sourceHash };
+            const effectiveUsesOnly = isUsesOnly && !explicitContextIds.has(depUnit.id);
+            if (effectiveUsesOnly) usesOnlyIds.add(depUnit.id);
 
             allCandidates.push({
                 id: dependency.unit.id,
@@ -621,8 +707,16 @@ export function buildGenerationPacket(
                 qualifiedName: depUnit.qualifiedName,
                 signature: promptSig,
                 intent: depIntent,
-                contract: depContract || undefined,
+                contract: effectiveUsesOnly ? undefined : (depContract || undefined),
                 sourceHash: dependency.document.sourceHash as `sha256:${string}`,
+            });
+        }
+
+        if (hasExplicitContext && usesOnlyIds.size > 0) {
+            allCandidates.sort((a, b) => {
+                const aUsesOnly = usesOnlyIds.has(a.id) ? 1 : 0;
+                const bUsesOnly = usesOnlyIds.has(b.id) ? 1 : 0;
+                return aUsesOnly - bUsesOnly;
             });
         }
 
@@ -637,8 +731,19 @@ export function buildGenerationPacket(
         const omittedNeighbors: string[] = [];
 
         if (allCandidates.length > 0) {
+            const explicitCandidates = hasExplicitContext && usesOnlyIds.size > 0
+                ? allCandidates.filter(c => !usesOnlyIds.has(c.id))
+                : allCandidates;
+            const usesOnlyCandidates = hasExplicitContext && usesOnlyIds.size > 0
+                ? allCandidates.filter(c => usesOnlyIds.has(c.id))
+                : [];
+
             if (fitsBudget(allCandidates)) {
                 neighbors = [...allCandidates];
+            } else if (explicitCandidates.length > 0 && usesOnlyCandidates.length > 0 && fitsBudget(explicitCandidates, usesOnlyCandidates)) {
+                neighbors = [...explicitCandidates];
+                signatureOnlyNeighbors.push(...usesOnlyCandidates);
+                omittedNeighbors.push(...usesOnlyCandidates.map(c => c.qualifiedName));
             } else {
                 const compactCandidates = allCandidates.map(c => ({ ...c, contract: undefined }));
                 if (fitsBudget(compactCandidates)) {
@@ -885,22 +990,67 @@ function tsExportKind(signature?: string | null): 'default' | 'named' | 'none' {
     return 'none';
 }
 
+function declaredDependencyNames(targetUnit: ParsedUnit): Set<string> {
+    const rawDeps = [
+        ...(Array.isArray(targetUnit.annotation?.dependencies) ? targetUnit.annotation.dependencies : []),
+        ...(Array.isArray(targetUnit.annotation?.context) ? targetUnit.annotation.context : []),
+        ...(Array.isArray(targetUnit.annotation?.uses) ? targetUnit.annotation.uses : []),
+    ];
+    return new Set(
+        rawDeps
+            .filter((dep): dep is string => typeof dep === 'string')
+            .map(dep => dep.split('/').pop()?.trim() ?? '')
+            .filter(name => name.length > 0 && name !== targetUnit.name),
+    );
+}
+
 function validateTsOrJsForgeCandidate(
     targetUnit: ParsedUnit,
     candidate: ForgeCandidate,
     langKind: 'typescript' | 'javascript',
 ): CandidateValidationResult {
     const diagnostics: string[] = [];
-    const needsJsx = Boolean(
+    const prelimNeedsJsx = Boolean(
         targetUnit.returnAnnotation?.includes('JSX')
         || containsJsxSyntax(candidate.implementation),
     );
+    const prelimExt = langKind === 'javascript' ? (prelimNeedsJsx ? '.jsx' : '.js') : (prelimNeedsJsx ? '.tsx' : '.ts');
+    const hoisted = hoistLeadingTsImports(candidate.implementation, `<candidate>${prelimExt}`);
+    const checkNeedsJsx = Boolean(candidate.check && (prelimNeedsJsx || containsJsxSyntax(candidate.check)));
+    const checkPrelimExt = langKind === 'javascript' ? (checkNeedsJsx ? '.jsx' : '.js') : (checkNeedsJsx ? '.tsx' : '.ts');
+    const forbiddenCheckImports = candidate.check
+        ? findForbiddenSlateTsImports(candidate.check, `<check>${checkPrelimExt}`)
+        : [];
+    const allForbidden = Array.from(new Set([...hoisted.forbiddenImports, ...forbiddenCheckImports]));
+    if (allForbidden.length > 0) {
+        diagnostics.push(
+            `Candidate must not import internal Slate modules (${allForbidden.join(', ')}); target and dependency functions are already in scope.`,
+        );
+    }
+
+    const cleanImpl = hoisted.implementation;
+    const needsJsx = Boolean(
+        targetUnit.returnAnnotation?.includes('JSX')
+        || containsJsxSyntax(cleanImpl),
+    );
     const implExt = langKind === 'javascript' ? (needsJsx ? '.jsx' : '.js') : (needsJsx ? '.tsx' : '.ts');
-    const implText = candidate.implementation.endsWith('\n') ? candidate.implementation : `${candidate.implementation}\n`;
+    const implText = cleanImpl.endsWith('\n') ? cleanImpl : `${cleanImpl}\n`;
     const parsedImpl = parseTsModule(implText, `<candidate>${implExt}`, targetUnit.name);
     const langDisplay = langKind === 'typescript' ? 'TypeScript' : 'JavaScript';
     if (!parsedImpl.valid) {
         diagnostics.push(`Candidate implementation is not valid ${langDisplay}.`);
+    }
+
+    const declaredDepNames = declaredDependencyNames(targetUnit);
+    if (declaredDepNames.size > 0 && parsedImpl.valid) {
+        const redefined = Array.from(new Set(
+            findNestedTsDefinitions(implText, `<candidate>${implExt}`).filter(name => declaredDepNames.has(name)),
+        ));
+        if (redefined.length > 0) {
+            diagnostics.push(
+                `Candidate must call declared dependencies (${redefined.join(', ')}) already in scope instead of redefining them locally.`,
+            );
+        }
     }
 
     const implUnits = parsedImpl.units.filter(u => u.parentId === null);
@@ -908,7 +1058,7 @@ function validateTsOrJsForgeCandidate(
         diagnostics.push(`Candidate must contain exactly one definition named "${targetUnit.name}".`);
     }
 
-    const implLines = cleanLines(candidate.implementation);
+    const implLines = cleanLines(cleanImpl);
     const lineCount = implLines.length;
     if (lineCount === 0) {
         diagnostics.push('Candidate implementation is empty.');
@@ -953,7 +1103,7 @@ function validateTsOrJsForgeCandidate(
             const expectedRet = (targetUnit.returnAnnotation ?? '').trim();
             const actualRet = (generatedUnit.returnAnnotation ?? '').trim();
             const explicitRetRe = /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\b[^(]*\([^)]*\)|const\s+[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*(?:async\s*)?\([^)]*\))\s*:\s*JSX\.Element\b/;
-            const inferredJsxFromUntypedComponent = expectedRet === '' && actualRet === 'JSX.Element' && needsJsx && !explicitRetRe.test(candidate.implementation);
+            const inferredJsxFromUntypedComponent = expectedRet === '' && actualRet === 'JSX.Element' && needsJsx && !explicitRetRe.test(cleanImpl);
             if (expectedRet !== actualRet && !inferredJsxFromUntypedComponent) {
                 diagnostics.push(`Candidate return type annotation "${actualRet}" does not match target "${expectedRet}".`);
             }
@@ -962,7 +1112,8 @@ function validateTsOrJsForgeCandidate(
 
     let checkLineCount: number | undefined;
     if (candidate.check) {
-        const checkExt = langKind === 'javascript' ? '.js' : '.ts';
+        const finalCheckNeedsJsx = needsJsx || containsJsxSyntax(candidate.check);
+        const checkExt = langKind === 'javascript' ? (finalCheckNeedsJsx ? '.jsx' : '.js') : (finalCheckNeedsJsx ? '.tsx' : '.ts');
         const checkText = candidate.check.endsWith('\n') ? candidate.check : `${candidate.check}\n`;
         const parsedCheck = parseTsModule(checkText, `<check>${checkExt}`);
         if (!parsedCheck.valid) {
@@ -975,8 +1126,8 @@ function validateTsOrJsForgeCandidate(
             }
         }
         checkLineCount = cleanLines(candidate.check).length;
-        if (checkLineCount > JPL60_MAX_LINES) {
-            diagnostics.push(`Candidate unit check exceeds 60 lines (${checkLineCount} lines).`);
+        if (checkLineCount > UNIT_CHECK_MAX_LINES) {
+            diagnostics.push(`Candidate unit check exceeds ${UNIT_CHECK_MAX_LINES} lines (${checkLineCount} lines).`);
         }
     }
 
@@ -985,6 +1136,8 @@ function validateTsOrJsForgeCandidate(
         lineCount,
         checkLineCount,
         diagnostics,
+        ...(hoisted.imports.length > 0 ? { hoistedImports: hoisted.imports } : {}),
+        normalizedImplementation: cleanImpl,
     };
 }
 
@@ -1013,18 +1166,7 @@ export function validateForgeCandidate(
         diagnostics.push('Candidate implementation is not valid Python.');
     }
 
-    const rawDeps = Array.isArray(targetUnit.annotation?.dependencies)
-        ? targetUnit.annotation.dependencies
-        : [
-            ...(Array.isArray(targetUnit.annotation?.context) ? targetUnit.annotation.context : []),
-            ...(Array.isArray(targetUnit.annotation?.uses) ? targetUnit.annotation.uses : []),
-        ];
-    const declaredDepNames = new Set(
-        rawDeps
-            .filter((dep): dep is string => typeof dep === 'string')
-            .map(dep => dep.split('/').pop()?.trim() ?? '')
-            .filter(name => name.length > 0 && name !== targetUnit.name),
-    );
+    const declaredDepNames = declaredDependencyNames(targetUnit);
     if (declaredDepNames.size > 0 && parsedImpl.valid) {
         const redefined = Array.from(new Set(
             findNestedPythonDefinitions(implText).filter(name => declaredDepNames.has(name)),
@@ -1104,8 +1246,8 @@ export function validateForgeCandidate(
             checkLines.pop();
         }
         checkLineCount = checkLines.length;
-        if (checkLineCount > JPL60_MAX_LINES) {
-            diagnostics.push(`Candidate unit check exceeds 60 lines (${checkLineCount} lines).`);
+        if (checkLineCount > UNIT_CHECK_MAX_LINES) {
+            diagnostics.push(`Candidate unit check exceeds ${UNIT_CHECK_MAX_LINES} lines (${checkLineCount} lines).`);
         }
     }
 

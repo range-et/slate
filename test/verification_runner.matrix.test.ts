@@ -125,7 +125,8 @@ describe('S-513 Verification Runner & Mutation Matrix', () => {
             const { moduleContent, testContent, hasChecks } = generateVerificationFiles(node);
             expect(hasChecks).toBe(true);
             expect(moduleContent).toContain('from pydantic import ConfigDict, validate_call');
-            expect(moduleContent).toContain('clamp = validate_call(config=ConfigDict(strict=True, arbitrary_types_allowed=True), validate_return=True)(clamp)');
+            expect(moduleContent).toContain("ConfigDict(strict=True, arbitrary_types_allowed=True, revalidate_instances='never')");
+            expect(moduleContent).toContain('clamp = _slate_wrap_validate_call(clamp, _slate_cfg)');
             expect(moduleContent).toContain('def clamp(value: int, lower: int, upper: int) -> int:');
 
             expect(testContent).toContain('import pytest');

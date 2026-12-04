@@ -434,24 +434,38 @@ export async function runBenchmarkOffload(options = {}) {
                 pytestEnv[spec.basePytestEnvVar] = compiledOutAbs;
             }
             if (pytestTargets.length > 0) {
-                try {
-                    const out = execFileSync(pythonPath, ['-m', 'pytest', '--import-mode=importlib', '-q', ...pytestTargets], {
-                        cwd: workspaceDir,
-                        env: pytestEnv,
-                        encoding: 'utf8',
-                        timeout: 30000,
-                    });
-                    pytestOutput = out.trim();
-                    pytestPassed = true;
-                } catch (err) {
-                    const outText = `${err.stdout ?? ''}\n${err.stderr ?? ''}`.trim();
-                    pytestOutput = outText || (
-                        err.code === 'ETIMEDOUT' || err.killed
-                            ? 'pytest timed out after 30000ms'
-                            : String(err.message ?? err)
-                    );
-                    pytestPassed = false;
+                const outputs = [];
+                pytestPassed = true;
+                for (const target of pytestTargets) {
+                    const targetRootDir = fs.statSync(target).isDirectory() ? target : path.dirname(target);
+                    try {
+                        const out = execFileSync(pythonPath, [
+                            '-m',
+                            'pytest',
+                            '--import-mode=importlib',
+                            '--rootdir',
+                            targetRootDir,
+                            '-q',
+                            target,
+                        ], {
+                            cwd: workspaceDir,
+                            env: pytestEnv,
+                            encoding: 'utf8',
+                            timeout: 30000,
+                        });
+                        if (out.trim()) outputs.push(out.trim());
+                    } catch (err) {
+                        const outText = `${err.stdout ?? ''}\n${err.stderr ?? ''}`.trim();
+                        outputs.push(outText || (
+                            err.code === 'ETIMEDOUT' || err.killed
+                                ? 'pytest timed out after 30000ms'
+                                : String(err.message ?? err)
+                        ));
+                        pytestPassed = false;
+                        break;
+                    }
                 }
+                pytestOutput = outputs.join('\n');
             } else {
                 pytestPassed = true;
             }

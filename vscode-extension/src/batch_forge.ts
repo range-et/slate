@@ -38,6 +38,7 @@ import {
     type SlateConfig,
     type SlateLlmProvider,
     type SlateNode,
+    type ValidateCallMode,
 } from './slate_folder';
 import { collectExpandedDependencies, runNodeVerification, type VerificationOptions } from './verification_runner';
 
@@ -69,6 +70,7 @@ export interface BatchForgeOptions {
     env?: Readonly<Record<string, string | undefined>>;
     verifyTimeoutMs?: number;
     pythonPath?: string;
+    validateCall?: ValidateCallMode;
     isTrusted?: boolean;
     approvedCredentialPairings?: ReadonlySet<string> | readonly string[];
     executeCommand?: VerificationOptions['executeCommand'];
@@ -123,6 +125,20 @@ interface IndexedTarget {
 interface WaveForgeContext {
     waveStartNodes: ReadonlyMap<string, SlateNode>;
     waveWrittenText: Map<string, string>;
+    withWriteLock: <T>(fn: () => Promise<T>) => Promise<T>;
+}
+
+function createWaveContext(nodesById: ReadonlyMap<string, SlateNode>): WaveForgeContext {
+    let lockChain: Promise<void> = Promise.resolve();
+    return {
+        waveStartNodes: new Map<string, SlateNode>(nodesById),
+        waveWrittenText: new Map<string, string>(),
+        withWriteLock: <T>(fn: () => Promise<T>): Promise<T> => {
+            const run = lockChain.then(fn, fn);
+            lockChain = run.then(() => undefined, () => undefined);
+            return run;
+        },
+    };
 }
 
 function collectTransitiveDependencies(
@@ -134,8 +150,65 @@ function collectTransitiveDependencies(
 }
 
 /**
- * Partitions targets into topological execution waves across transitive `context` + `uses` dependencies
- * (including chains passing through already-implemented non-target nodes when `allNodesById` is supplied).
+ * Collects ONLY explicit `context` and `uses` dependency closures for wave ordering and blocking.
+ * Expands `kind: 'class'` targets to owned methods only when a caller explicitly depends on that class frame,
+ * and never pulls in `rootNode.classOwner` or sibling methods unconditionally.
+ */
+function collectExplicitDependencyClosure(
+    rootId: string,
+    rootNode: SlateNode,
+    nodesById: ReadonlyMap<string, SlateNode>,
+): Set<string> {
+    const methodsByOwner = new Map<string, string[]>();
+    for (const [candidateId, candidateNode] of nodesById) {
+        if (candidateNode.classOwner) {
+            let list = methodsByOwner.get(candidateNode.classOwner);
+            if (!list) {
+                list = [];
+                methodsByOwner.set(candidateNode.classOwner, list);
+            }
+            list.push(candidateId);
+        }
+    }
+    for (const list of methodsByOwner.values()) {
+        list.sort();
+    }
+
+    const deps = new Set<string>();
+    const visiting = new Set<string>([rootId]);
+    const visited = new Set<string>();
+
+    const visit = (depId: string) => {
+        if (depId === rootId || visiting.has(depId) || visited.has(depId)) return;
+        const depNode = nodesById.get(depId);
+        if (!depNode) {
+            visited.add(depId);
+            return;
+        }
+        visiting.add(depId);
+        for (const subId of [...depNode.context, ...depNode.uses]) {
+            visit(subId);
+        }
+        if (depNode.kind === 'class' && depId !== rootNode.classOwner) {
+            for (const methodId of methodsByOwner.get(depId) ?? []) {
+                visit(methodId);
+            }
+        }
+        visiting.delete(depId);
+        visited.add(depId);
+        deps.add(depId);
+    };
+
+    for (const depId of [...rootNode.context, ...rootNode.uses]) {
+        visit(depId);
+    }
+    return deps;
+}
+
+/**
+ * Partitions targets into topological execution waves across explicit `context` + `uses` dependencies
+ * (including chains passing through already-implemented non-target nodes when `allNodesById` is supplied)
+ * and class `__init__` ordering when `__init__` does not itself depend on the sibling method.
  * Cycles are broken deterministically into a final wave sorted by `nodeId`.
  */
 export function partitionTargetsIntoWaves<T extends { target: { nodeId: string; node: SlateNode } }>(
@@ -155,29 +228,31 @@ export function partitionTargetsIntoWaves<T extends { target: { nodeId: string; 
             initTargetByOwner.set(item.target.node.classOwner, item.target.nodeId);
         }
     }
+    const explicitClosureById = new Map<string, Set<string>>();
+    for (const item of items) {
+        explicitClosureById.set(
+            item.target.nodeId,
+            collectExplicitDependencyClosure(item.target.nodeId, item.target.node, lookupNodes),
+        );
+    }
+
     const remaining = new Set<string>(byId.keys());
     const depsById = new Map<string, Set<string>>();
     for (const item of items) {
-        const transitive = collectTransitiveDependencies(item.target.nodeId, item.target.node, lookupNodes);
+        const explicitClosure = explicitClosureById.get(item.target.nodeId)!;
         const internalDeps = new Set<string>();
-        for (const depId of transitive.dependencies.keys()) {
+        for (const depId of explicitClosure) {
             if (depId !== item.target.nodeId && byId.has(depId)) {
-                const depNode = lookupNodes.get(depId);
-                // Sibling non-__init__ methods should not block each other or cycle; only __init__ runs in an earlier wave.
-                if (
-                    item.target.node.classOwner
-                    && depNode?.classOwner === item.target.node.classOwner
-                    && depNode.name !== '__init__'
-                ) {
-                    continue;
-                }
                 internalDeps.add(depId);
             }
         }
         if (item.target.node.classOwner && item.target.node.name !== '__init__') {
             const initId = initTargetByOwner.get(item.target.node.classOwner);
             if (initId && initId !== item.target.nodeId) {
-                internalDeps.add(initId);
+                const initClosure = explicitClosureById.get(initId);
+                if (!initClosure?.has(item.target.nodeId)) {
+                    internalDeps.add(initId);
+                }
             }
         }
         depsById.set(item.target.nodeId, internalDeps);
@@ -376,17 +451,28 @@ function buildBoundedForgePacket(
     nodeId: string,
     retryFeedback?: string,
     language?: BatchForgeLanguage,
+    inputBudgetTokens?: number,
+    stubifyTarget?: boolean,
 ): GenerationPacket {
+    const baseOpts: { language?: BatchForgeLanguage; inputBudgetTokens?: number; stubifyTarget?: boolean } = {
+        ...(language ? { language } : {}),
+        ...(inputBudgetTokens !== undefined ? { inputBudgetTokens } : {}),
+        ...(stubifyTarget ? { stubifyTarget: true } : {}),
+    };
+    const fallbackOpts = Object.keys(baseOpts).length > 0 ? baseOpts : undefined;
     if (!retryFeedback?.trim()) {
-        return buildForgePacket(snapshot, sources, nodeId, language ? { language } : undefined);
+        return buildForgePacket(snapshot, sources, nodeId, fallbackOpts);
     }
     let current = retryFeedback.trim();
-    if (current.length > 600) {
-        current = `...${current.slice(-597)}`;
+    const maxFeedbackChars = inputBudgetTokens && inputBudgetTokens > 600
+        ? Math.min(4000, Math.floor(inputBudgetTokens * 1.5))
+        : 600;
+    if (current.length > maxFeedbackChars) {
+        current = `...${current.slice(-(maxFeedbackChars - 3))}`;
     }
     while (current.length >= 40) {
         try {
-            return buildForgePacket(snapshot, sources, nodeId, { retryFeedback: current, language });
+            return buildForgePacket(snapshot, sources, nodeId, { ...baseOpts, retryFeedback: current });
         } catch (error) {
             if (!(error instanceof PacketError) || !error.message.includes('micro-packet budget')) {
                 throw error;
@@ -396,7 +482,7 @@ function buildBoundedForgePacket(
             current = `...${current.slice(-nextLen)}`;
         }
     }
-    return buildForgePacket(snapshot, sources, nodeId, language ? { language } : undefined);
+    return buildForgePacket(snapshot, sources, nodeId, fallbackOpts);
 }
 
 function summarizeVerificationFailure(verification: NodeVerificationResult): string {
@@ -421,6 +507,13 @@ async function forgeSingleTarget(
     const startMs = Date.now();
     const shouldVerify = options.verify !== false;
     const shouldWrite = options.write !== false;
+    const stubifyTarget = options.overwrite === true && !validateNodeStub(target.node, target.language).valid;
+    const hasPreAuthoredCheck = Boolean(
+        target.node.check
+        && target.node.check.length > 0
+        && (validateNodeStub(target.node, target.language).valid || !options.overwrite),
+    );
+    const validateCallMode = options.validateCall ?? config.verification?.validateCall;
 
     const { dependencies } = collectTransitiveDependencies(target.nodeId, target.node, nodesById);
 
@@ -445,7 +538,7 @@ async function forgeSingleTarget(
         attemptsRun = attempt;
         let packet: GenerationPacket;
         try {
-            packet = buildBoundedForgePacket(snapshot, sources, target.nodeId, retryFeedback, target.language);
+            packet = buildBoundedForgePacket(snapshot, sources, target.nodeId, retryFeedback, target.language, llm.inputBudgetTokens, stubifyTarget);
             lastEstimatedTokens = packet.estimatedInputTokens;
         } catch (error) {
             lastReason = error instanceof Error ? error.message : String(error);
@@ -497,11 +590,17 @@ async function forgeSingleTarget(
 
         let verification: NodeVerificationResult | undefined;
         if (shouldVerify) {
+            const candidateExtra = validateCallMode && target.node.extra?.validateCall === undefined
+                ? { ...(target.node.extra ?? {}), validateCall: validateCallMode }
+                : target.node.extra;
             const candidateNode: SlateNode = {
                 ...target.node,
                 imports: mergedTargetImports,
                 code: codeLines(normalizedImpl),
-                check: candidate.check ? codeLines(candidate.check) : target.node.check,
+                check: hasPreAuthoredCheck
+                    ? target.node.check
+                    : (candidate.check ? codeLines(candidate.check) : target.node.check),
+                ...(candidateExtra !== target.node.extra ? { extra: candidateExtra } : {}),
             };
             verification = await runNodeVerification({
                 workspaceRoot: options.workspaceRoot,
@@ -520,130 +619,159 @@ async function forgeSingleTarget(
             if (verification.state === 'failed' || verification.state === 'mutant_survived') {
                 const failureSummary = summarizeVerificationFailure(verification);
                 lastReason = failureSummary;
+                const feedbackMaxChars = llm.inputBudgetTokens && llm.inputBudgetTokens > 600
+                    ? Math.min(2400, Math.floor(llm.inputBudgetTokens * 1.2))
+                    : 480;
                 retryFeedback = verification.state === 'mutant_survived'
                     ? failureSummary
-                    : compactFailureReason(failureSummary, 480);
+                    : compactFailureReason(failureSummary, feedbackMaxChars);
                 continue;
             }
         }
 
         let written = false;
         if (shouldWrite) {
-            let diskNode: SlateNode;
-            try {
-                const currentText = await fs.promises.readFile(target.fullPath, 'utf8');
-                diskNode = parseNode(currentText);
-            } catch (error) {
-                return {
-                    nodeId: target.nodeId,
-                    status: 'failed',
-                    reason: `Cannot re-read "${target.relPath}" before writing: ${error instanceof Error ? error.message : String(error)}`,
-                    attempts: attemptsRun,
-                    lineCount: validation.lineCount,
-                    checkLineCount: validation.checkLineCount,
-                    estimatedInputTokens: lastEstimatedTokens,
-                    verification,
-                    written: false,
-                    durationMs: Date.now() - startMs,
-                };
-            }
-
-            if (diskNode.locked) {
-                return {
-                    nodeId: target.nodeId,
-                    status: 'skipped',
-                    reason: 'Node was locked on disk while forging.',
-                    attempts: attemptsRun,
-                    written: false,
-                    durationMs: Date.now() - startMs,
-                };
-            }
-
-            const currentDeps = new Map<string, SlateNode>();
-            const currentMissing = new Set<string>();
-            const diskVisiting = new Set<string>([target.nodeId]);
-            const diskVisited = new Set<string>();
-            const visitDiskDep = async (depId: string): Promise<void> => {
-                if (depId === target.nodeId || diskVisiting.has(depId) || diskVisited.has(depId)) return;
-                let depNode: SlateNode;
+            const writeFailure = await waveContext.withWriteLock(async (): Promise<BatchForgeNodeResult | null> => {
+                let diskNode: SlateNode;
                 try {
-                    const safeDep = assertSafeNodeId(options.workspaceRoot, depId);
-                    const depText = await fs.promises.readFile(safeDep.fullPath, 'utf8');
-                    const waveOwnedText = waveContext.waveWrittenText.get(depId);
-                    const waveBaseline = waveContext.waveStartNodes.get(depId);
-                    depNode = (waveOwnedText !== undefined && waveOwnedText === depText && waveBaseline)
-                        ? waveBaseline
-                        : parseNode(depText);
-                } catch {
-                    currentMissing.add(depId);
+                    const currentText = await fs.promises.readFile(target.fullPath, 'utf8');
+                    diskNode = parseNode(currentText);
+                } catch (error) {
+                    return {
+                        nodeId: target.nodeId,
+                        status: 'failed',
+                        reason: `Cannot re-read "${target.relPath}" before writing: ${error instanceof Error ? error.message : String(error)}`,
+                        attempts: attemptsRun,
+                        lineCount: validation.lineCount,
+                        checkLineCount: validation.checkLineCount,
+                        estimatedInputTokens: lastEstimatedTokens,
+                        verification,
+                        written: false,
+                        durationMs: Date.now() - startMs,
+                    };
+                }
+
+                if (diskNode.locked) {
+                    return {
+                        nodeId: target.nodeId,
+                        status: 'skipped',
+                        reason: 'Node was locked on disk while forging.',
+                        attempts: attemptsRun,
+                        written: false,
+                        durationMs: Date.now() - startMs,
+                    };
+                }
+
+                const folderOf = (id: string) => (id.includes('/') ? id.slice(0, id.lastIndexOf('/')) : '');
+                const preludesByFolder = new Map<string, string[]>();
+                for (const [candidateId, candidateNode] of waveContext.waveStartNodes) {
+                    if (candidateNode.kind === 'prelude') {
+                        const folder = folderOf(candidateId);
+                        let list = preludesByFolder.get(folder);
+                        if (!list) {
+                            list = [];
+                            preludesByFolder.set(folder, list);
+                        }
+                        list.push(candidateId);
+                    }
+                }
+                for (const list of preludesByFolder.values()) {
+                    list.sort();
+                }
+
+                const currentDeps = new Map<string, SlateNode>();
+                const currentMissing = new Set<string>();
+                const diskVisiting = new Set<string>([target.nodeId]);
+                const diskVisited = new Set<string>();
+                const visitDiskDep = async (depId: string): Promise<void> => {
+                    if (depId === target.nodeId || diskVisiting.has(depId) || diskVisited.has(depId)) return;
+                    let depNode: SlateNode;
+                    try {
+                        const safeDep = assertSafeNodeId(options.workspaceRoot, depId);
+                        const depText = await fs.promises.readFile(safeDep.fullPath, 'utf8');
+                        const waveOwnedText = waveContext.waveWrittenText.get(depId);
+                        const waveBaseline = waveContext.waveStartNodes.get(depId);
+                        depNode = (waveOwnedText !== undefined && waveOwnedText === depText && waveBaseline)
+                            ? waveBaseline
+                            : parseNode(depText);
+                    } catch {
+                        currentMissing.add(depId);
+                        diskVisited.add(depId);
+                        return;
+                    }
+                    diskVisiting.add(depId);
+                    for (const subId of [...depNode.context, ...depNode.uses]) {
+                        await visitDiskDep(subId);
+                    }
+                    for (const preludeId of preludesByFolder.get(folderOf(depId)) ?? []) {
+                        await visitDiskDep(preludeId);
+                    }
+                    if (depNode.kind === 'class') {
+                        for (const [candidateId, candidateNode] of waveContext.waveStartNodes) {
+                            if (candidateNode.classOwner === depId) {
+                                await visitDiskDep(candidateId);
+                            }
+                        }
+                    }
+                    if (depNode.classOwner) {
+                        await visitDiskDep(depNode.classOwner);
+                    }
+                    diskVisiting.delete(depId);
                     diskVisited.add(depId);
-                    return;
-                }
-                diskVisiting.add(depId);
-                for (const subId of [...depNode.context, ...depNode.uses]) {
-                    await visitDiskDep(subId);
-                }
-                if (depNode.kind === 'class') {
+                    currentDeps.set(depId, depNode);
+                };
+                const diskExtraSeeds: string[] = [...(preludesByFolder.get(folderOf(target.nodeId)) ?? [])];
+                if (diskNode.classOwner) {
+                    diskExtraSeeds.push(diskNode.classOwner);
                     for (const [candidateId, candidateNode] of waveContext.waveStartNodes) {
-                        if (candidateNode.classOwner === depId) {
-                            await visitDiskDep(candidateId);
+                        if (candidateNode.classOwner === diskNode.classOwner && candidateId !== target.nodeId) {
+                            diskExtraSeeds.push(candidateId);
                         }
                     }
                 }
-                if (depNode.classOwner) {
-                    await visitDiskDep(depNode.classOwner);
+                for (const depId of [...diskNode.context, ...diskNode.uses, ...diskExtraSeeds]) {
+                    await visitDiskDep(depId);
                 }
-                diskVisiting.delete(depId);
-                diskVisited.add(depId);
-                currentDeps.set(depId, depNode);
-            };
-            const diskExtraSeeds: string[] = [];
-            if (diskNode.classOwner) {
-                diskExtraSeeds.push(diskNode.classOwner);
-                for (const [candidateId, candidateNode] of waveContext.waveStartNodes) {
-                    if (candidateNode.classOwner === diskNode.classOwner && candidateId !== target.nodeId) {
-                        diskExtraSeeds.push(candidateId);
-                    }
+                const currentHash = sourceHash(codeText(diskNode));
+                const currentFingerprint = computeForgeInputFingerprint(diskNode, currentDeps, Array.from(currentMissing).sort());
+                if (currentHash !== target.initialHash || currentFingerprint !== target.initialInputFingerprint) {
+                    return {
+                        nodeId: target.nodeId,
+                        status: 'failed',
+                        reason: `Node "${target.nodeId}" or its verification inputs/dependencies changed on disk while forging; skipped write to avoid overwriting concurrent edits.`,
+                        attempts: attemptsRun,
+                        lineCount: validation.lineCount,
+                        checkLineCount: validation.checkLineCount,
+                        estimatedInputTokens: lastEstimatedTokens,
+                        verification,
+                        written: false,
+                        durationMs: Date.now() - startMs,
+                        proposedCode: normalizedImpl,
+                        proposedCheck: candidate.check,
+                        ...(mergedTargetImports.length > 0 ? { proposedImports: mergedTargetImports } : {}),
+                    };
                 }
-            }
-            for (const depId of [...diskNode.context, ...diskNode.uses, ...diskExtraSeeds]) {
-                await visitDiskDep(depId);
-            }
-            const currentHash = sourceHash(codeText(diskNode));
-            const currentFingerprint = computeForgeInputFingerprint(diskNode, currentDeps, Array.from(currentMissing).sort());
-            if (currentHash !== target.initialHash || currentFingerprint !== target.initialInputFingerprint) {
-                return {
-                    nodeId: target.nodeId,
-                    status: 'failed',
-                    reason: `Node "${target.nodeId}" or its verification inputs/dependencies changed on disk while forging; skipped write to avoid overwriting concurrent edits.`,
-                    attempts: attemptsRun,
-                    lineCount: validation.lineCount,
-                    checkLineCount: validation.checkLineCount,
-                    estimatedInputTokens: lastEstimatedTokens,
-                    verification,
-                    written: false,
-                    durationMs: Date.now() - startMs,
-                    proposedCode: normalizedImpl,
-                    proposedCheck: candidate.check,
-                    ...(mergedTargetImports.length > 0 ? { proposedImports: mergedTargetImports } : {}),
-                };
-            }
 
-            diskNode.code = codeLines(normalizedImpl);
-            diskNode.imports = Array.from(new Set([...diskNode.imports, ...hoistedImports]));
-            if (candidate.check) {
-                diskNode.check = codeLines(candidate.check);
+                diskNode.code = codeLines(normalizedImpl);
+                diskNode.imports = Array.from(new Set([...diskNode.imports, ...hoistedImports]));
+                if (!hasPreAuthoredCheck && candidate.check) {
+                    diskNode.check = codeLines(candidate.check);
+                }
+                if (verification) {
+                    diskNode.verification = {
+                        ...verification,
+                        sourceHash: sourceHash(codeText(diskNode)),
+                        ...(attemptsRun > 1 ? { retryCount: attemptsRun - 1 } : {}),
+                    };
+                }
+                const serialized = serializeNode(diskNode);
+                await fs.promises.writeFile(target.fullPath, serialized, 'utf8');
+                waveContext.waveWrittenText.set(target.nodeId, serialized);
+                return null;
+            });
+            if (writeFailure) {
+                return writeFailure;
             }
-            if (verification) {
-                diskNode.verification = {
-                    ...verification,
-                    sourceHash: sourceHash(codeText(diskNode)),
-                    ...(attemptsRun > 1 ? { retryCount: attemptsRun - 1 } : {}),
-                };
-            }
-            const serialized = serializeNode(diskNode);
-            await fs.promises.writeFile(target.fullPath, serialized, 'utf8');
-            waveContext.waveWrittenText.set(target.nodeId, serialized);
             written = true;
             await options.onNodeForged?.(target.nodeId);
         }
@@ -660,7 +788,7 @@ async function forgeSingleTarget(
             durationMs: Date.now() - startMs,
             ...(shouldWrite ? {} : {
                 proposedCode: normalizedImpl,
-                proposedCheck: candidate.check,
+                ...(!hasPreAuthoredCheck && candidate.check ? { proposedCheck: candidate.check } : {}),
                 ...(mergedTargetImports.length > 0 ? { proposedImports: mergedTargetImports } : {}),
             }),
         };
@@ -886,6 +1014,8 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
             const nodeLang = node.language ?? config.language;
             const canonicalLang = batchForgeLanguage(nodeLang);
             if (node.kind || !canonicalLang || node.locked) continue;
+            if (node.extra?.intentionalNotImplemented === true) continue;
+            if (node.verification?.state === 'passed' && node.verification.sourceHash === doc.sourceHash) continue;
             const unit = doc.units.find(u => u.id === nodeId);
             if (!unit || unit.identity !== 'durable' || !['function', 'method'].includes(unit.kind)) continue;
             if (!validateNodeStub(node, canonicalLang).valid) continue;
@@ -927,9 +1057,10 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
 
         for (const item of wave) {
             const transitive = collectTransitiveDependencies(item.target.nodeId, item.target.node, nodesById);
+            const explicitDeps = collectExplicitDependencyClosure(item.target.nodeId, item.target.node, nodesById);
             let blockedBy: string | undefined;
             if (waveIdx > 0) {
-                for (const depId of transitive.dependencies.keys()) {
+                for (const depId of explicitDeps) {
                     if (!activeTargetIds.has(depId)) continue;
                     const depResult = resultById.get(depId);
                     if (depResult && depResult.status !== 'forged') {
@@ -967,10 +1098,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
             runnableWave.push(item);
         }
 
-        const waveContext: WaveForgeContext = {
-            waveStartNodes: new Map<string, SlateNode>(nodesById),
-            waveWrittenText: new Map<string, string>(),
-        };
+        const waveContext = createWaveContext(nodesById);
 
         let cursor = 0;
         const workerCount = Math.min(concurrency, runnableWave.length);

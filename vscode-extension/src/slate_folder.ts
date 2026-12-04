@@ -1,4 +1,3 @@
-import { parser } from '@lezer/python';
 import type { SyntaxNode } from '@lezer/common';
 import * as ts from 'typescript';
 
@@ -13,7 +12,7 @@ import {
     tryNormalizeLanguage,
     type Jpl60CheckResult,
 } from './language_types';
-import { parseModule } from './python_adapter';
+import { mapNormalizedOffset, parseModule, parseNormalizedPython, parseNormalizedPythonTree } from './python_adapter';
 import { parseProseModule } from './prose_adapter';
 import { checkTsNodeCode, parseTsModule, scriptKindForPath } from './ts_adapter';
 
@@ -44,12 +43,20 @@ export interface SlateLlmConfig {
     timeoutSeconds?: number;
     outputTokens?: number;
     contextWindow?: number;
+    inputBudgetTokens?: number;
 }
 
 export interface SlateCiConfig {
     srcRoots?: string[];
     testRoots?: string[];
     requireTests?: boolean;
+    allowLibraryInOutDir?: boolean;
+}
+
+export type ValidateCallMode = 'strict' | 'lax' | 'off';
+
+export interface SlateVerificationConfig {
+    validateCall?: ValidateCallMode;
 }
 
 export interface SlateConfig {
@@ -63,6 +70,8 @@ export interface SlateConfig {
     pythonPath?: string;
     /** Optional 4-pillar CI/CD scoping configuration. */
     ci?: SlateCiConfig;
+    /** Optional verification behavior configuration. */
+    verification?: SlateVerificationConfig;
     /** Non-secret LLM provider/endpoint settings for local or remote OpenAI-compatible servers. */
     llm?: SlateLlmConfig;
 }
@@ -193,6 +202,9 @@ function parseLlmConfig(value: unknown): SlateLlmConfig {
     if (value.contextWindow !== undefined) {
         llm.contextWindow = boundedInteger(value.contextWindow, 'slate.json llm.contextWindow', 1024);
     }
+    if (value.inputBudgetTokens !== undefined) {
+        llm.inputBudgetTokens = boundedInteger(value.inputBudgetTokens, 'slate.json llm.inputBudgetTokens', 256);
+    }
     return llm;
 }
 
@@ -232,7 +244,27 @@ function parseCiConfig(value: unknown): SlateCiConfig {
         }
         ci.requireTests = value.requireTests;
     }
+    if (value.allowLibraryInOutDir !== undefined) {
+        if (typeof value.allowLibraryInOutDir !== 'boolean') {
+            throw new SlateFormatError('slate.json ci.allowLibraryInOutDir must be true or false');
+        }
+        ci.allowLibraryInOutDir = value.allowLibraryInOutDir;
+    }
     return ci;
+}
+
+const VALIDATE_CALL_MODES = new Set<ValidateCallMode>(['strict', 'lax', 'off']);
+
+function parseVerificationConfig(value: unknown): SlateVerificationConfig {
+    if (!isRecord(value)) throw new SlateFormatError('slate.json verification must be an object');
+    const verification: SlateVerificationConfig = {};
+    if (value.validateCall !== undefined) {
+        if (typeof value.validateCall !== 'string' || !VALIDATE_CALL_MODES.has(value.validateCall as ValidateCallMode)) {
+            throw new SlateFormatError('slate.json verification.validateCall must be "strict", "lax", or "off"');
+        }
+        verification.validateCall = value.validateCall as ValidateCallMode;
+    }
+    return verification;
 }
 
 function parsePythonPath(value: unknown): string {
@@ -264,6 +296,7 @@ export function parseConfig(text: string): SlateConfig {
     if (value.library !== undefined) config.library = stringList(value.library, 'slate.json library');
     if (value.pythonPath !== undefined) config.pythonPath = parsePythonPath(value.pythonPath);
     if (value.ci !== undefined) config.ci = parseCiConfig(value.ci);
+    if (value.verification !== undefined) config.verification = parseVerificationConfig(value.verification);
     if (value.llm !== undefined) config.llm = parseLlmConfig(value.llm);
     return config;
 }
@@ -278,6 +311,7 @@ export function serializeConfig(config: SlateConfig): string {
     if (config.library !== undefined) value.library = config.library;
     if (config.pythonPath !== undefined) value.pythonPath = parsePythonPath(config.pythonPath);
     if (config.ci !== undefined) value.ci = parseCiConfig(config.ci);
+    if (config.verification !== undefined) value.verification = parseVerificationConfig(config.verification);
     if (config.llm !== undefined) value.llm = parseLlmConfig(config.llm);
     return `${JSON.stringify(value, null, 2)}\n`;
 }
@@ -440,7 +474,7 @@ export function pathForNodeId(nodeId: string): string {
 function extraPythonStatements(source: string): number {
     const allowed = new Set(['FunctionDefinition', 'ClassDefinition', 'DecoratedStatement', 'Comment']);
     let count = 0;
-    for (let child = parser.parse(source).topNode.firstChild; child; child = child.nextSibling) {
+    for (let child = parseNormalizedPythonTree(source).topNode.firstChild; child; child = child.nextSibling) {
         if (!allowed.has(child.name)) count++;
     }
     return count;
@@ -625,17 +659,10 @@ export function extractClassFrameMetadata(
     code: string | readonly string[],
 ): ClassFrameMeta & { name: string } {
     const source = `${typeof code === 'string' ? code.replace(/\r\n?/g, '\n') : codeLines(code.join('\n')).join('\n')}\n`;
-    const tree = parser.parse(source);
-    let hasSyntaxError = false;
-    const cursor = tree.cursor();
-    do {
-        if (cursor.type.isError) {
-            hasSyntaxError = true;
-            break;
-        }
-    } while (cursor.next());
+    const { tree, insertedOffsets, errors } = parseNormalizedPython(source);
+    const mapOffset = (offset: number) => mapNormalizedOffset(offset, insertedOffsets);
 
-    if (hasSyntaxError) {
+    if (errors.length > 0) {
         return { name: '', decorators: [], bases: [], fields: [], hasMethods: false };
     }
 
@@ -651,7 +678,7 @@ export function extractClassFrameMetadata(
             if (!innerClass || classNode) return { name: '', decorators: [], bases: [], fields: [], hasMethods: false };
             classNode = innerClass;
             for (const dec of directNodeChildren(child).filter(c => c.name === 'Decorator')) {
-                const rawDec = source.slice(dec.from, dec.to).trim();
+                const rawDec = source.slice(mapOffset(dec.from), mapOffset(dec.to)).trim();
                 if (rawDec) decorators.push(rawDec);
             }
         } else {
@@ -664,20 +691,20 @@ export function extractClassFrameMetadata(
     }
 
     const nameNode = directNodeChildren(classNode).find(c => c.name === 'VariableName') ?? null;
-    const className = nameNode ? source.slice(nameNode.from, nameNode.to) : '';
+    const className = nameNode ? source.slice(mapOffset(nameNode.from), mapOffset(nameNode.to)) : '';
 
     const bases: string[] = [];
     const argList = directNodeChildren(classNode).find(c => c.name === 'ArgList') ?? null;
     if (argList) {
-        let segStart = argList.from + 1;
+        let segStart = mapOffset(argList.from) + 1;
         for (const item of directNodeChildren(argList)) {
             if (item.name === ',') {
-                const baseText = source.slice(segStart, item.from).trim();
+                const baseText = source.slice(segStart, mapOffset(item.from)).trim();
                 if (baseText) bases.push(baseText);
-                segStart = item.to;
+                segStart = mapOffset(item.to);
             }
         }
-        const tailText = source.slice(segStart, argList.to - 1).trim();
+        const tailText = source.slice(segStart, mapOffset(argList.to) - 1).trim();
         if (tailText) bases.push(tailText);
     }
 
@@ -697,16 +724,16 @@ export function extractClassFrameMetadata(
                 if (!fieldVar) continue;
                 const typeDef = parts.find(p => p.name === 'TypeDef');
                 const assignOpIdx = parts.findIndex(p => p.name === 'AssignOp');
-                const fieldName = source.slice(fieldVar.from, fieldVar.to);
-                const annotation = typeDef ? source.slice(typeDef.from, typeDef.to).replace(/^\s*:\s*/, '').trim() : null;
+                const fieldName = source.slice(mapOffset(fieldVar.from), mapOffset(fieldVar.to));
+                const annotation = typeDef ? source.slice(mapOffset(typeDef.from), mapOffset(typeDef.to)).replace(/^\s*:\s*/, '').trim() : null;
                 const defaultValue = assignOpIdx >= 0 && parts[assignOpIdx + 1]
-                    ? source.slice(parts[assignOpIdx + 1].from, stmt.to).trim()
+                    ? source.slice(mapOffset(parts[assignOpIdx + 1].from), mapOffset(stmt.to)).trim()
                     : null;
                 fields.push({
                     name: fieldName,
                     annotation: annotation && annotation.length > 0 ? annotation : null,
                     defaultValue: defaultValue && defaultValue.length > 0 ? defaultValue : null,
-                    raw: source.slice(stmt.from, stmt.to).trim(),
+                    raw: source.slice(mapOffset(stmt.from), mapOffset(stmt.to)).trim(),
                 });
             }
         }
@@ -982,7 +1009,8 @@ export function classFrameFromHeader(
     const code = [...decoratorLines, `${cleanHeader}:`, ...bodyLines];
     const full = `${code.join('\n')}\n`;
 
-    const tree = parser.parse(full);
+    const { tree, text: normFull, insertedOffsets } = parseNormalizedPython(full);
+    const mapOffset = (offset: number) => mapNormalizedOffset(offset, insertedOffsets);
     if (hasSyntaxErrorOrForbiddenChild(tree.topNode, new Set())) {
         throw new SlateFormatError('Invalid Python syntax in class frame.');
     }
@@ -1010,14 +1038,14 @@ export function classFrameFromHeader(
                 continue;
             }
             throw new SlateFormatError(
-                `Class frame body only allows typed attributes/fields or pass (refused ${stmt.name}: "${full.slice(stmt.from, stmt.to).trim()}"). Move methods into owned method nodes.`,
+                `Class frame body only allows typed attributes/fields or pass (refused ${stmt.name}: "${normFull.slice(stmt.from, stmt.to).trim()}"). Move methods into owned method nodes.`,
             );
         }
         if (stmt.name === 'ExpressionStatement') {
             const inner = stmt.firstChild;
             if (!inner || (inner.name !== 'String' && inner.name !== 'Ellipsis')) {
                 throw new SlateFormatError(
-                    `Class frame body only allows docstrings, fields, or pass (refused expression "${full.slice(stmt.from, stmt.to).trim()}").`,
+                    `Class frame body only allows docstrings, fields, or pass (refused expression "${full.slice(mapOffset(stmt.from), mapOffset(stmt.to)).trim()}").`,
                 );
             }
         }
@@ -1169,8 +1197,111 @@ function validatePythonStubSignature(funcNode: SyntaxNode, source: string): Stub
     return null;
 }
 
-function validateStubSource(fullCode: string, options?: { expectedHeaderLength?: number }): StubValidationResult {
-    const tree = parser.parse(fullCode);
+function isDottedPythonName(node: SyntaxNode): boolean {
+    if (node.type.isError) return false;
+    if (node.name === 'VariableName') return true;
+    if (node.name === 'MemberExpression') {
+        const kids = directNodeChildren(node).filter(c => c.name !== 'Comment');
+        return kids.length === 3 && kids[1].name === '.' && kids[2].name === 'PropertyName' && isDottedPythonName(kids[0]);
+    }
+    return false;
+}
+
+function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubValidationResult | null {
+    const snippet = source.slice(decNode.from, decNode.to).trim();
+    if (decNode.type.isError || hasSyntaxErrorOrForbiddenChild(decNode, new Set())) {
+        return { valid: false, reason: `Invalid decorator syntax in stub: "${snippet}".` };
+    }
+    const kids = directNodeChildren(decNode).filter(c => c.name !== 'At' && c.name !== '@' && c.name !== 'Comment');
+    if (kids.length === 0) {
+        return { valid: false, reason: `Unsafe or malformed decorator in stub: "${snippet}".` };
+    }
+
+    // In @lezer/python, Decorator holds either flat [VariableName, ('.', VariableName|PropertyName)*, optional ArgList]
+    // or an Expression/MemberExpression/CallExpression child.
+    let argList: SyntaxNode | null = null;
+    if (kids[0].name === 'VariableName') {
+        let idx = 1;
+        while (
+            idx + 1 < kids.length
+            && kids[idx].name === '.'
+            && (kids[idx + 1].name === 'VariableName' || kids[idx + 1].name === 'PropertyName')
+        ) {
+            idx += 2;
+        }
+        if (idx === kids.length - 1 && kids[idx].name === 'ArgList') {
+            argList = kids[idx];
+            idx += 1;
+        }
+        if (idx !== kids.length) {
+            return {
+                valid: false,
+                reason: `Stub decorator callee must be a dotted identifier with literal arguments (refused: "${snippet}").`,
+            };
+        }
+    } else if (kids.length === 1 && isDottedPythonName(kids[0])) {
+        return null;
+    } else if (kids.length === 1 && kids[0].name === 'CallExpression') {
+        const callKids = directNodeChildren(kids[0]).filter(c => c.name !== 'Comment');
+        if (callKids.length !== 2 || !isDottedPythonName(callKids[0]) || callKids[1].name !== 'ArgList') {
+            return {
+                valid: false,
+                reason: `Stub decorator callee must be a dotted identifier with literal arguments (refused: "${snippet}").`,
+            };
+        }
+        argList = callKids[1];
+    } else {
+        return {
+            valid: false,
+            reason: `Arbitrary expressions are refused in stub decorators (refused: "${snippet}").`,
+        };
+    }
+
+    if (!argList) {
+        return null;
+    }
+
+    const argChildren = directNodeChildren(argList).filter(c => c.name !== '(' && c.name !== ')' && c.name !== 'Comment');
+    let group: SyntaxNode[] = [];
+    const validateArgGroup = (): StubValidationResult | null => {
+        if (group.length === 0) return null;
+        if (group.length === 1 && isPurePythonLiteralNode(group[0], source)) {
+            group = [];
+            return null;
+        }
+        if (
+            group.length === 3
+            && group[0].name === 'VariableName'
+            && group[1].name === 'AssignOp'
+            && source.slice(group[1].from, group[1].to).trim() === '='
+            && isPurePythonLiteralNode(group[2], source)
+        ) {
+            group = [];
+            return null;
+        }
+        const argSnippet = group.map(n => source.slice(n.from, n.to)).join(' ').trim();
+        return {
+            valid: false,
+            reason: `Stub decorator arguments must be pure Python literals (refused: "${argSnippet}").`,
+        };
+    };
+    for (const item of argChildren) {
+        if (item.name === ',') {
+            const err = validateArgGroup();
+            if (err) return err;
+        } else {
+            group.push(item);
+        }
+    }
+    return validateArgGroup();
+}
+
+function validateStubSource(
+    fullCode: string,
+    options?: { expectedHeaderLength?: number; allowDecorators?: boolean },
+): StubValidationResult {
+    const { tree, text: normCode, insertedOffsets } = parseNormalizedPython(fullCode);
+    const mapOffset = (offset: number) => mapNormalizedOffset(offset, insertedOffsets);
     if (hasSyntaxErrorOrForbiddenChild(tree.topNode, new Set())) {
         return { valid: false, reason: 'Invalid Python syntax in stub.' };
     }
@@ -1185,6 +1316,26 @@ function validateStubSource(fullCode: string, options?: { expectedHeaderLength?:
             funcNode = cur;
             continue;
         }
+        if (options?.allowDecorators && cur.name === 'DecoratedStatement') {
+            if (funcNode) {
+                return { valid: false, reason: 'Stub must contain exactly one function definition.' };
+            }
+            const children = directNodeChildren(cur);
+            const hasClass = children.some(c => c.name === 'ClassDefinition');
+            const funcs = children.filter(c => c.name === 'FunctionDefinition');
+            if (hasClass || funcs.length !== 1) {
+                return {
+                    valid: false,
+                    reason: 'Decorated stub must wrap a single function definition.',
+                };
+            }
+            for (const dec of children.filter(c => c.name === 'Decorator')) {
+                const decErr = validatePythonStubDecorator(dec, normCode);
+                if (decErr) return decErr;
+            }
+            funcNode = funcs[0];
+            continue;
+        }
         return {
             valid: false,
             reason: `Stub must contain only a single function definition (refused top-level ${cur.name}).`,
@@ -1194,7 +1345,7 @@ function validateStubSource(fullCode: string, options?: { expectedHeaderLength?:
         return { valid: false, reason: 'No valid function definition found.' };
     }
 
-    const sigErr = validatePythonStubSignature(funcNode, fullCode);
+    const sigErr = validatePythonStubSignature(funcNode, normCode);
     if (sigErr) return sigErr;
 
     let bodyNode: SyntaxNode | null = null;
@@ -1207,7 +1358,7 @@ function validateStubSource(fullCode: string, options?: { expectedHeaderLength?:
     if (!bodyNode) {
         return { valid: false, reason: 'No function body found.' };
     }
-    if (options?.expectedHeaderLength !== undefined && bodyNode.from !== options.expectedHeaderLength) {
+    if (options?.expectedHeaderLength !== undefined && mapOffset(bodyNode.from) !== options.expectedHeaderLength) {
         return { valid: false, reason: 'Function signature contains unexpected trailing tokens or body.' };
     }
 
@@ -1229,11 +1380,11 @@ function validateStubSource(fullCode: string, options?: { expectedHeaderLength?:
             }
             return {
                 valid: false,
-                reason: `Arbitrary expression in function body is refused: "${fullCode.slice(stmt.from, stmt.to).trim()}". Only stubs (pass, ..., raise NotImplementedError) are permitted.`,
+                reason: `Arbitrary expression in function body is refused: "${normCode.slice(stmt.from, stmt.to).trim()}". Only stubs (pass, ..., raise NotImplementedError) are permitted.`,
             };
         }
         if (stmt.name === 'RaiseStatement') {
-            const raisedText = fullCode.slice(stmt.from, stmt.to).trim();
+            const raisedText = normCode.slice(stmt.from, stmt.to).trim();
             let exprNode: SyntaxNode | null = null;
             for (let c = stmt.firstChild; c; c = c.nextSibling) {
                 if (c.name === 'raise' || c.name === 'Comment') continue;
@@ -1248,7 +1399,7 @@ function validateStubSource(fullCode: string, options?: { expectedHeaderLength?:
             }
 
             if (exprNode.name === 'VariableName') {
-                const nameText = fullCode.slice(exprNode.from, exprNode.to).trim();
+                const nameText = normCode.slice(exprNode.from, exprNode.to).trim();
                 if (nameText === 'NotImplementedError') {
                     hasStubStatement = true;
                     continue;
@@ -1261,7 +1412,7 @@ function validateStubSource(fullCode: string, options?: { expectedHeaderLength?:
 
             if (exprNode.name === 'CallExpression') {
                 const callee = exprNode.firstChild;
-                if (!callee || fullCode.slice(callee.from, callee.to).trim() !== 'NotImplementedError') {
+                if (!callee || normCode.slice(callee.from, callee.to).trim() !== 'NotImplementedError') {
                     return {
                         valid: false,
                         reason: `Only NotImplementedError may be raised in an atomic stub (found: "${raisedText}").`,
@@ -1297,7 +1448,7 @@ function validateStubSource(fullCode: string, options?: { expectedHeaderLength?:
         }
         return {
             valid: false,
-            reason: `Arbitrary function body implementations are strictly refused. Frontier Architect only authors atomic stubs (pass, ..., or raise NotImplementedError). Statement: ${stmt.name} ("${fullCode.slice(stmt.from, stmt.to).trim()}"). Body implementations must be forged by the Tier 2 local model.`,
+            reason: `Arbitrary function body implementations are strictly refused. Frontier Architect only authors atomic stubs (pass, ..., or raise NotImplementedError). Statement: ${stmt.name} ("${normCode.slice(stmt.from, stmt.to).trim()}"). Body implementations must be forged by the Tier 2 local model.`,
         };
     }
 
@@ -1489,5 +1640,5 @@ export function validateNodeStub(node: Pick<SlateNode, 'code' | 'language'>, def
     if (canonical === 'typescript' || canonical === 'javascript') {
         return validateTsStubSource(codeText(node), canonical === 'javascript' ? '.jsx' : '.tsx');
     }
-    return validateStubSource(codeText(node));
+    return validateStubSource(codeText(node), { allowDecorators: true });
 }
