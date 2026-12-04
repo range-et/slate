@@ -257,6 +257,7 @@ function orderDefinitionDependencies(
                 if (!resolvedId || !emittedById.has(resolvedId) || resolvedId === depId) continue;
                 const targetNode = emittedById.get(resolvedId)!;
                 if (targetNode.kind === 'prelude') {
+                    explicitTargetsByName.set(`__prelude__:${resolvedId}`, [resolvedId]);
                     for (const binding of preludeBindings.get(resolvedId) ?? []) {
                         addExplicit(binding, resolvedId);
                     }
@@ -273,9 +274,16 @@ function orderDefinitionDependencies(
             }
         }
 
+        const ownPreludeBindings = depNode.kind === 'prelude' ? preludeBindings.get(depId) : undefined;
         const deps = new Set<string>();
+        for (const [key, targets] of explicitTargetsByName) {
+            if (key.startsWith('__prelude__:')) {
+                for (const targetId of targets) deps.add(targetId);
+            }
+        }
         for (const ident of defIdents) {
             if (ident === depNode.name) continue;
+            if (ownPreludeBindings?.has(ident)) continue;
             const explicit = explicitTargetsByName.get(ident);
             if (explicit && explicit.length > 0) {
                 for (const targetId of explicit) deps.add(targetId);
@@ -285,7 +293,7 @@ function orderDefinitionDependencies(
                 const matched = nameToIds.get(ident);
                 if (matched && matched.length === 1 && matched[0] !== depId) {
                     deps.add(matched[0]);
-                } else {
+                } else if (depNode.kind !== 'prelude') {
                     for (const [pId, bindings] of preludeBindings) {
                         if (pId !== depId && bindings.has(ident)) {
                             deps.add(pId);
@@ -1046,20 +1054,29 @@ export function generateVerificationFiles(
     const emittedDepEntries: Array<[string, SlateNode]> = [];
     const depExportNames = new Set<string>();
     const preludeExportNames = new Set<string>();
+    const depExtraImportsById = new Map<string, string[]>();
     if (dependencies && dependencies.size > 0) {
         for (const [depId, depNode] of dependencies.entries()) {
             if (depNode === node || (nodeId ? depId === nodeId : depId === node.name)) continue;
-            for (const imp of depNode.imports ?? []) {
-                pushImport(imp);
-            }
             if (ownerNode && depNode === ownerNode) {
+                for (const imp of depNode.imports ?? []) {
+                    pushImport(imp);
+                }
                 continue;
             }
             if (node.classOwner && depNode.classOwner === node.classOwner) {
+                for (const imp of depNode.imports ?? []) {
+                    pushImport(imp);
+                }
                 siblingMethods.push([depId, depNode]);
                 continue;
             }
             if (depNode.classOwner && depClassFrameIds.has(depNode.classOwner)) {
+                const list = depExtraImportsById.get(depNode.classOwner) ?? [];
+                for (const imp of depNode.imports ?? []) {
+                    list.push(imp);
+                }
+                if (list.length > 0) depExtraImportsById.set(depNode.classOwner, list);
                 continue;
             }
             emittedDepEntries.push([depId, depNode]);
@@ -1090,10 +1107,48 @@ export function generateVerificationFiles(
                 isolatedForeignFolders.add(depFolder);
             }
         }
+        // Any foreign folder whose dependency explicitly uses an isolated prelude must also run in its own isolated scope
+        // so target-folder or unrelated preludes never collide with it.
+        let added = true;
+        while (added) {
+            added = false;
+            for (const [depId, depNode] of emittedDepEntries) {
+                if (depNode.kind === 'prelude') continue;
+                const depFolder = folderOf(depId);
+                if (depFolder === targetFolder || isolatedForeignFolders.has(depFolder)) continue;
+                const owned = depNode.kind === 'class' ? (methodsByClassDep.get(depId) ?? []).map(([, m]) => m) : [];
+                const refs = [depNode, ...owned].flatMap(n => [...(n.context ?? []), ...(n.uses ?? [])]);
+                for (const refId of refs) {
+                    const refNode = dependencies?.get(refId);
+                    if (refNode?.kind === 'prelude' && isolatedForeignFolders.has(folderOf(refId))) {
+                        isolatedForeignFolders.add(depFolder);
+                        added = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    const isRelativeImportStmt = (line: string): boolean => {
+        const items = splitImport(line);
+        if (items.length > 0) return items.some(item => item.module.startsWith('.'));
+        return /^\s*from\s+\./.test(line);
+    };
+
+    for (const [depId, depNode] of emittedDepEntries) {
+        const depFolder = folderOf(depId);
+        const isIsolated = isolatedForeignFolders.size > 0 && isolatedForeignFolders.has(depFolder);
+        const combinedImps = [...(depNode.imports ?? []), ...(depExtraImportsById.get(depId) ?? [])];
+        for (const imp of combinedImps) {
+            if (isIsolated && isRelativeImportStmt(imp)) continue;
+            pushImport(imp);
+        }
     }
 
     const regularImportBindings = new Set<string>();
     const targetPreludeBindingNames = new Set<string>();
+    const preludeBindingListById = new Map<string, string[]>();
     const foreignFolderModNames = new Map<string, string>();
     const getForeignModName = (folder: string): string => {
         let modName = foreignFolderModNames.get(folder);
@@ -1103,6 +1158,11 @@ export function generateVerificationFiles(
             foreignFolderModNames.set(folder, modName);
         }
         return modName;
+    };
+    const foreignPackageForFolder = (folder: string): string => {
+        if (!folder) return '';
+        const parts = folder.split('/').filter(Boolean);
+        return parts.length > 0 && parts.every(seg => PY_IDENTIFIER.test(seg)) ? parts.join('.') : '';
     };
 
     if (isolatedForeignFolders.size > 0) {
@@ -1114,11 +1174,13 @@ export function generateVerificationFiles(
         for (const [depId, depNode] of emittedDepEntries) {
             if (depNode.kind !== 'prelude') continue;
             const depFolder = folderOf(depId);
+            const bindings = Array.from(topLevelBindings(codeText(depNode))).filter(
+                b => PY_IDENTIFIER.test(b) && !b.startsWith('_slate_') && !regularImportBindings.has(b),
+            );
+            preludeBindingListById.set(depId, bindings);
             if (depFolder === targetFolder || explicitTargetPreludeIds.has(depId)) {
-                for (const binding of topLevelBindings(codeText(depNode))) {
-                    if (PY_IDENTIFIER.test(binding) && !regularImportBindings.has(binding)) {
-                        targetPreludeBindingNames.add(binding);
-                    }
+                for (const binding of bindings) {
+                    targetPreludeBindingNames.add(binding);
                 }
             }
         }
@@ -1133,7 +1195,12 @@ export function generateVerificationFiles(
             const depLines = depNode.kind === 'class'
                 ? assemblePythonClassLines(depNode, methodsByClassDep.get(depId) ?? [], undefined)
                 : depNode.code;
-            if (depLines.length === 0) return;
+            const relImps = Array.from(new Set(
+                [...(depNode.imports ?? []), ...(depExtraImportsById.get(depId) ?? [])]
+                    .map(l => l.trim())
+                    .filter(l => l.length > 0 && isRelativeImportStmt(l)),
+            ));
+            if (depLines.length === 0 && relImps.length === 0) return;
 
             hasIsolatedForeignDep = true;
             const exportNames: string[] = [];
@@ -1172,11 +1239,30 @@ export function generateVerificationFiles(
                 }
             }
 
+            const explicitPreludeImports: Array<[string, string[]]> = [];
+            const seenExplicitPreludeIds = new Set<string>();
+            const ownedForRefs = depNode.kind === 'class' ? (methodsByClassDep.get(depId) ?? []).map(([, m]) => m) : [];
+            for (const refSource of [depNode, ...ownedForRefs]) {
+                for (const refId of [...(refSource.context ?? []), ...(refSource.uses ?? [])]) {
+                    if (seenExplicitPreludeIds.has(refId)) continue;
+                    seenExplicitPreludeIds.add(refId);
+                    const refNode = dependencies?.get(refId);
+                    if (!refNode || refNode.kind !== 'prelude') continue;
+                    const srcFolder = folderOf(refId);
+                    if (srcFolder === depFolder || !isolatedForeignFolders.has(srcFolder)) continue;
+                    const pBindings = preludeBindingListById.get(refId) ?? [];
+                    if (pBindings.length > 0) {
+                        explicitPreludeImports.push([srcFolder, pBindings]);
+                    }
+                }
+            }
+
             const modName = getForeignModName(depFolder);
-            const srcText = depLines.join('\n');
+            const pkgName = foreignPackageForFolder(depFolder);
+            const srcText = [...relImps, ...depLines].join('\n');
             targetBlocks.push(`\n# Isolated context (${depFolder || 'root'}): ${depNode.name}`);
             targetBlocks.push(
-                `_slate_exec_dep(${JSON.stringify(depFolder)}, ${JSON.stringify(modName)}, ${JSON.stringify(srcText)}, ${JSON.stringify(`<dep:${depId}>`)}, ${JSON.stringify(exportNames)})`,
+                `_slate_exec_dep(${JSON.stringify(depFolder)}, ${JSON.stringify(modName)}, ${JSON.stringify(pkgName)}, ${JSON.stringify(srcText)}, ${JSON.stringify(`<dep:${depId}>`)}, ${JSON.stringify(exportNames)}, ${JSON.stringify(explicitPreludeImports)})`,
             );
             return;
         }
@@ -1235,13 +1321,29 @@ export function generateVerificationFiles(
             `_slate_dep_ns_mods = {}`,
             `_slate_shared_exports = {}`,
             `_slate_target_prelude_names = set(${JSON.stringify(sortedTargetPreludeNames)})`,
-            `def _slate_exec_dep(_slate_folder_key, _slate_mod_name, _slate_src, _slate_label, _slate_exports):`,
+            `def _slate_exec_dep(_slate_folder_key, _slate_mod_name, _slate_pkg_name, _slate_src, _slate_label, _slate_exports, _slate_explicit_preludes):`,
             `    _slate_mod = _slate_dep_ns_mods.get(_slate_folder_key)`,
             `    if _slate_mod is None:`,
-            `        _slate_mod = _slate_dep_types.ModuleType(_slate_mod_name)`,
+            `        if _slate_pkg_name:`,
+            `            try:`,
+            `                __import__(_slate_pkg_name)`,
+            `            except Exception:`,
+            `                pass`,
+            `            _slate_full_name = f'{_slate_pkg_name}.{_slate_mod_name}'`,
+            `            _slate_mod = _slate_dep_types.ModuleType(_slate_full_name)`,
+            `            _slate_mod.__package__ = _slate_pkg_name`,
+            `            sys.modules[_slate_full_name] = _slate_mod`,
+            `        else:`,
+            `            _slate_mod = _slate_dep_types.ModuleType(_slate_mod_name)`,
+            `            sys.modules[_slate_mod_name] = _slate_mod`,
             `        _slate_mod.__dict__['__builtins__'] = __builtins__`,
-            `        sys.modules[_slate_mod_name] = _slate_mod`,
             `        _slate_dep_ns_mods[_slate_folder_key] = _slate_mod`,
+            `    for _slate_src_folder, _slate_pnames in _slate_explicit_preludes:`,
+            `        _slate_src_mod = _slate_dep_ns_mods.get(_slate_src_folder)`,
+            `        if _slate_src_mod is not None:`,
+            `            for _slate_pn in _slate_pnames:`,
+            `                if _slate_pn in _slate_src_mod.__dict__ and _slate_pn not in _slate_mod.__dict__:`,
+            `                    _slate_mod.__dict__[_slate_pn] = _slate_src_mod.__dict__[_slate_pn]`,
             `    for _slate_k, _slate_v in list(globals().items()):`,
             `        if _slate_k.startswith('_slate_') or _slate_k in ('__name__', '__doc__', '__package__', '__loader__', '__spec__', '__file__', '__cached__', '__builtins__'):`,
             `            continue`,
@@ -1689,13 +1791,28 @@ export async function runNodeVerification(options: VerificationOptions): Promise
     }
 
     const pkgSegments = hasRelativePythonImports(moduleContent) ? resolvePythonPkgSegments(node, nodeId) : [];
+    const foreignPkgSegmentLists: string[][] = [];
+    if (dependencies && dependencies.size > 0) {
+        for (const [depId, depNode] of dependencies.entries()) {
+            const combinedDepSrc = [...(depNode.imports ?? []), ...depNode.code].join('\n');
+            if (hasRelativePythonImports(combinedDepSrc)) {
+                const segs = resolvePythonPkgSegments(depNode, depId);
+                if (segs.length > 0) foreignPkgSegmentLists.push(segs);
+            }
+        }
+    }
+    const allPkgPrefixes = new Map<string, string[]>();
+    for (const segList of [pkgSegments, ...foreignPkgSegmentLists]) {
+        for (let idx = 0; idx < segList.length; idx++) {
+            const prefix = segList.slice(0, idx + 1);
+            allPkgPrefixes.set(prefix.join('/'), prefix);
+        }
+    }
     const normConfigOutDir = configOutDir ? normalizeCompileOutputPath(configOutDir) : null;
     let moduleFile: string;
     let mutmutTargetRel: string;
 
-    if (pkgSegments.length > 0) {
-        const pkgDir = path.join(buildDir, ...pkgSegments);
-        await fs.promises.mkdir(pkgDir, { recursive: true });
+    if (allPkgPrefixes.size > 0) {
         const rootSearchBases: string[] = [];
         const addBase = (candidate: string) => {
             const resolved = path.resolve(candidate);
@@ -1709,9 +1826,10 @@ export async function runNodeVerification(options: VerificationOptions): Promise
         addBase(path.join(workspaceRoot, 'src'));
         addBase(workspaceRoot);
 
-        for (let idx = 0; idx < pkgSegments.length; idx++) {
-            const prefix = pkgSegments.slice(0, idx + 1);
-            const initFile = path.join(buildDir, ...prefix, '__init__.py');
+        for (const prefix of [...allPkgPrefixes.values()].sort((a, b) => a.length - b.length || a.join('/').localeCompare(b.join('/')))) {
+            const prefixDir = path.join(buildDir, ...prefix);
+            await fs.promises.mkdir(prefixDir, { recursive: true });
+            const initFile = path.join(prefixDir, '__init__.py');
             assertPathInsideDir(buildDir, initFile, 'initFile');
             const pkgExtraDirs: string[] = [];
             for (const base of rootSearchBases) {
@@ -1768,7 +1886,11 @@ export async function runNodeVerification(options: VerificationOptions): Promise
             '',
         ].join('\n');
         await fs.promises.writeFile(conftestFile, conftestContent, 'utf8');
+    }
 
+    if (pkgSegments.length > 0) {
+        const pkgDir = path.join(buildDir, ...pkgSegments);
+        await fs.promises.mkdir(pkgDir, { recursive: true });
         moduleFile = path.join(pkgDir, `${node.name}_impl.py`);
         mutmutTargetRel = [...pkgSegments, `${node.name}_impl.py`].join('/');
     } else {

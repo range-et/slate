@@ -861,5 +861,126 @@ describe('Issues #62 & #63: Verification Scoping and Pydantic Validation Semanti
             expect(res.pydanticValid).toBe(true);
             expect(res.testsPassed).toBe(2);
         }, 25_000);
+
+        it('passes explicitly referenced cross-folder prelude bindings to isolated foreign helpers', async () => {
+            const workspaceRoot = makeTempWorkspace('slate-shared-prelude-dep-');
+            const appPrelude = makeNode({
+                name: '_prelude',
+                kind: 'prelude',
+                code: ['OFFSET = 1'],
+            });
+            const sharedPrelude = makeNode({
+                name: '_prelude',
+                kind: 'prelude',
+                code: ['OFFSET = 10'],
+            });
+            const libHelper = makeNode({
+                name: 'helper',
+                uses: ['shared/_prelude'],
+                code: [
+                    'def helper(x: int) -> int:',
+                    '    return x + OFFSET',
+                ],
+            });
+            const appRun = makeNode({
+                name: 'run',
+                uses: ['lib/helper'],
+                code: [
+                    'def run(x: int) -> int:',
+                    '    return helper(x) + OFFSET',
+                ],
+                cases: [
+                    { name: 'five', input: { x: 5 }, expected: 16 },
+                ],
+                check: [
+                    'def test_explicit_shared_prelude_in_helper():',
+                    '    assert run(5) == 16',
+                    '    assert OFFSET == 1',
+                    '    assert helper(5) == 15',
+                ],
+            });
+
+            const allNodes = new Map<string, SlateNode>([
+                ['app/_prelude', appPrelude],
+                ['app/run', appRun],
+                ['lib/helper', libHelper],
+                ['shared/_prelude', sharedPrelude],
+            ]);
+            const { dependencies } = collectExpandedDependencies('app/run', appRun, allNodes);
+            const res = await runNodeVerification({
+                workspaceRoot,
+                node: appRun,
+                nodeId: 'app/run',
+                dependencies,
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(res.state, res.traceback).toBe('passed');
+            expect(res.pydanticValid).toBe(true);
+            expect(res.testsPassed).toBe(2);
+        }, 25_000);
+
+        it('sets package context and mirrored search paths for isolated foreign helpers using relative imports', async () => {
+            const workspaceRoot = makeTempWorkspace('slate-foreign-rel-import-');
+            const pkgDir = path.join(workspaceRoot, 'src', 'pkg');
+            fs.mkdirSync(pkgDir, { recursive: true });
+            fs.writeFileSync(path.join(pkgDir, '__init__.py'), '', 'utf8');
+            fs.writeFileSync(path.join(pkgDir, 'shared.py'), 'OFFSET = 40\n', 'utf8');
+
+            const libPrelude = makeNode({
+                name: '_prelude',
+                kind: 'prelude',
+                code: ['SCALE = 3'],
+            });
+            const appPrelude = makeNode({
+                name: '_prelude',
+                kind: 'prelude',
+                code: ['SCALE = 2'],
+            });
+            const libHelper = makeNode({
+                name: 'helper',
+                code: [
+                    'def helper(x: int) -> int:',
+                    '    from ..shared import OFFSET',
+                    '    return x * SCALE + OFFSET',
+                ],
+            });
+            const appRun = makeNode({
+                name: 'run',
+                uses: ['pkg/lib/helper'],
+                code: [
+                    'def run(x: int) -> int:',
+                    '    return helper(x) + SCALE',
+                ],
+                cases: [
+                    { name: 'five', input: { x: 5 }, expected: 57 },
+                ],
+                check: [
+                    'def test_foreign_helper_relative_import():',
+                    '    assert run(5) == 57',
+                    '    assert SCALE == 2',
+                    '    assert helper(5) == 55',
+                ],
+            });
+
+            const allNodes = new Map<string, SlateNode>([
+                ['pkg/app/_prelude', appPrelude],
+                ['pkg/app/run', appRun],
+                ['pkg/lib/_prelude', libPrelude],
+                ['pkg/lib/helper', libHelper],
+            ]);
+            const { dependencies } = collectExpandedDependencies('pkg/app/run', appRun, allNodes);
+            const res = await runNodeVerification({
+                workspaceRoot,
+                node: appRun,
+                nodeId: 'pkg/app/run',
+                dependencies,
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(res.state, res.traceback).toBe('passed');
+            expect(res.pydanticValid).toBe(true);
+            expect(res.testsPassed).toBe(2);
+        }, 25_000);
     });
 });
