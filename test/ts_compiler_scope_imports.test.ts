@@ -191,6 +191,35 @@ describe('tsFreeIdentifierNames (Issue #61 TS parity)', () => {
         expect([...free].sort()).toEqual(['SaveCfg', 'defaultSave']);
         expect(free.has('save')).toBe(false);
     });
+
+    it('separates type-level and value-level lexical namespaces (Greptile P1 #4)', () => {
+        const source = [
+            'import type { TypeOnly } from "./types";',
+            'import { type ElemTypeOnly, bothValAndType } from "./mixed";',
+            'function Foo(): number { return 1; }',
+            'type save = number;',
+            'interface IfaceVal { id: number; }',
+            'type fn = (x: Foo) => typeof save;',
+            'function id<T>(x: T): T { return x; }',
+            'export function use(): number {',
+            '    return TypeOnly() + ElemTypeOnly() + bothValAndType() + IfaceVal(1);',
+            '}',
+            'export type UseMixed = typeof bothValAndType | bothValAndType;',
+            'export type IdCheck<X> = ReturnType<typeof id<X>>;',
+        ].join('\n');
+        const free = tsFreeIdentifierNames(source, 'ns.ts');
+        expect([...free].sort()).toEqual([
+            'ElemTypeOnly',
+            'Foo',
+            'IfaceVal',
+            'ReturnType',
+            'TypeOnly',
+            'save',
+        ]);
+        expect(free.has('T')).toBe(false);
+        expect(free.has('X')).toBe(false);
+        expect(free.has('bothValAndType')).toBe(false);
+    });
 });
 
 describe('compileTypeScript scope-aware auto-imports (Issue #61 TS parity)', () => {
@@ -340,6 +369,56 @@ describe('compileTypeScript scope-aware auto-imports (Issue #61 TS parity)', () 
         const modATs = result.files.get('mod_a.ts')!;
         expect(modATs).not.toContain('import { helper } from "./mod_b";\n\n// slate:');
         expect(result.files.get('mod_b.ts')).toContain('import { entry } from "./mod_a";');
+    });
+
+    it('imports runtime save when shadowed only at type level by type param, type alias, or interface (Greptile P1 #4)', () => {
+        const cases: Array<{ label: string; code: string[] }> = [
+            {
+                label: 'type parameter shadowing',
+                code: ['export function run<save>(): number {', '    return save(1);', '}'],
+            },
+            {
+                label: 'type alias shadowing',
+                code: [
+                    'type save = number;',
+                    'export function run(x: save): number {',
+                    '    return save(x);',
+                    '}',
+                ],
+            },
+            {
+                label: 'interface shadowing',
+                code: [
+                    'interface save { id: number; }',
+                    'export function run(x: save): number {',
+                    '    return save(x.id);',
+                    '}',
+                ],
+            },
+        ];
+
+        for (const tc of cases) {
+            const compiled = compileTypeScript(
+                new Map<string, SlateNode>([
+                    ['ops/save', makeNode('save', ['export function save(x: number): number { return x + 1; }'])],
+                    ['app/run', makeNode('run', tc.code)],
+                ]),
+                { slate: 3, name: 'demo', language: 'typescript' },
+            );
+            expect(compiled.diagnostics, tc.label).toEqual([]);
+            expect(compiled.files.get('app.ts'), tc.label).toContain('import { save } from "./ops";');
+        }
+
+        // Valid generic identity function must NOT import T even if ops/T exists.
+        const genericOnly = compileTypeScript(
+            new Map<string, SlateNode>([
+                ['ops/T', makeNode('T', ['export function T(x: number): number { return x; }'])],
+                ['app/id', makeNode('id', ['export function id<T>(x: T): T {', '    return x;', '}'])],
+            ]),
+            { slate: 3, name: 'demo', language: 'typescript' },
+        );
+        expect(genericOnly.diagnostics).toEqual([]);
+        expect(genericOnly.files.get('app.ts')).not.toContain('from "./ops"');
     });
 });
 

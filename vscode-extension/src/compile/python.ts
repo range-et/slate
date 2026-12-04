@@ -381,6 +381,151 @@ export function freeIdentifierNames(source: string): Set<string> {
         }
     };
 
+    const visitAssignmentTargetReads = (node: SyntaxNode, scopes: LexicalScope[]): void => {
+        if (node.name === 'VariableName') return;
+        if (
+            node.name === 'TupleExpression'
+            || node.name === 'ArrayExpression'
+            || node.name === 'ParenthesizedExpression'
+        ) {
+            for (let child = node.firstChild; child; child = child.nextSibling) {
+                visitAssignmentTargetReads(child, scopes);
+            }
+            return;
+        }
+        visitNode(node, scopes);
+    };
+
+    const visitClassStmt = (stmt: SyntaxNode, classScopes: LexicalScope[], classScope: LexicalScope): void => {
+        if (stmt.name === 'AssignStatement') {
+            const children = directChildren(stmt);
+            const lastAssignIdx = children.map(c => c.name).lastIndexOf('AssignOp');
+            if (lastAssignIdx >= 0 && source.slice(children[lastAssignIdx].from, children[lastAssignIdx].to) !== '=') {
+                visitNode(stmt, classScopes);
+                return;
+            }
+            const targetEnd = lastAssignIdx >= 0 ? lastAssignIdx : children.length;
+            for (const child of children.slice(0, targetEnd)) {
+                if (child.name !== 'AssignOp') visitAssignmentTargetReads(child, classScopes);
+            }
+            if (lastAssignIdx >= 0) {
+                for (const child of children.slice(lastAssignIdx + 1)) {
+                    visitNode(child, classScopes);
+                }
+                for (const child of children.slice(0, lastAssignIdx)) {
+                    if (child.name !== 'TypeDef' && child.name !== 'AssignOp') {
+                        collectTargetNames(child, source, classScope.bound);
+                    }
+                }
+            }
+            return;
+        }
+        if (stmt.name === 'DecoratedStatement') {
+            for (const child of directChildren(stmt)) {
+                if (child.name === 'Decorator') {
+                    visitNode(child, classScopes);
+                } else {
+                    visitClassStmt(child, classScopes, classScope);
+                }
+            }
+            return;
+        }
+        if (stmt.name === 'FunctionDefinition' || stmt.name === 'ClassDefinition') {
+            visitNode(stmt, classScopes);
+            const nameNode = firstDirect(stmt, 'VariableName');
+            if (nameNode) classScope.bound.add(source.slice(nameNode.from, nameNode.to));
+            return;
+        }
+        if (stmt.name === 'ImportStatement') {
+            for (const item of splitImport(source.slice(stmt.from, stmt.to))) {
+                if (item.binding) classScope.bound.add(item.binding);
+            }
+            return;
+        }
+        if (stmt.name === 'IfStatement' || stmt.name === 'WhileStatement') {
+            for (const child of directChildren(stmt)) {
+                if (child.name === 'Body') visitClassBody(child, classScopes, classScope);
+                else visitNode(child, classScopes);
+            }
+            return;
+        }
+        if (stmt.name === 'ForStatement') {
+            const children = directChildren(stmt);
+            const forIdx = children.findIndex(c => c.name === 'for');
+            const inIdx = children.findIndex((c, idx) => idx > forIdx && c.name === 'in');
+            const firstBodyIdx = children.findIndex((c, idx) => idx > inIdx && c.name === 'Body');
+            if (forIdx >= 0 && inIdx > forIdx) {
+                const iterEnd = firstBodyIdx >= 0 ? firstBodyIdx : children.length;
+                for (const child of children.slice(inIdx + 1, iterEnd)) {
+                    visitNode(child, classScopes);
+                }
+                for (const child of children.slice(forIdx + 1, inIdx)) {
+                    visitAssignmentTargetReads(child, classScopes);
+                    collectTargetNames(child, source, classScope.bound);
+                }
+                for (const child of children.slice(iterEnd)) {
+                    if (child.name === 'Body') visitClassBody(child, classScopes, classScope);
+                    else visitNode(child, classScopes);
+                }
+                return;
+            }
+            for (const child of children) {
+                if (child.name === 'Body') visitClassBody(child, classScopes, classScope);
+                else visitNode(child, classScopes);
+            }
+            return;
+        }
+        if (stmt.name === 'WithStatement' || stmt.name === 'TryStatement') {
+            const children = directChildren(stmt);
+            for (let i = 0; i < children.length; i++) {
+                const child = children[i];
+                if (child.name === 'as' && children[i + 1]) {
+                    const target = children[i + 1];
+                    visitAssignmentTargetReads(target, classScopes);
+                    collectTargetNames(target, source, classScope.bound);
+                    i++;
+                } else if (child.name === 'Body') {
+                    visitClassBody(child, classScopes, classScope);
+                } else {
+                    visitNode(child, classScopes);
+                }
+            }
+            return;
+        }
+        if (stmt.name === 'MatchStatement') {
+            for (const child of directChildren(stmt)) {
+                if (child.name !== 'MatchBody') {
+                    visitNode(child, classScopes);
+                    continue;
+                }
+                for (const clause of directChildren(child)) {
+                    if (clause.name !== 'MatchClause') {
+                        visitNode(clause, classScopes);
+                        continue;
+                    }
+                    const clauseChildren = directChildren(clause);
+                    const bodyIdx = clauseChildren.findIndex(c => c.name === 'Body');
+                    const patternEnd = bodyIdx >= 0 ? bodyIdx : clauseChildren.length;
+                    for (let i = 0; i < patternEnd; i++) {
+                        collectMatchPatternNames(clauseChildren[i], source, classScope.bound);
+                        visitNode(clauseChildren[i], classScopes);
+                    }
+                    if (bodyIdx >= 0) {
+                        visitClassBody(clauseChildren[bodyIdx], classScopes, classScope);
+                    }
+                }
+            }
+            return;
+        }
+        visitNode(stmt, classScopes);
+    };
+
+    const visitClassBody = (bodyNode: SyntaxNode, classScopes: LexicalScope[], classScope: LexicalScope): void => {
+        for (const stmt of directChildren(bodyNode)) {
+            visitClassStmt(stmt, classScopes, classScope);
+        }
+    };
+
     const visitNode = (node: SyntaxNode, scopes: LexicalScope[]): void => {
         if (node.name === 'VariableName') {
             const name = source.slice(node.from, node.to);
@@ -455,13 +600,13 @@ export function freeIdentifierNames(source: string): Set<string> {
             return;
         }
         if (node.name === 'ClassDefinition') {
+            const classScope: LexicalScope = { bound: new Set(), isComprehension: false, isClass: true };
+            const classScopes = [...scopes, classScope];
             for (const child of directChildren(node)) {
                 if (child.name === 'ArgList') {
                     visitNode(child, scopes);
                 } else if (child.name === 'Body') {
-                    const classScope: LexicalScope = { bound: new Set(), isComprehension: false, isClass: true };
-                    collectScopeBindings(child, source, classScope, classScope);
-                    visitNode(child, [...scopes, classScope]);
+                    visitClassBody(child, classScopes, classScope);
                 }
             }
             return;

@@ -120,6 +120,30 @@ class Box:
         const free = freeIdentifierNames(source);
         expect([...free]).toEqual(['size']);
     });
+
+    it('evaluates class body field RHS and method decorators sequentially before binding class attributes (Greptile P1 #5)', () => {
+        const fieldSource = `
+class Box:
+    scale: int = scale(2)
+    doubled: int = scale * 2
+`.trim();
+        expect([...freeIdentifierNames(fieldSource)].sort()).toEqual(['int', 'scale']);
+
+        const decoSource = `
+class Box:
+    @deco
+    def deco(self) -> None:
+        pass
+`.trim();
+        expect([...freeIdentifierNames(decoSource)]).toEqual(['deco']);
+
+        const boundOrderSource = `
+class Box:
+    x: int = 1
+    y: int = x
+`.trim();
+        expect([...freeIdentifierNames(boundOrderSource)]).toEqual(['int']);
+    });
 });
 
 describe('compilePython scope-aware auto-imports and lazy imports (Issue #61)', () => {
@@ -195,6 +219,33 @@ describe('compilePython scope-aware auto-imports and lazy imports (Issue #61)', 
         expect(modAPy).not.toContain('from mod_b import Helper\n\n\n');
         expect(modAPy.indexOf('def entry(x: int) -> int:')).toBeLessThan(modAPy.indexOf('from mod_b import Helper'));
         expect(result.files.get('mod_b.py')).toContain('from mod_a import entry');
+    });
+
+    it('imports RHS class-field and decorator references before sequential class binding while keeping subsequent field refs local (Greptile P1 #5)', () => {
+        const nodes = new Map<string, SlateNode>([
+            ['ops/scale', makeNode('scale', ['def scale(n: int) -> int:', '    return n * 10'])],
+            ['ops/deco', makeNode('deco', ['def deco(fn):', '    return fn'])],
+            ['ops/x', makeNode('x', ['def x() -> int:', '    return 99'])],
+            ['models/Box', makeNode('Box', [
+                'class Box:',
+                '    scale: int = scale(2)',
+                '    doubled: int = scale * 2',
+                '    @deco',
+                '    def deco(self) -> None:',
+                '        pass',
+            ], { kind: 'class' })],
+            ['models/LocalField', makeNode('LocalField', [
+                'class LocalField:',
+                '    x: int = 1',
+                '    y: int = x',
+            ], { kind: 'class' })],
+        ]);
+
+        const result = compilePython(nodes, { slate: 3, name: 'demo', language: 'python' });
+        expect(result.diagnostics).toEqual([]);
+        const modelsPy = result.files.get('models.py')!;
+        expect(modelsPy).toContain('from ops import scale, deco');
+        expect(modelsPy).not.toMatch(/from ops import.*\bx\b/);
     });
 });
 

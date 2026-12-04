@@ -946,7 +946,7 @@ try:
         _slate_arg_validator = _slate_patch_reval_validator(validate_call(config=_slate_cfg, validate_return=False)(_slate_arg_fn))
         _slate_ret_validator = None
         _slate_ret_ann = _slate_anns.get('return', _slate_inspect.Signature.empty)
-        if _slate_ret_ann is not _slate_inspect.Signature.empty and _slate_ret_ann is not None and _slate_ret_ann != 'None' and _slate_ret_ann is not _slate_Any and _slate_ret_ann != 'Any':
+        if _slate_ret_ann is not _slate_inspect.Signature.empty and _slate_ret_ann is not _slate_Any and _slate_ret_ann != 'Any' and _slate_ret_ann != 'typing.Any':
             _slate_rns = {}
             exec('def _slate_ret_stub(_slate_ret_val): return _slate_ret_val', _slate_rns)
             _slate_ret_fn = _slate_types.FunctionType(_slate_rns['_slate_ret_stub'].__code__, _slate_fn.__globals__, _slate_fn.__name__)
@@ -1066,6 +1066,10 @@ export function generateVerificationFiles(
         }
     }
 
+    for (const imp of node.imports ?? []) {
+        pushImport(imp);
+    }
+
     const { preOwnerDeps, postOwnerDeps } = orderDefinitionDependencies(
         emittedDepEntries,
         dependencies ?? new Map<string, SlateNode>(),
@@ -1074,7 +1078,109 @@ export function generateVerificationFiles(
         methodsByClassDep,
     );
 
+    const folderOf = (id: string): string => (id.includes('/') ? id.slice(0, id.lastIndexOf('/')) : '');
+    const targetFolder = nodeId ? folderOf(node.classOwner ?? nodeId) : null;
+    const explicitTargetPreludeIds = new Set<string>([...(node.context ?? []), ...(node.uses ?? [])]);
+    const isolatedForeignFolders = new Set<string>();
+    if (targetFolder !== null) {
+        for (const [depId, depNode] of emittedDepEntries) {
+            if (depNode.kind !== 'prelude') continue;
+            const depFolder = folderOf(depId);
+            if (depFolder !== targetFolder && !explicitTargetPreludeIds.has(depId)) {
+                isolatedForeignFolders.add(depFolder);
+            }
+        }
+    }
+
+    const regularImportBindings = new Set<string>();
+    const targetPreludeBindingNames = new Set<string>();
+    const foreignFolderModNames = new Map<string, string>();
+    const getForeignModName = (folder: string): string => {
+        let modName = foreignFolderModNames.get(folder);
+        if (!modName) {
+            const slug = (folder || 'root').replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'ns';
+            modName = `_slate_dep_${foreignFolderModNames.size}_${slug}`;
+            foreignFolderModNames.set(folder, modName);
+        }
+        return modName;
+    };
+
+    if (isolatedForeignFolders.size > 0) {
+        for (const imp of regularImports) {
+            for (const item of splitImport(imp) as PythonImport[]) {
+                if (item.binding) regularImportBindings.add(item.binding);
+            }
+        }
+        for (const [depId, depNode] of emittedDepEntries) {
+            if (depNode.kind !== 'prelude') continue;
+            const depFolder = folderOf(depId);
+            if (depFolder === targetFolder || explicitTargetPreludeIds.has(depId)) {
+                for (const binding of topLevelBindings(codeText(depNode))) {
+                    if (PY_IDENTIFIER.test(binding) && !regularImportBindings.has(binding)) {
+                        targetPreludeBindingNames.add(binding);
+                    }
+                }
+            }
+        }
+    }
+
+    let hasIsolatedForeignDep = false;
     const emitDepBlock = (targetBlocks: string[], [depId, depNode]: [string, SlateNode]): void => {
+        const depFolder = folderOf(depId);
+        const isIsolatedForeign = isolatedForeignFolders.size > 0 && isolatedForeignFolders.has(depFolder);
+
+        if (isIsolatedForeign) {
+            const depLines = depNode.kind === 'class'
+                ? assemblePythonClassLines(depNode, methodsByClassDep.get(depId) ?? [], undefined)
+                : depNode.code;
+            if (depLines.length === 0) return;
+
+            hasIsolatedForeignDep = true;
+            const exportNames: string[] = [];
+            if (depNode.kind === 'prelude') {
+                if (explicitTargetPreludeIds.has(depId)) {
+                    for (const binding of topLevelBindings(codeText(depNode))) {
+                        if (PY_IDENTIFIER.test(binding)) {
+                            preludeExportNames.add(binding);
+                            if (!regularImportBindings.has(binding)) {
+                                exportNames.push(binding);
+                            }
+                        }
+                    }
+                }
+            } else {
+                const srcTextForBindings = depLines.join('\n');
+                for (const binding of topLevelBindings(srcTextForBindings)) {
+                    if (
+                        PY_IDENTIFIER.test(binding)
+                        && !binding.startsWith('_slate_')
+                        && !regularImportBindings.has(binding)
+                    ) {
+                        exportNames.push(binding);
+                    }
+                }
+                if (depNode.kind === 'class') {
+                    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(depNode.name) && topLevelBindings(codeText(depNode)).has(depNode.name)) {
+                        depExportNames.add(depNode.name);
+                    }
+                } else if (
+                    !depNode.classOwner
+                    && /^[A-Za-z_][A-Za-z0-9_]*$/.test(depNode.name)
+                    && topLevelBindings(codeText(depNode)).has(depNode.name)
+                ) {
+                    depExportNames.add(depNode.name);
+                }
+            }
+
+            const modName = getForeignModName(depFolder);
+            const srcText = depLines.join('\n');
+            targetBlocks.push(`\n# Isolated context (${depFolder || 'root'}): ${depNode.name}`);
+            targetBlocks.push(
+                `_slate_exec_dep(${JSON.stringify(depFolder)}, ${JSON.stringify(modName)}, ${JSON.stringify(srcText)}, ${JSON.stringify(`<dep:${depId}>`)}, ${JSON.stringify(exportNames)})`,
+            );
+            return;
+        }
+
         if (depNode.kind === 'class') {
             targetBlocks.push(...assemblePythonClassLines(
                 depNode,
@@ -1115,15 +1221,45 @@ export function generateVerificationFiles(
         emitDepBlock(postOwnerDepBlocks, entry);
     }
 
-    for (const imp of node.imports ?? []) {
-        pushImport(imp);
-    }
-
     const moduleParts: string[] = [
         '# Auto-generated verification module for Slate atomic node',
         ...futureImports,
         ...regularImports,
     ];
+
+    if (hasIsolatedForeignDep) {
+        const sortedTargetPreludeNames = Array.from(targetPreludeBindingNames).sort();
+        moduleParts.push(
+            `\n# Isolated cross-folder dependency namespace helper`,
+            `import __future__ as _slate_dep_future, types as _slate_dep_types`,
+            `_slate_dep_ns_mods = {}`,
+            `_slate_shared_exports = {}`,
+            `_slate_target_prelude_names = set(${JSON.stringify(sortedTargetPreludeNames)})`,
+            `def _slate_exec_dep(_slate_folder_key, _slate_mod_name, _slate_src, _slate_label, _slate_exports):`,
+            `    _slate_mod = _slate_dep_ns_mods.get(_slate_folder_key)`,
+            `    if _slate_mod is None:`,
+            `        _slate_mod = _slate_dep_types.ModuleType(_slate_mod_name)`,
+            `        _slate_mod.__dict__['__builtins__'] = __builtins__`,
+            `        sys.modules[_slate_mod_name] = _slate_mod`,
+            `        _slate_dep_ns_mods[_slate_folder_key] = _slate_mod`,
+            `    for _slate_k, _slate_v in list(globals().items()):`,
+            `        if _slate_k.startswith('_slate_') or _slate_k in ('__name__', '__doc__', '__package__', '__loader__', '__spec__', '__file__', '__cached__', '__builtins__'):`,
+            `            continue`,
+            `        if _slate_k in _slate_target_prelude_names:`,
+            `            continue`,
+            `        if _slate_k not in _slate_mod.__dict__:`,
+            `            _slate_mod.__dict__[_slate_k] = _slate_v`,
+            `    for _slate_k, _slate_v in _slate_shared_exports.items():`,
+            `        if _slate_k not in _slate_mod.__dict__:`,
+            `            _slate_mod.__dict__[_slate_k] = _slate_v`,
+            `    exec(compile(_slate_src, _slate_label, 'exec', flags=_slate_dep_future.annotations.compiler_flag), _slate_mod.__dict__)`,
+            `    for _slate_exp in _slate_exports:`,
+            `        if _slate_exp in _slate_mod.__dict__:`,
+            `            _slate_val = _slate_mod.__dict__[_slate_exp]`,
+            `            _slate_shared_exports[_slate_exp] = _slate_val`,
+            `            globals()[_slate_exp] = _slate_val`,
+        );
+    }
 
     if (depCodeBlocks.length > 0) {
         moduleParts.push('# Dependent context nodes');
@@ -1491,13 +1627,21 @@ export async function runNodeVerification(options: VerificationOptions): Promise
     }
 
     let configOutDir = rawConfigOutDir;
-    if (configOutDir === undefined) {
+    let projectValidateCall: PythonValidateCallMode | undefined;
+    const needValidateCallFromCfg = validateCall === undefined && !isValidValidateCallMode(node.extra?.validateCall);
+    if (configOutDir === undefined || needValidateCallFromCfg) {
         try {
             const slateCfgPath = path.join(workspaceRoot, 'slate', 'slate.json');
             if (fs.existsSync(slateCfgPath)) {
-                const rawCfg = JSON.parse(await fs.promises.readFile(slateCfgPath, 'utf8')) as { compile?: { outDir?: unknown } };
-                if (typeof rawCfg?.compile?.outDir === 'string') {
+                const rawCfg = JSON.parse(await fs.promises.readFile(slateCfgPath, 'utf8')) as {
+                    compile?: { outDir?: unknown };
+                    verification?: { validateCall?: unknown };
+                };
+                if (configOutDir === undefined && typeof rawCfg?.compile?.outDir === 'string') {
                     configOutDir = rawCfg.compile.outDir;
+                }
+                if (needValidateCallFromCfg && isValidValidateCallMode(rawCfg?.verification?.validateCall)) {
+                    projectValidateCall = rawCfg.verification.validateCall;
                 }
             }
         } catch {
@@ -1505,9 +1649,13 @@ export async function runNodeVerification(options: VerificationOptions): Promise
         }
     }
 
+    const validateCallMode = validateCall
+        ?? (isValidValidateCallMode(node.extra?.validateCall) ? node.extra.validateCall : undefined)
+        ?? projectValidateCall;
+
     let generated: GeneratedVerification;
     try {
-        generated = generateVerificationFiles(node, dependencies, nodeId, { validateCall, configOutDir });
+        generated = generateVerificationFiles(node, dependencies, nodeId, { validateCall: validateCallMode, configOutDir });
     } catch (error) {
         return {
             nodeId,
@@ -1579,6 +1727,30 @@ export async function runNodeVerification(options: VerificationOptions): Promise
                 `for _slate_pkg_dir in ${JSON.stringify(pkgExtraDirs)}:`,
                 `    if _slate_pkg_dir not in __path__:`,
                 `        __path__.append(_slate_pkg_dir)`,
+                `import os as _slate_os`,
+                `for _slate_pkg_dir in ${JSON.stringify(pkgExtraDirs)}:`,
+                `    _slate_real_init = _slate_os.path.join(_slate_pkg_dir, '__init__.py')`,
+                `    if _slate_os.path.isfile(_slate_real_init):`,
+                `        with open(_slate_real_init, 'r', encoding='utf-8') as _slate_f:`,
+                `            _slate_real_src = _slate_f.read()`,
+                `        if _slate_real_src.strip():`,
+                `            _slate_prev_file = __file__`,
+                `            _slate_saved_path = list(__path__)`,
+                `            try:`,
+                `                __file__ = _slate_real_init`,
+                `                exec(compile(_slate_real_src, _slate_real_init, 'exec'), globals())`,
+                `            finally:`,
+                `                __file__ = _slate_prev_file`,
+                `                _slate_new_path = list(globals().get('__path__', []))`,
+                `                _slate_merged_path = []`,
+                `                for _slate_p in [*_slate_saved_path, *_slate_new_path]:`,
+                `                    if _slate_p not in _slate_merged_path:`,
+                `                        _slate_merged_path.append(_slate_p)`,
+                `                __path__ = _slate_merged_path`,
+                `            break`,
+                `for _slate_k in [k for k in list(globals()) if k.startswith('_slate_')]:`,
+                `    globals().pop(_slate_k, None)`,
+                `globals().pop('_slate_k', None)`,
                 '',
             ].join('\n');
             await fs.promises.writeFile(initFile, initContent, 'utf8');
@@ -2541,11 +2713,19 @@ function isPathInsideOrEqualDir(baseDir: string, targetPath: string): boolean {
     return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+function pkgSegmentsForTsNode(node: SlateNode, nodeId?: string): string[] {
+    const ownerOrId = node.classOwner ?? nodeId ?? '';
+    const normOwnerOrId = normalizeCompileOutputPath(ownerOrId);
+    return normOwnerOrId ? normOwnerOrId.split('/').slice(0, -1) : [];
+}
+
 function buildTsWorkspaceSearchDirs(
     realWsRoot: string,
-    pkgSegments: readonly string[],
+    forNode: SlateNode,
+    forNodeId?: string,
     configOutDir?: string,
 ): string[] {
+    const pkgSegments = pkgSegmentsForTsNode(forNode, forNodeId);
     const normConfigOutDir = configOutDir ? normalizeCompileOutputPath(configOutDir) : null;
     const rawBases: string[] = [];
     if (normConfigOutDir) rawBases.push(path.join(realWsRoot, normConfigOutDir));
@@ -2689,24 +2869,28 @@ function classifyWsExtFile(filePath: string): { virtualExt: string; isDeclaratio
 function materializeWorkspaceRelativeImports(params: {
     workspaceRoot: string;
     buildDir: string;
-    pkgSegments: readonly string[];
+    nodeId?: string;
+    node: SlateNode;
     configOutDir?: string;
     safeBase: string;
-    depModules: Array<{ tsPath: string; source: string }>;
+    depModules: Array<{ depId: string; dep: SlateNode; tsPath: string; source: string }>;
     implTsPath: string;
     implSource: string;
     testTsPath: string;
     testSource: string;
 }): { implSource: string; testSource: string; wsExtModules: WsExtModule[] } {
-    const { workspaceRoot, buildDir, pkgSegments, configOutDir, safeBase, depModules, implTsPath, implSource, testTsPath, testSource } = params;
+    const { workspaceRoot, buildDir, nodeId, node, configOutDir, safeBase, depModules, implTsPath, implSource, testTsPath, testSource } = params;
     const realWsRoot = fs.realpathSync(path.resolve(workspaceRoot));
     const wsExtDir = path.join(buildDir, '__ws_ext');
-    let cachedRootSearchDirs: string[] | null = null;
-    const getRootSearchDirs = (): string[] => {
-        if (!cachedRootSearchDirs) {
-            cachedRootSearchDirs = buildTsWorkspaceSearchDirs(realWsRoot, pkgSegments, configOutDir);
+    const searchDirsByFolder = new Map<string, string[]>();
+    const getSearchDirsForNode = (forNodeId: string | undefined, forNode: SlateNode): string[] => {
+        const cacheKey = pkgSegmentsForTsNode(forNode, forNodeId).join('/');
+        let dirs = searchDirsByFolder.get(cacheKey);
+        if (!dirs) {
+            dirs = buildTsWorkspaceSearchDirs(realWsRoot, forNode, forNodeId, configOutDir);
+            searchDirsByFolder.set(cacheKey, dirs);
         }
-        return cachedRootSearchDirs;
+        return dirs;
     };
 
     const materializedByPath = new Map<string, WsExtModule>();
@@ -2762,18 +2946,24 @@ function materializeWorkspaceRelativeImports(params: {
         return entry;
     };
 
-    const resolveFromRoot = (spec: string): string | null => {
-        const resolved = resolveRelativeWorkspaceFile(spec, getRootSearchDirs(), realWsRoot);
+    const resolveFromNode = (forNodeId: string | undefined, forNode: SlateNode) => (spec: string): string | null => {
+        const resolved = resolveRelativeWorkspaceFile(spec, getSearchDirsForNode(forNodeId, forNode), realWsRoot);
         if (!resolved) return null;
         const mod = materializeFile(resolved, 0);
         return `./__ws_ext/${mod.moduleBase}`;
     };
 
     for (const depSpec of depModules) {
-        depSpec.source = rewriteRelativeModuleSpecifiers(depSpec.source, depSpec.tsPath, isInternalRoot, resolveFromRoot);
+        depSpec.source = rewriteRelativeModuleSpecifiers(
+            depSpec.source,
+            depSpec.tsPath,
+            isInternalRoot,
+            resolveFromNode(depSpec.depId, depSpec.dep),
+        );
     }
-    const nextImplSource = rewriteRelativeModuleSpecifiers(implSource, implTsPath, isInternalRoot, resolveFromRoot);
-    const nextTestSource = rewriteRelativeModuleSpecifiers(testSource, testTsPath, isInternalRoot, resolveFromRoot);
+    const resolveForTarget = resolveFromNode(nodeId, node);
+    const nextImplSource = rewriteRelativeModuleSpecifiers(implSource, implTsPath, isInternalRoot, resolveForTarget);
+    const nextTestSource = rewriteRelativeModuleSpecifiers(testSource, testTsPath, isInternalRoot, resolveForTarget);
 
     return { implSource: nextImplSource, testSource: nextTestSource, wsExtModules };
 }
@@ -2847,7 +3037,9 @@ async function runTsNodeVerification(
     fs.mkdirSync(buildDir, { recursive: true });
 
     try {
-        const depNodes = dependencies ? Array.from(dependencies.values()).filter(d => d.name !== node.name && d.code.length > 0) : [];
+        const depEntries = dependencies
+            ? Array.from(dependencies.entries()).filter(([, d]) => d.name !== node.name && d.code.length > 0)
+            : [];
 
         const extHint = typeof node.extra?.extension === 'string' ? node.extra.extension : undefined;
         const combinedJsxSource = `${node.code.join('\n')}\n${node.check?.join('\n') ?? ''}`;
@@ -2857,6 +3049,7 @@ async function runTsNodeVerification(
 
         // Prepare each dependency in its own isolated module so per-module imports never clash
         interface DepModuleSpec {
+            depId: string;
             dep: SlateNode;
             moduleBase: string;
             ext: string;
@@ -2869,7 +3062,7 @@ async function runTsNodeVerification(
             source: string;
         }
 
-        const depSpecsRaw = depNodes.map((dep, idx) => {
+        const depSpecsRaw = depEntries.map(([depId, dep], idx) => {
             const depExtHint = typeof dep.extra?.extension === 'string' ? dep.extra.extension : undefined;
             const depBodyText = dep.code.join('\n');
             const depNeedsJsx = containsJsxSyntax(depBodyText, depExtHint);
@@ -2882,6 +3075,7 @@ async function runTsNodeVerification(
             const exportedValues = new Set<string>(decls.allSymbols.length > 0 ? decls.valueSymbols : (!dep.kind ? [dep.name] : []));
             const exportedTypes = new Set<string>(decls.allSymbols.length > 0 ? decls.typeSymbols : []);
             return {
+                depId,
                 dep,
                 moduleBase,
                 ext: depExt,
@@ -2991,7 +3185,7 @@ async function runTsNodeVerification(
         ]);
 
         const depModules: DepModuleSpec[] = depSpecsRaw.map((spec) => {
-            const { dep, moduleBase, ext: depExt, tsPath, cjsPath, needsJsx: depNeedsJsx, decls, exportedSymbols, exportedValues, exportedTypes } = spec;
+            const { depId, dep, moduleBase, ext: depExt, tsPath, cjsPath, needsJsx: depNeedsJsx, decls, exportedSymbols, exportedValues, exportedTypes } = spec;
             const depImports = dedupeNormalizedImports(stripInjectedImports(dep.imports ?? [], availableSymbols, false));
             const depLines = stripInjectedImports(dep.code, availableSymbols, false);
             const depText = depLines.join('\n');
@@ -3029,6 +3223,7 @@ async function runTsNodeVerification(
             }
 
             return {
+                depId,
                 dep,
                 moduleBase,
                 ext: depExt,
@@ -3107,14 +3302,11 @@ async function runTsNodeVerification(
         assertPathInsideDir(buildDir, implTsPath, 'implTsPath');
         assertPathInsideDir(buildDir, testTsPath, 'testTsPath');
 
-        const ownerOrId = node.classOwner ?? nodeId ?? '';
-        const normOwnerOrId = normalizeCompileOutputPath(ownerOrId);
-        const pkgSegments = normOwnerOrId ? normOwnerOrId.split('/').slice(0, -1) : [];
-
         const materialized = materializeWorkspaceRelativeImports({
             workspaceRoot,
             buildDir,
-            pkgSegments,
+            nodeId,
+            node,
             configOutDir,
             safeBase,
             depModules,

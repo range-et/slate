@@ -662,6 +662,23 @@ async function forgeSingleTarget(
                     };
                 }
 
+                const folderOf = (id: string) => (id.includes('/') ? id.slice(0, id.lastIndexOf('/')) : '');
+                const preludesByFolder = new Map<string, string[]>();
+                for (const [candidateId, candidateNode] of waveContext.waveStartNodes) {
+                    if (candidateNode.kind === 'prelude') {
+                        const folder = folderOf(candidateId);
+                        let list = preludesByFolder.get(folder);
+                        if (!list) {
+                            list = [];
+                            preludesByFolder.set(folder, list);
+                        }
+                        list.push(candidateId);
+                    }
+                }
+                for (const list of preludesByFolder.values()) {
+                    list.sort();
+                }
+
                 const currentDeps = new Map<string, SlateNode>();
                 const currentMissing = new Set<string>();
                 const diskVisiting = new Set<string>([target.nodeId]);
@@ -686,6 +703,9 @@ async function forgeSingleTarget(
                     for (const subId of [...depNode.context, ...depNode.uses]) {
                         await visitDiskDep(subId);
                     }
+                    for (const preludeId of preludesByFolder.get(folderOf(depId)) ?? []) {
+                        await visitDiskDep(preludeId);
+                    }
                     if (depNode.kind === 'class') {
                         for (const [candidateId, candidateNode] of waveContext.waveStartNodes) {
                             if (candidateNode.classOwner === depId) {
@@ -700,7 +720,7 @@ async function forgeSingleTarget(
                     diskVisited.add(depId);
                     currentDeps.set(depId, depNode);
                 };
-                const diskExtraSeeds: string[] = [];
+                const diskExtraSeeds: string[] = [...(preludesByFolder.get(folderOf(target.nodeId)) ?? [])];
                 if (diskNode.classOwner) {
                     diskExtraSeeds.push(diskNode.classOwner);
                     for (const [candidateId, candidateNode] of waveContext.waveStartNodes) {

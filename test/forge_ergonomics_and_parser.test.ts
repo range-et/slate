@@ -584,4 +584,78 @@ describe('Issues #64/#65/#66: batch forge orchestration, budgets, and guardrails
         const guardedDisk = parseNode(await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'guarded.json'), 'utf8'));
         expect(guardedDisk.check).toEqual(preCheck);
     });
+
+    it('writes forged stub cleanly when an implicit same-folder _prelude node exists without explicit context/uses', async () => {
+        await writeProject(
+            tmpDir,
+            {
+                llm: { provider: 'openai-compatible', model: 'tiny-local' },
+            },
+            {
+                'app/_prelude': {
+                    name: '_prelude',
+                    kind: 'prelude',
+                    intent: 'Shared module constants',
+                    contract: 'Defines SCALE',
+                    context: [],
+                    examples: [],
+                    describedBy: 'human',
+                    locked: true,
+                    imports: [],
+                    uses: [],
+                    code: ['SCALE = 2'],
+                    extra: {},
+                },
+                'app/double_scaled': makeStubNode(
+                    'double_scaled',
+                    'def double_scaled(x: int) -> int',
+                    'Multiply x by SCALE',
+                    undefined,
+                    {
+                        contract: 'Return x * SCALE.',
+                        context: [],
+                        uses: [],
+                    },
+                ),
+            },
+        );
+
+        activeServer = await startCustomSseServer(() => [
+            '### Implementation',
+            '```python',
+            'def double_scaled(x: int) -> int:',
+            '    return x * SCALE',
+            '```',
+            '### Unit Check',
+            '```python',
+            'def test_double_scaled():',
+            '    assert double_scaled(3) == 6',
+            '```',
+        ].join('\n'));
+
+        const exec = vi.fn(async (_cmd: string, args: string[]) => {
+            if (args.includes('mutmut')) return { code: 1, stdout: '', stderr: 'not installed' };
+            return { code: 0, stdout: '1 passed', stderr: '' };
+        });
+
+        const res = await batchForgeWorkspace({
+            workspaceRoot: tmpDir,
+            isTrusted: true,
+            allStubs: true,
+            write: true,
+            verify: true,
+            llmOverride: { endpoint: activeServer.url },
+            executeCommand: exec,
+        });
+
+        expect(res.ok, JSON.stringify(res)).toBe(true);
+        expect(res.forgedCount).toBe(1);
+        expect(res.results).toHaveLength(1);
+        expect(res.results[0].written).toBe(true);
+
+        const writtenNode = parseNode(
+            await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'app', 'double_scaled.json'), 'utf8'),
+        );
+        expect(writtenNode.code.join('\n')).toContain('return x * SCALE');
+    });
 });

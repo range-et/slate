@@ -368,6 +368,138 @@ describe('Issues #62 & #63: Verification Scoping and Pydantic Validation Semanti
             expect(res.state, res.traceback).toBe('passed');
             expect(res.pydanticValid).toBe(true);
         }, 25_000);
+
+        it('validates -> None return types under validate_call so non-None return fails and None return passes (P1 #2)', async () => {
+            const workspaceRoot = makeTempWorkspace('slate-none-return-');
+            const badSaveNode = makeNode({
+                name: 'save',
+                code: [
+                    'def save() -> None:',
+                    '    return 123',
+                ],
+                check: [
+                    'def test_save():',
+                    '    save()',
+                ],
+            });
+            const badRes = await runNodeVerification({
+                workspaceRoot,
+                node: badSaveNode,
+                nodeId: 'save_bad',
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(badRes.state).toBe('failed');
+            expect(badRes.pydanticValid).toBe(false);
+
+            const goodSaveNode = makeNode({
+                name: 'save',
+                code: [
+                    'def save() -> None:',
+                    '    return None',
+                ],
+                check: [
+                    'def test_save():',
+                    '    assert save() is None',
+                ],
+            });
+            const goodRes = await runNodeVerification({
+                workspaceRoot,
+                node: goodSaveNode,
+                nodeId: 'save_good',
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(goodRes.state, goodRes.traceback).toBe('passed');
+            expect(goodRes.pydanticValid).toBe(true);
+        }, 25_000);
+
+        it('resolves verification.validateCall from slate/slate.json with options > node.extra > slate.json precedence (P1 #3)', async () => {
+            const workspaceRoot = makeTempWorkspace('slate-cfg-validate-');
+            fs.mkdirSync(path.join(workspaceRoot, 'slate'), { recursive: true });
+            const writeCfg = (validateCall: 'strict' | 'lax' | 'off') => {
+                fs.writeFileSync(
+                    path.join(workspaceRoot, 'slate', 'slate.json'),
+                    JSON.stringify({ slate: 3, name: 'cfg_demo', language: 'python', verification: { validateCall } }),
+                    'utf8',
+                );
+            };
+
+            const boolDomainNode = makeNode({
+                name: 'checked_inc',
+                code: [
+                    'def checked_inc(n: int) -> int:',
+                    '    if isinstance(n, bool):',
+                    '        raise ValueError("bool forbidden")',
+                    '    return n + 1',
+                ],
+                check: [
+                    'def test_bool_raises_value_error():',
+                    '    with pytest.raises(ValueError, match="bool forbidden"):',
+                    '        checked_inc(True)',
+                ],
+            });
+
+            // 1. slate.json verification.validateCall = 'off' disables wrapper when options and node.extra omit it
+            writeCfg('off');
+            const cfgOffRes = await runNodeVerification({
+                workspaceRoot,
+                node: boolDomainNode,
+                nodeId: 'checked_inc_cfg_off',
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(cfgOffRes.state, cfgOffRes.traceback).toBe('passed');
+
+            // 2. options.validateCall = 'strict' overrides slate.json 'off'
+            const optStrictRes = await runNodeVerification({
+                workspaceRoot,
+                node: boolDomainNode,
+                nodeId: 'checked_inc_opt_strict',
+                validateCall: 'strict',
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(optStrictRes.state).toBe('failed');
+            expect(optStrictRes.traceback).toContain('Input should be a valid integer');
+
+            // 3. node.extra.validateCall = 'strict' overrides slate.json 'off'
+            const extraStrictNode = makeNode({
+                ...boolDomainNode,
+                extra: { validateCall: 'strict' },
+            });
+            const extraStrictRes = await runNodeVerification({
+                workspaceRoot,
+                node: extraStrictNode,
+                nodeId: 'checked_inc_extra_strict',
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(extraStrictRes.state).toBe('failed');
+            expect(extraStrictRes.traceback).toContain('Input should be a valid integer');
+
+            // 4. slate.json verification.validateCall = 'lax' enables lax coercion
+            writeCfg('lax');
+            const laxCfgNode = makeNode({
+                name: 'double_lax_cfg',
+                code: [
+                    'def double_lax_cfg(n: int) -> int:',
+                    '    return int(n) * 2',
+                ],
+                check: [
+                    'def test_lax_cfg():',
+                    '    assert double_lax_cfg("6") == 12',
+                ],
+            });
+            const laxCfgRes = await runNodeVerification({
+                workspaceRoot,
+                node: laxCfgNode,
+                nodeId: 'double_lax_cfg',
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(laxCfgRes.state, laxCfgRes.traceback).toBe('passed');
+        }, 35_000);
     });
 
     describe('Issue #63: Isolated verification scoping & relative imports', () => {
@@ -635,5 +767,99 @@ describe('Issues #62 & #63: Verification Scoping and Pydantic Validation Semanti
             });
             expect(methodRes.state, methodRes.traceback).toBe('passed');
         }, 35_000);
+
+        it('preserves real __init__.py exports in mirrored Python packages while keeping buildDir submodules first (P1 #7)', async () => {
+            const workspaceRoot = makeTempWorkspace('slate-init-exports-');
+            const srcMyPkg = path.join(workspaceRoot, 'src', 'mypkg');
+            fs.mkdirSync(srcMyPkg, { recursive: true });
+            fs.writeFileSync(
+                path.join(srcMyPkg, '__init__.py'),
+                'DEFAULT_SCALE = 7\nINIT_FILE_DIR = __file__\n',
+                'utf8',
+            );
+
+            const calcNode = makeNode({
+                name: 'calc',
+                imports: ['from . import DEFAULT_SCALE'],
+                code: [
+                    'def calc(x: int) -> int:',
+                    '    return x * DEFAULT_SCALE',
+                ],
+                check: [
+                    'import mypkg',
+                    'def test_pkg_init_exports():',
+                    '    assert calc(3) == 21',
+                    '    assert mypkg.DEFAULT_SCALE == 7',
+                    '    assert mypkg.INIT_FILE_DIR.endswith("__init__.py")',
+                ],
+            });
+
+            const res = await runNodeVerification({
+                workspaceRoot,
+                node: calcNode,
+                nodeId: 'mypkg/calc',
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(res.state, res.traceback).toBe('passed');
+            expect(res.pydanticValid).toBe(true);
+        }, 25_000);
+
+        it('isolates cross-folder _prelude constants in separate module scopes while sharing non-prelude helpers (P1 #8)', async () => {
+            const workspaceRoot = makeTempWorkspace('slate-cross-prelude-');
+            const appPrelude = makeNode({
+                name: '_prelude',
+                kind: 'prelude',
+                code: ['SCALE = 2'],
+            });
+            const libPrelude = makeNode({
+                name: '_prelude',
+                kind: 'prelude',
+                code: ['SCALE = 3'],
+            });
+            const libHelper = makeNode({
+                name: 'helper',
+                code: [
+                    'def helper(x: int) -> int:',
+                    '    return x * SCALE',
+                ],
+            });
+            const appCompute = makeNode({
+                name: 'compute',
+                uses: ['lib/helper'],
+                code: [
+                    'def compute(x: int) -> int:',
+                    '    return helper(x) + SCALE',
+                ],
+                cases: [
+                    { name: 'ten', input: { x: 10 }, expected: 32 },
+                ],
+                check: [
+                    'def test_cross_folder_prelude_isolation():',
+                    '    assert compute(10) == 32',
+                    '    assert SCALE == 2',
+                    '    assert helper(10) == 30',
+                ],
+            });
+
+            const allNodes = new Map<string, SlateNode>([
+                ['app/_prelude', appPrelude],
+                ['app/compute', appCompute],
+                ['lib/_prelude', libPrelude],
+                ['lib/helper', libHelper],
+            ]);
+            const { dependencies } = collectExpandedDependencies('app/compute', appCompute, allNodes);
+            const res = await runNodeVerification({
+                workspaceRoot,
+                node: appCompute,
+                nodeId: 'app/compute',
+                dependencies,
+                isTrusted: true,
+                timeoutMs: 20000,
+            });
+            expect(res.state, res.traceback).toBe('passed');
+            expect(res.pydanticValid).toBe(true);
+            expect(res.testsPassed).toBe(2);
+        }, 25_000);
     });
 });

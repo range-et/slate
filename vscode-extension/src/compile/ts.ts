@@ -215,8 +215,13 @@ export function tsLibraryImport(target: string, fromOutFile: string, outDir?: st
 }
 
 type TsLexicalScope = {
-    bound: Set<string>;
+    valueBound: Set<string>;
+    typeBound: Set<string>;
 };
+
+function makeTsScope(): TsLexicalScope {
+    return { valueBound: new Set(), typeBound: new Set() };
+}
 
 function isVarScopeBoundary(node: ts.Node): boolean {
     return (
@@ -256,23 +261,31 @@ function collectVarBindings(node: ts.Node, bound: Set<string>): void {
     });
 }
 
-function collectImportBindings(stmt: ts.ImportDeclaration, bound: Set<string>, sf: ts.SourceFile): void {
+function collectImportBindings(stmt: ts.ImportDeclaration, scope: TsLexicalScope, sf: ts.SourceFile): void {
     const parsed = splitTsImport(stmt.getText(sf));
     if (parsed.length > 0) {
         for (const item of parsed) {
-            if (item.binding) bound.add(item.binding);
+            if (!item.binding) continue;
+            scope.typeBound.add(item.binding);
+            if (!item.isTypeOnly) scope.valueBound.add(item.binding);
         }
         return;
     }
     const clause = stmt.importClause;
     if (!clause) return;
-    if (clause.name) bound.add(clause.name.text);
+    const clauseTypeOnly = Boolean(clause.isTypeOnly);
+    if (clause.name) {
+        scope.typeBound.add(clause.name.text);
+        if (!clauseTypeOnly) scope.valueBound.add(clause.name.text);
+    }
     if (clause.namedBindings) {
         if (ts.isNamespaceImport(clause.namedBindings)) {
-            bound.add(clause.namedBindings.name.text);
+            scope.typeBound.add(clause.namedBindings.name.text);
+            if (!clauseTypeOnly) scope.valueBound.add(clause.namedBindings.name.text);
         } else if (ts.isNamedImports(clause.namedBindings)) {
             for (const el of clause.namedBindings.elements) {
-                bound.add(el.name.text);
+                scope.typeBound.add(el.name.text);
+                if (!clauseTypeOnly && !el.isTypeOnly) scope.valueBound.add(el.name.text);
             }
         }
     }
@@ -280,7 +293,7 @@ function collectImportBindings(stmt: ts.ImportDeclaration, bound: Set<string>, s
 
 function collectDirectLexicalBindings(
     statements: readonly ts.Statement[],
-    bound: Set<string>,
+    scope: TsLexicalScope,
     sf: ts.SourceFile,
 ): void {
     const visitStmt = (stmt: ts.Statement): void => {
@@ -290,31 +303,35 @@ function collectDirectLexicalBindings(
         }
         if (ts.isVariableStatement(stmt)) {
             for (const decl of stmt.declarationList.declarations) {
-                collectBindingNames(decl.name, bound);
+                collectBindingNames(decl.name, scope.valueBound);
             }
             return;
         }
-        if (
-            (ts.isFunctionDeclaration(stmt) ||
-                ts.isClassDeclaration(stmt) ||
-                ts.isInterfaceDeclaration(stmt) ||
-                ts.isTypeAliasDeclaration(stmt) ||
-                ts.isEnumDeclaration(stmt)) &&
-            stmt.name
-        ) {
-            bound.add(stmt.name.text);
+        if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+            scope.valueBound.add(stmt.name.text);
+            return;
+        }
+        if ((ts.isClassDeclaration(stmt) || ts.isEnumDeclaration(stmt)) && stmt.name) {
+            scope.valueBound.add(stmt.name.text);
+            scope.typeBound.add(stmt.name.text);
+            return;
+        }
+        if ((ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) && stmt.name) {
+            scope.typeBound.add(stmt.name.text);
             return;
         }
         if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
-            bound.add(stmt.name.text);
+            scope.valueBound.add(stmt.name.text);
+            scope.typeBound.add(stmt.name.text);
             return;
         }
         if (ts.isImportDeclaration(stmt)) {
-            collectImportBindings(stmt, bound, sf);
+            collectImportBindings(stmt, scope, sf);
             return;
         }
         if (ts.isImportEqualsDeclaration(stmt)) {
-            bound.add(stmt.name.text);
+            scope.typeBound.add(stmt.name.text);
+            if (!stmt.isTypeOnly) scope.valueBound.add(stmt.name.text);
         }
     };
     for (const stmt of statements) visitStmt(stmt);
@@ -343,14 +360,14 @@ export function tsFreeIdentifierNames(source: string, documentPath = '<memory>')
         scriptKindForPath(documentPath, source),
     );
 
-    const isBound = (name: string, scopes: TsLexicalScope[]): boolean =>
-        scopes.some(scope => scope.bound.has(name));
+    const isBound = (name: string, scopes: TsLexicalScope[], inType: boolean): boolean =>
+        scopes.some(scope => (inType ? scope.typeBound : scope.valueBound).has(name));
 
     const visitDecorators = (node: ts.Node, scopes: TsLexicalScope[]): void => {
         if (!ts.canHaveDecorators(node)) return;
         const decorators = ts.getDecorators(node);
         if (!decorators) return;
-        for (const dec of decorators) visit(dec, scopes);
+        for (const dec of decorators) visit(dec, scopes, false);
     };
 
     const visitBindingPatternExpressions = (nameNode: ts.BindingName, scopes: TsLexicalScope[]): void => {
@@ -359,10 +376,10 @@ export function tsFreeIdentifierNames(source: string, documentPath = '<memory>')
             for (const el of nameNode.elements) {
                 if (!ts.isBindingElement(el)) continue;
                 if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) {
-                    visit(el.propertyName.expression, scopes);
+                    visit(el.propertyName.expression, scopes, false);
                 }
                 visitBindingPatternExpressions(el.name, scopes);
-                if (el.initializer) visit(el.initializer, scopes);
+                if (el.initializer) visit(el.initializer, scopes, false);
             }
         }
     };
@@ -372,11 +389,12 @@ export function tsFreeIdentifierNames(source: string, documentPath = '<memory>')
         scopes: TsLexicalScope[],
     ): TsLexicalScope[] => {
         if (!typeParams || typeParams.length === 0) return scopes;
-        const tpScope: TsLexicalScope = { bound: new Set(typeParams.map(tp => tp.name.text)) };
+        const tpScope = makeTsScope();
+        for (const tp of typeParams) tpScope.typeBound.add(tp.name.text);
         const tpScopes = [...scopes, tpScope];
         for (const tp of typeParams) {
-            if (tp.constraint) visit(tp.constraint, tpScopes);
-            if (tp.default) visit(tp.default, tpScopes);
+            if (tp.constraint) visit(tp.constraint, tpScopes, true);
+            if (tp.default) visit(tp.default, tpScopes, true);
         }
         return tpScopes;
     };
@@ -390,10 +408,10 @@ export function tsFreeIdentifierNames(source: string, documentPath = '<memory>')
         const paramScopes = [...typeScopes, paramScope];
         for (const param of parameters) {
             visitDecorators(param, outerScopes);
-            if (param.type) visit(param.type, typeScopes);
-            collectBindingNames(param.name, paramScope.bound);
+            if (param.type) visit(param.type, typeScopes, true);
+            collectBindingNames(param.name, paramScope.valueBound);
             visitBindingPatternExpressions(param.name, paramScopes);
-            if (param.initializer) visit(param.initializer, paramScopes);
+            if (param.initializer) visit(param.initializer, paramScopes, false);
         }
         return paramScopes;
     };
@@ -405,20 +423,20 @@ export function tsFreeIdentifierNames(source: string, documentPath = '<memory>')
             node.name &&
             ts.isComputedPropertyName(node.name)
         ) {
-            visit(node.name.expression, scopes);
+            visit(node.name.expression, scopes, false);
         }
         const typeScopes = visitTypeParameters(node.typeParameters, scopes);
-        const fnScope: TsLexicalScope = { bound: new Set() };
+        const fnScope = makeTsScope();
         if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.name) {
-            fnScope.bound.add(node.name.text);
+            fnScope.valueBound.add(node.name.text);
         }
         const fnScopes = visitParameters(node.parameters, typeScopes, fnScope, scopes);
-        if (node.type) visit(node.type, fnScopes);
+        if (node.type) visit(node.type, fnScopes, true);
         if (node.body) {
             if (ts.isBlock(node.body)) {
-                collectVarBindings(node.body, fnScope.bound);
+                collectVarBindings(node.body, fnScope.valueBound);
             }
-            visit(node.body, fnScopes);
+            visit(node.body, fnScopes, false);
         }
     };
 
@@ -433,12 +451,12 @@ export function tsFreeIdentifierNames(source: string, documentPath = '<memory>')
         scopes: TsLexicalScope[],
     ): void => {
         if (ts.isMethodSignature(node) && ts.isComputedPropertyName(node.name)) {
-            visit(node.name.expression, scopes);
+            visit(node.name.expression, scopes, false);
         }
         const typeScopes = visitTypeParameters(node.typeParameters, scopes);
-        const sigScope: TsLexicalScope = { bound: new Set() };
+        const sigScope = makeTsScope();
         const sigScopes = visitParameters(node.parameters, typeScopes, sigScope, scopes);
-        if (node.type) visit(node.type, sigScopes);
+        if (node.type) visit(node.type, sigScopes, true);
     };
 
     const visitVariableDeclarationList = (
@@ -448,19 +466,19 @@ export function tsFreeIdentifierNames(source: string, documentPath = '<memory>')
     ): void => {
         if (targetScope && (declList.flags & ts.NodeFlags.BlockScoped) !== 0) {
             for (const decl of declList.declarations) {
-                collectBindingNames(decl.name, targetScope.bound);
+                collectBindingNames(decl.name, targetScope.valueBound);
             }
         }
         for (const decl of declList.declarations) {
-            if (decl.type) visit(decl.type, scopes);
+            if (decl.type) visit(decl.type, scopes, true);
             visitBindingPatternExpressions(decl.name, scopes);
-            if (decl.initializer) visit(decl.initializer, scopes);
+            if (decl.initializer) visit(decl.initializer, scopes, false);
         }
     };
 
-    const visit = (node: ts.Node, scopes: TsLexicalScope[]): void => {
+    const visit = (node: ts.Node, scopes: TsLexicalScope[], inType: boolean): void => {
         if (ts.isIdentifier(node)) {
-            if (!isBound(node.text, scopes)) free.add(node.text);
+            if (!isBound(node.text, scopes, inType)) free.add(node.text);
             return;
         }
         if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isMetaProperty(node) || ts.isBreakOrContinueStatement(node) || ts.isJsxClosingElement(node)) {
@@ -469,108 +487,166 @@ export function tsFreeIdentifierNames(source: string, documentPath = '<memory>')
         if (ts.isExportDeclaration(node)) {
             if (!node.moduleSpecifier && node.exportClause && ts.isNamedExports(node.exportClause)) {
                 for (const el of node.exportClause.elements) {
-                    visit(el.propertyName ?? el.name, scopes);
+                    const target = el.propertyName ?? el.name;
+                    if (node.isTypeOnly || el.isTypeOnly) {
+                        visit(target, scopes, true);
+                    } else if (ts.isIdentifier(target)) {
+                        if (!isBound(target.text, scopes, false) && !isBound(target.text, scopes, true)) {
+                            free.add(target.text);
+                        }
+                    } else {
+                        visit(target, scopes, false);
+                    }
                 }
             }
             return;
         }
+        if (ts.isComputedPropertyName(node)) {
+            visit(node.expression, scopes, false);
+            return;
+        }
         if (ts.isPropertyAccessExpression(node)) {
-            visit(node.expression, scopes);
+            visit(node.expression, scopes, false);
             return;
         }
         if (ts.isQualifiedName(node)) {
-            visit(node.left, scopes);
+            visit(node.left, scopes, inType);
             return;
         }
         if (ts.isShorthandPropertyAssignment(node)) {
-            visit(node.name, scopes);
-            if (node.objectAssignmentInitializer) visit(node.objectAssignmentInitializer, scopes);
+            visit(node.name, scopes, false);
+            if (node.objectAssignmentInitializer) visit(node.objectAssignmentInitializer, scopes, false);
             return;
         }
         if (ts.isPropertyAssignment(node)) {
-            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes);
-            visit(node.initializer, scopes);
+            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes, false);
+            visit(node.initializer, scopes, false);
             return;
         }
         if (ts.isPropertyDeclaration(node)) {
             visitDecorators(node, scopes);
-            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes);
-            if (node.type) visit(node.type, scopes);
-            if (node.initializer) visit(node.initializer, scopes);
+            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes, false);
+            if (node.type) visit(node.type, scopes, true);
+            if (node.initializer) visit(node.initializer, scopes, false);
             return;
         }
         if (ts.isPropertySignature(node)) {
-            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes);
-            if (node.type) visit(node.type, scopes);
+            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes, false);
+            if (node.type) visit(node.type, scopes, true);
             return;
         }
         if (ts.isEnumDeclaration(node)) {
             visitDecorators(node, scopes);
             for (const member of node.members) {
-                if (ts.isComputedPropertyName(member.name)) visit(member.name.expression, scopes);
-                if (member.initializer) visit(member.initializer, scopes);
+                if (ts.isComputedPropertyName(member.name)) visit(member.name.expression, scopes, false);
+                if (member.initializer) visit(member.initializer, scopes, false);
             }
             return;
         }
         if (ts.isEnumMember(node)) {
-            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes);
-            if (node.initializer) visit(node.initializer, scopes);
+            if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scopes, false);
+            if (node.initializer) visit(node.initializer, scopes, false);
             return;
         }
         if (ts.isNamedTupleMember(node)) {
-            visit(node.type, scopes);
+            visit(node.type, scopes, true);
             return;
         }
         if (ts.isLabeledStatement(node)) {
-            visit(node.statement, scopes);
+            visit(node.statement, scopes, false);
             return;
         }
         if (ts.isJsxAttribute(node)) {
-            if (node.initializer) visit(node.initializer, scopes);
+            if (node.initializer) visit(node.initializer, scopes, false);
             return;
         }
         if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
             if (ts.isIdentifier(node.tagName)) {
-                if (!/^[a-z]/.test(node.tagName.text)) visit(node.tagName, scopes);
+                if (!/^[a-z]/.test(node.tagName.text)) visit(node.tagName, scopes, false);
             } else if (ts.isPropertyAccessExpression(node.tagName)) {
-                visit(node.tagName, scopes);
+                visit(node.tagName, scopes, false);
             }
             if (node.typeArguments) {
-                for (const ta of node.typeArguments) visit(ta, scopes);
+                for (const ta of node.typeArguments) visit(ta, scopes, true);
             }
-            visit(node.attributes, scopes);
+            visit(node.attributes, scopes, false);
+            return;
+        }
+        if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+            visit(node.expression, scopes, false);
+            if (node.typeArguments) {
+                for (const ta of node.typeArguments) visit(ta, scopes, true);
+            }
+            if (node.arguments) {
+                for (const arg of node.arguments) visit(arg, scopes, false);
+            }
+            return;
+        }
+        if (ts.isTaggedTemplateExpression(node)) {
+            visit(node.tag, scopes, false);
+            if (node.typeArguments) {
+                for (const ta of node.typeArguments) visit(ta, scopes, true);
+            }
+            visit(node.template, scopes, false);
+            return;
+        }
+        if (ts.isExpressionWithTypeArguments(node)) {
+            visit(node.expression, scopes, inType);
+            if (node.typeArguments) {
+                for (const ta of node.typeArguments) visit(ta, scopes, true);
+            }
+            return;
+        }
+        if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
+            visit(node.expression, scopes, false);
+            visit(node.type, scopes, true);
+            return;
+        }
+        if (ts.isTypeQueryNode(node)) {
+            visit(node.exprName, scopes, false);
+            if (node.typeArguments) {
+                for (const ta of node.typeArguments) visit(ta, scopes, true);
+            }
+            return;
+        }
+        if (ts.isTypeReferenceNode(node)) {
+            visit(node.typeName, scopes, true);
+            if (node.typeArguments) {
+                for (const ta of node.typeArguments) visit(ta, scopes, true);
+            }
             return;
         }
         if (ts.isImportTypeNode(node)) {
             if (node.typeArguments) {
-                for (const ta of node.typeArguments) visit(ta, scopes);
+                for (const ta of node.typeArguments) visit(ta, scopes, true);
             }
             return;
         }
         if (ts.isTypePredicateNode(node)) {
-            if (node.type) visit(node.type, scopes);
+            if (node.type) visit(node.type, scopes, true);
             return;
         }
         if (ts.isInferTypeNode(node)) {
-            if (node.typeParameter.constraint) visit(node.typeParameter.constraint, scopes);
+            if (node.typeParameter.constraint) visit(node.typeParameter.constraint, scopes, true);
             return;
         }
         if (ts.isConditionalTypeNode(node)) {
-            visit(node.checkType, scopes);
-            visit(node.extendsType, scopes);
-            const inferScope: TsLexicalScope = { bound: new Set() };
-            collectInferTypeNames(node.extendsType, inferScope.bound);
-            visit(node.trueType, inferScope.bound.size > 0 ? [...scopes, inferScope] : scopes);
-            visit(node.falseType, scopes);
+            visit(node.checkType, scopes, true);
+            visit(node.extendsType, scopes, true);
+            const inferScope = makeTsScope();
+            collectInferTypeNames(node.extendsType, inferScope.typeBound);
+            visit(node.trueType, inferScope.typeBound.size > 0 ? [...scopes, inferScope] : scopes, true);
+            visit(node.falseType, scopes, true);
             return;
         }
         if (ts.isMappedTypeNode(node)) {
-            if (node.typeParameter.constraint) visit(node.typeParameter.constraint, scopes);
-            if (node.typeParameter.default) visit(node.typeParameter.default, scopes);
-            const mappedScope: TsLexicalScope = { bound: new Set([node.typeParameter.name.text]) };
+            if (node.typeParameter.constraint) visit(node.typeParameter.constraint, scopes, true);
+            if (node.typeParameter.default) visit(node.typeParameter.default, scopes, true);
+            const mappedScope = makeTsScope();
+            mappedScope.typeBound.add(node.typeParameter.name.text);
             const mappedScopes = [...scopes, mappedScope];
-            if (node.nameType) visit(node.nameType, mappedScopes);
-            if (node.type) visit(node.type, mappedScopes);
+            if (node.nameType) visit(node.nameType, mappedScopes, true);
+            if (node.type) visit(node.type, mappedScopes, true);
             return;
         }
         if (
@@ -596,119 +672,141 @@ export function tsFreeIdentifierNames(source: string, documentPath = '<memory>')
             visitSignatureLike(node, scopes);
             return;
         }
+        if (ts.isHeritageClause(node)) {
+            const exprInType =
+                inType ||
+                node.token === ts.SyntaxKind.ImplementsKeyword ||
+                (node.parent !== undefined && ts.isInterfaceDeclaration(node.parent));
+            for (const t of node.types) {
+                visit(t.expression, scopes, exprInType);
+                if (t.typeArguments) {
+                    for (const ta of t.typeArguments) visit(ta, scopes, true);
+                }
+            }
+            return;
+        }
         if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
             visitDecorators(node, scopes);
             const typeScopes = visitTypeParameters(node.typeParameters, scopes);
             if (node.heritageClauses) {
-                for (const hc of node.heritageClauses) visit(hc, typeScopes);
+                for (const hc of node.heritageClauses) {
+                    visit(hc, typeScopes, hc.token === ts.SyntaxKind.ImplementsKeyword);
+                }
             }
-            const classScope: TsLexicalScope = { bound: new Set() };
-            if (ts.isClassExpression(node) && node.name) classScope.bound.add(node.name.text);
+            const classScope = makeTsScope();
+            if (ts.isClassExpression(node) && node.name) {
+                classScope.valueBound.add(node.name.text);
+                classScope.typeBound.add(node.name.text);
+            }
             const classScopes = [...typeScopes, classScope];
-            for (const member of node.members) visit(member, classScopes);
+            for (const member of node.members) visit(member, classScopes, false);
             return;
         }
         if (ts.isClassStaticBlockDeclaration(node)) {
-            const staticScope: TsLexicalScope = { bound: new Set() };
-            collectVarBindings(node.body, staticScope.bound);
-            visit(node.body, [...scopes, staticScope]);
+            const staticScope = makeTsScope();
+            collectVarBindings(node.body, staticScope.valueBound);
+            visit(node.body, [...scopes, staticScope], false);
             return;
         }
         if (ts.isInterfaceDeclaration(node)) {
             const typeScopes = visitTypeParameters(node.typeParameters, scopes);
             if (node.heritageClauses) {
-                for (const hc of node.heritageClauses) visit(hc, typeScopes);
+                for (const hc of node.heritageClauses) visit(hc, typeScopes, true);
             }
-            for (const member of node.members) visit(member, typeScopes);
+            for (const member of node.members) visit(member, typeScopes, true);
             return;
         }
         if (ts.isTypeAliasDeclaration(node)) {
             const typeScopes = visitTypeParameters(node.typeParameters, scopes);
-            visit(node.type, typeScopes);
+            visit(node.type, typeScopes, true);
             return;
         }
         if (ts.isBlock(node)) {
-            const blockScope: TsLexicalScope = { bound: new Set() };
-            collectDirectLexicalBindings(node.statements, blockScope.bound, sf);
+            const blockScope = makeTsScope();
+            collectDirectLexicalBindings(node.statements, blockScope, sf);
             const blockScopes = [...scopes, blockScope];
-            for (const stmt of node.statements) visit(stmt, blockScopes);
+            for (const stmt of node.statements) visit(stmt, blockScopes, false);
             return;
         }
         if (ts.isCaseBlock(node)) {
-            const caseScope: TsLexicalScope = { bound: new Set() };
+            const caseScope = makeTsScope();
             for (const clause of node.clauses) {
-                collectDirectLexicalBindings(clause.statements, caseScope.bound, sf);
+                collectDirectLexicalBindings(clause.statements, caseScope, sf);
             }
             const caseScopes = [...scopes, caseScope];
-            for (const clause of node.clauses) visit(clause, caseScopes);
+            for (const clause of node.clauses) visit(clause, caseScopes, false);
             return;
         }
         if (ts.isModuleDeclaration(node)) {
-            if (node.body) visit(node.body, scopes);
+            if (node.body) visit(node.body, scopes, false);
             return;
         }
         if (ts.isModuleBlock(node)) {
-            const modScope: TsLexicalScope = { bound: new Set() };
+            const modScope = makeTsScope();
             for (const stmt of node.statements) {
-                if (!isVarScopeBoundary(stmt)) collectVarBindings(stmt, modScope.bound);
+                if (!isVarScopeBoundary(stmt)) collectVarBindings(stmt, modScope.valueBound);
             }
-            collectDirectLexicalBindings(node.statements, modScope.bound, sf);
+            collectDirectLexicalBindings(node.statements, modScope, sf);
             const modScopes = [...scopes, modScope];
-            for (const stmt of node.statements) visit(stmt, modScopes);
+            for (const stmt of node.statements) visit(stmt, modScopes, false);
             return;
         }
         if (ts.isForStatement(node)) {
-            const forScope: TsLexicalScope = { bound: new Set() };
+            const forScope = makeTsScope();
             const forScopes = [...scopes, forScope];
             if (node.initializer) {
                 if (ts.isVariableDeclarationList(node.initializer)) {
                     visitVariableDeclarationList(node.initializer, forScope, forScopes);
                 } else {
-                    visit(node.initializer, scopes);
+                    visit(node.initializer, scopes, false);
                 }
             }
-            if (node.condition) visit(node.condition, forScopes);
-            if (node.incrementor) visit(node.incrementor, forScopes);
-            visit(node.statement, forScopes);
+            if (node.condition) visit(node.condition, forScopes, false);
+            if (node.incrementor) visit(node.incrementor, forScopes, false);
+            visit(node.statement, forScopes, false);
             return;
         }
         if (ts.isForInStatement(node) || ts.isForOfStatement(node)) {
-            const forScope: TsLexicalScope = { bound: new Set() };
+            const forScope = makeTsScope();
             const forScopes = [...scopes, forScope];
             if (ts.isVariableDeclarationList(node.initializer)) {
                 visitVariableDeclarationList(node.initializer, forScope, forScopes);
             } else {
-                visit(node.initializer, scopes);
+                visit(node.initializer, scopes, false);
             }
-            visit(node.expression, forScopes);
-            visit(node.statement, forScopes);
+            visit(node.expression, forScopes, false);
+            visit(node.statement, forScopes, false);
             return;
         }
         if (ts.isCatchClause(node)) {
-            const catchScope: TsLexicalScope = { bound: new Set() };
+            const catchScope = makeTsScope();
             const catchScopes = [...scopes, catchScope];
             if (node.variableDeclaration) {
-                if (node.variableDeclaration.type) visit(node.variableDeclaration.type, scopes);
-                collectBindingNames(node.variableDeclaration.name, catchScope.bound);
+                if (node.variableDeclaration.type) visit(node.variableDeclaration.type, scopes, true);
+                collectBindingNames(node.variableDeclaration.name, catchScope.valueBound);
                 visitBindingPatternExpressions(node.variableDeclaration.name, catchScopes);
             }
-            visit(node.block, catchScopes);
+            visit(node.block, catchScopes, false);
             return;
         }
         if (ts.isVariableDeclarationList(node)) {
             visitVariableDeclarationList(node, null, scopes);
             return;
         }
-        ts.forEachChild(node, child => visit(child, scopes));
+        if (ts.isTypeNode(node)) {
+            ts.forEachChild(node, child => visit(child, scopes, true));
+            return;
+        }
+        ts.forEachChild(node, child => visit(child, scopes, inType));
     };
 
-    const moduleScope: TsLexicalScope = { bound: new Set() };
+    const moduleScope = makeTsScope();
     for (const stmt of sf.statements) {
-        if (!isVarScopeBoundary(stmt)) collectVarBindings(stmt, moduleScope.bound);
+        if (!isVarScopeBoundary(stmt)) collectVarBindings(stmt, moduleScope.valueBound);
     }
-    collectDirectLexicalBindings(sf.statements, moduleScope.bound, sf);
+    collectDirectLexicalBindings(sf.statements, moduleScope, sf);
     const rootScopes = [moduleScope];
-    for (const stmt of sf.statements) visit(stmt, rootScopes);
+    for (const stmt of sf.statements) visit(stmt, rootScopes, false);
     return free;
 }
 

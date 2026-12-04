@@ -487,5 +487,69 @@ describe('TypeScript/JavaScript #63 Parity: imports forwarding, _prelude auto-in
             expect(resMissing.state).toBe('failed');
             expect(resMissing.diagnostics?.join('\n')).toContain('Path traversal rejected');
         }, 25_000);
+
+        it('resolves relative workspace imports for each TS dependency from its own node folder rather than the target folder (P1 #6)', async () => {
+            const workspaceRoot = makeTempWorkspace('slate-ts-dep-folder-rel-');
+            const srcAppDir = path.join(workspaceRoot, 'src', 'app');
+            const srcLibDir = path.join(workspaceRoot, 'src', 'lib');
+            fs.mkdirSync(srcAppDir, { recursive: true });
+            fs.mkdirSync(srcLibDir, { recursive: true });
+
+            fs.writeFileSync(
+                path.join(srcAppDir, 'util.ts'),
+                'export function scaleVal(n: number): number { return -1; }\n',
+                'utf8',
+            );
+            fs.writeFileSync(
+                path.join(srcLibDir, 'util.ts'),
+                'export function scaleVal(n: number): number { return n * 10; }\n',
+                'utf8',
+            );
+
+            const libHelper = makeTsNode({
+                name: 'helper',
+                imports: ["import { scaleVal } from './util';"],
+                code: [
+                    'export function helper(n: number): number {',
+                    '    return scaleVal(n);',
+                    '}',
+                ],
+            });
+            const appRun = makeTsNode({
+                name: 'run',
+                uses: ['lib/helper'],
+                code: [
+                    'export function run(n: number): number {',
+                    '    return helper(n);',
+                    '}',
+                ],
+                cases: [
+                    { name: 'uses_lib_util', input: { n: 3 }, expected: 30 },
+                ],
+                check: [
+                    "test('resolves lib/helper ./util to src/lib/util.ts', () => {",
+                    '    expect(run(3)).toBe(30);',
+                    '});',
+                ],
+            });
+
+            const allNodes = new Map<string, SlateNode>([
+                ['app/run', appRun],
+                ['lib/helper', libHelper],
+            ]);
+            const { dependencies } = collectExpandedDependencies('app/run', appRun, allNodes);
+            const res = await runNodeVerification({
+                workspaceRoot,
+                node: appRun,
+                nodeId: 'app/run',
+                dependencies,
+                isTrusted: true,
+                language: 'typescript',
+                timeoutMs: 20_000,
+            });
+            expect(res.state, res.traceback).toBe('passed');
+            expect(res.pydanticValid).toBe(true);
+            expect(res.testsPassed).toBe(2);
+        }, 25_000);
     });
 });
