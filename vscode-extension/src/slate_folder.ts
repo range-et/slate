@@ -1692,11 +1692,11 @@ function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubV
         };
     }
 
-    const forbiddenPart = nameParts.find(part => FORBIDDEN_DECORATOR_IDENTIFIERS.has(part));
-    if (forbiddenPart) {
+    const forbiddenRoot = nameParts.length > 0 && FORBIDDEN_DECORATOR_IDENTIFIERS.has(nameParts[0]) ? nameParts[0] : null;
+    if (forbiddenRoot) {
         return {
             valid: false,
-            reason: `Forbidden builtin/runtime identifier "${forbiddenPart}" in decorator: "${snippet}".`,
+            reason: `Forbidden builtin/runtime identifier "${forbiddenRoot}" in decorator: "${snippet}".`,
         };
     }
 
@@ -1943,9 +1943,9 @@ function validateTsClassDecorator(dec: ts.Decorator, sf: ts.SourceFile): string 
             ? `Class frame decorator "${dec.getText(sf)}" must target a dotted identifier.`
             : `Class frame decorator "${dec.getText(sf)}" must be a dotted identifier with pure literal arguments.`;
     }
-    const forbiddenPart = calleeParts.find(part => FORBIDDEN_DECORATOR_IDENTIFIERS.has(part));
-    if (forbiddenPart) {
-        return `Forbidden builtin/runtime identifier "${forbiddenPart}" in class frame decorator "${dec.getText(sf)}".`;
+    const forbiddenRoot = calleeParts.length > 0 && FORBIDDEN_DECORATOR_IDENTIFIERS.has(calleeParts[0]) ? calleeParts[0] : null;
+    if (forbiddenRoot) {
+        return `Forbidden builtin/runtime identifier "${forbiddenRoot}" in class frame decorator "${dec.getText(sf)}".`;
     }
     if (ts.isCallExpression(expr)) {
         for (const arg of expr.arguments) {

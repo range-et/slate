@@ -1597,6 +1597,27 @@ describe('TypeScript Class-as-Frame, Type Nodes, Declaration Merging & ESM Verif
                 ).toThrow(/Forbidden builtin\/runtime identifier/i);
             }
 
+            // Safe dotted decorators sharing an attribute name like `compile` (e.g. `@torch.compile()`, `@Framework.compile()`) must remain valid
+            const torchStub: SlateNode = {
+                name: 'step',
+                intent: 'Compiled PyTorch step',
+                contract: 'Returns tensor',
+                context: [],
+                examples: [],
+                describedBy: 'human',
+                locked: false,
+                imports: ['import torch'],
+                uses: [],
+                code: ["@torch.compile(mode='reduce-overhead')", 'def step(x: float) -> float:', '    raise NotImplementedError'],
+                extra: {},
+            };
+            expect(validateNodeStub(torchStub, 'python')).toEqual({ valid: true });
+            expect(
+                classFrameFromHeader('class SafeFrameworkClass', 'Safe framework', ['x: number = 1;'], ['@Framework.compile()'], 'x', {
+                    language: 'typescript',
+                }).kind,
+            ).toBe('class');
+
             // End-to-end check through MCP slate_define_class
             const root = await makeTempDir('slate-mcp-frame-sec-');
             await fs.mkdir(path.join(root, 'slate', 'nodes'), { recursive: true });
