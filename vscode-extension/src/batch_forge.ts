@@ -223,8 +223,9 @@ export function partitionTargetsIntoWaves<T extends { target: { nodeId: string; 
         lookupNodes.set(item.target.nodeId, item.target.node);
     }
     const initTargetByOwner = new Map<string, string>();
+    const isCtorName = (name: string) => name === '__init__' || name === 'constructor';
     for (const item of items) {
-        if (item.target.node.classOwner && item.target.node.name === '__init__') {
+        if (item.target.node.classOwner && isCtorName(item.target.node.name)) {
             initTargetByOwner.set(item.target.node.classOwner, item.target.nodeId);
         }
     }
@@ -246,7 +247,7 @@ export function partitionTargetsIntoWaves<T extends { target: { nodeId: string; 
                 internalDeps.add(depId);
             }
         }
-        if (item.target.node.classOwner && item.target.node.name !== '__init__') {
+        if (item.target.node.classOwner && !isCtorName(item.target.node.name)) {
             const initId = initTargetByOwner.get(item.target.node.classOwner);
             if (initId && initId !== item.target.nodeId) {
                 const initClosure = explicitClosureById.get(initId);
@@ -299,8 +300,8 @@ export function compactFailureReason(raw: string, maxChars = 360): string {
     const lines = clean
         .split('\n')
         .map(line => line
-            .replace(/[A-Za-z]:\\[^\s:]*?\.slate[\\/]+build[\\/]+verify[\\/]+[^\s:]+/g, '<verify>')
-            .replace(/\/[^\s:]*?\.slate\/build\/verify\/[^\s:]+/g, '<verify>')
+            .replace(/[A-Za-z]:\\[^\s:]*?\.slate[\\/]+build[\\/]+(?:ts-verify|verify)[\\/]+[^\s:]+/g, '<verify>')
+            .replace(/\/[^\s:]*?\.slate\/build\/(?:ts-verify|verify)\/[^\s:]+/g, '<verify>')
             .trimEnd())
         .filter(line => {
             const trimmed = line.trim();
@@ -310,7 +311,7 @@ export function compactFailureReason(raw: string, maxChars = 360): string {
             return true;
         });
 
-    const signalRe = /^(?:FAILED\s|ERROR\s|E\s{2,}|Candidate\s|>?\s*assert\s|Input should be\b|.*(?:AssertionError|ValueError|TypeError|ZeroDivisionError|ModuleNotFoundError|ImportError|NameError|ValidationError|SyntaxError))/;
+    const signalRe = /^(?:FAILED\s|ERROR\s|E\s{2,}|Candidate\s|>?\s*assert\s|Input should be\b|.*(?:TS\d+:|AssertionError|ValueError|TypeError|ZeroDivisionError|ModuleNotFoundError|ImportError|NameError|ValidationError|SyntaxError))/;
     const prioritized = lines.filter(l => signalRe.test(l.trim()));
     const chosen = prioritized.length > 0 ? prioritized : lines.slice(-10);
     let compact = chosen.join('\n').trim();
@@ -664,6 +665,7 @@ async function forgeSingleTarget(
 
                 const folderOf = (id: string) => (id.includes('/') ? id.slice(0, id.lastIndexOf('/')) : '');
                 const preludesByFolder = new Map<string, string[]>();
+                const mergedTypesByFolderAndName = new Map<string, string[]>();
                 for (const [candidateId, candidateNode] of waveContext.waveStartNodes) {
                     if (candidateNode.kind === 'prelude') {
                         const folder = folderOf(candidateId);
@@ -674,8 +676,20 @@ async function forgeSingleTarget(
                         }
                         list.push(candidateId);
                     }
+                    if (candidateNode.kind === 'type') {
+                        const key = `${folderOf(candidateId)}::${candidateNode.name}`;
+                        let list = mergedTypesByFolderAndName.get(key);
+                        if (!list) {
+                            list = [];
+                            mergedTypesByFolderAndName.set(key, list);
+                        }
+                        list.push(candidateId);
+                    }
                 }
                 for (const list of preludesByFolder.values()) {
+                    list.sort();
+                }
+                for (const list of mergedTypesByFolderAndName.values()) {
                     list.sort();
                 }
 
@@ -712,6 +726,13 @@ async function forgeSingleTarget(
                                 await visitDiskDep(candidateId);
                             }
                         }
+                        for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(depId)}::${depNode.name}`) ?? []) {
+                            await visitDiskDep(mergedTypeId);
+                        }
+                    } else if (!depNode.kind && !depNode.classOwner) {
+                        for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(depId)}::${depNode.name}`) ?? []) {
+                            await visitDiskDep(mergedTypeId);
+                        }
                     }
                     if (depNode.classOwner) {
                         await visitDiskDep(depNode.classOwner);
@@ -726,6 +747,12 @@ async function forgeSingleTarget(
                     for (const [candidateId, candidateNode] of waveContext.waveStartNodes) {
                         if (candidateNode.classOwner === diskNode.classOwner && candidateId !== target.nodeId) {
                             diskExtraSeeds.push(candidateId);
+                        }
+                    }
+                    const diskOwner = waveContext.waveStartNodes.get(diskNode.classOwner);
+                    if (diskOwner) {
+                        for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(diskNode.classOwner)}::${diskOwner.name}`) ?? []) {
+                            diskExtraSeeds.push(mergedTypeId);
                         }
                     }
                 }
@@ -925,7 +952,9 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                     status: 'skipped',
                     reason: node.kind === 'class'
                         ? 'Class frame node cannot be forged directly; forge its owned method nodes instead.'
-                        : `Module ${node.kind} node cannot be forged as an atomic function.`,
+                        : node.kind === 'type'
+                            ? 'Type/interface node cannot be forged as an atomic function.'
+                            : `Module ${node.kind} node cannot be forged as an atomic function.`,
                     attempts: 0,
                     written: false,
                     durationMs: 0,

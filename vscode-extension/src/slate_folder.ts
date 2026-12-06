@@ -14,7 +14,24 @@ import {
 } from './language_types';
 import { mapNormalizedOffset, parseModule, parseNormalizedPython, parseNormalizedPythonTree } from './python_adapter';
 import { parseProseModule } from './prose_adapter';
-import { checkTsNodeCode, parseTsModule, scriptKindForPath } from './ts_adapter';
+import {
+    checkTsNodeCode,
+    classifyTsDeclaration,
+    extractTsMethodModifiers,
+    parseTsMethodNode,
+    parseTsModule,
+    scriptKindForPath,
+} from './ts_adapter';
+
+/** True when a TS/JS owned-method node's leaf file ID matches `<name>__get` or `<name>__set` for that accessor kind. */
+export function isValidTsAccessorLeafId(
+    leafId: string,
+    memberName: string,
+    accessor: 'get' | 'set' | null,
+): boolean {
+    return (accessor === 'get' && leafId === `${memberName}__get`)
+        || (accessor === 'set' && leafId === `${memberName}__set`);
+}
 
 export {
     codeLines,
@@ -97,7 +114,7 @@ export interface SlateNode {
     examples: string[];
     describedBy?: 'human' | 'llama';
     locked: boolean;
-    /** Special node kind: `prelude`/`epilogue` module state, or `class` frame container (methods in owned nodes). */
+    /** Special node kind: `prelude`/`epilogue` module state, `class` frame container, or `type` TS interface/type declaration. */
     kind?: NodeKind;
     /** Owning class frame node ID when this atomic node is a class method. */
     classOwner?: string;
@@ -111,7 +128,7 @@ export interface SlateNode {
     extra: Record<string, unknown>;
 }
 
-export type NodeKind = 'prelude' | 'epilogue' | 'class';
+export type NodeKind = 'prelude' | 'epilogue' | 'class' | 'type';
 
 const NODE_KEYS = ['slate', 'name', 'language', 'kind', 'classOwner', 'intent', 'contract', 'context', 'cases', 'check', 'verification', 'examples', 'describedBy', 'locked', 'order', 'imports', 'uses', 'code'];
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -378,8 +395,8 @@ export function parseNode(text: string): SlateNode {
         throw new SlateFormatError('describedBy must be "human" or "llama"');
     }
     if (value.locked !== undefined && typeof value.locked !== 'boolean') throw new SlateFormatError('locked must be true or false');
-    if (value.kind !== undefined && value.kind !== 'prelude' && value.kind !== 'epilogue' && value.kind !== 'class') {
-        throw new SlateFormatError('kind must be "prelude", "epilogue", or "class"');
+    if (value.kind !== undefined && value.kind !== 'prelude' && value.kind !== 'epilogue' && value.kind !== 'class' && value.kind !== 'type') {
+        throw new SlateFormatError('kind must be "prelude", "epilogue", "class", or "type"');
     }
     let classOwner: string | undefined;
     if (value.classOwner !== undefined) {
@@ -532,7 +549,9 @@ export function indexNode(
         const tsDocPath = typeof node.extra.modulePath === 'string' && node.extra.modulePath
             ? node.extra.modulePath
             : `${nodeId}${ext}`;
-        parsed = parseTsModule(code, tsDocPath, nodeId);
+        parsed = node.classOwner
+            ? parseTsMethodNode(code, tsDocPath, nodeId)
+            : parseTsModule(code, tsDocPath, nodeId);
     } else if (canonical === 'csharp') {
         parsed = parseCSharpModule(code, relativePath, nodeId);
     } else if (canonical === 'cpp' || canonical === 'arduino') {
@@ -547,8 +566,9 @@ export function indexNode(
         return { document: { ...parsed, ...base, source: code, nodeKind: node.kind, imports: node.imports, uses: node.uses, units: [], diagnostics }, node, code };
     }
     const isClassFrame = node.kind === 'class';
-    const classMeta = isClassFrame && canonical === 'python'
-        ? extractClassFrameMetadata(code)
+    const isTypeNode = node.kind === 'type';
+    const classMeta = isClassFrame && (canonical === 'python' || canonical === 'typescript' || canonical === 'javascript')
+        ? extractClassFrameMetadata(code, canonical)
         : undefined;
     if (parsed.valid) {
         const topLevel = parsed.units.filter(unit => unit.parentId === null);
@@ -573,7 +593,26 @@ export function indexNode(
                 ...(node.classOwner ? { classOwner: node.classOwner } : {}),
             };
         }
-        if (isClassFrame && canonical === 'python' && classMeta?.hasMethods) {
+        if (isClassFrame && (canonical === 'typescript' || canonical === 'javascript')) {
+            if (classifyTsDeclaration(code, `${nodeId}.tsx`) !== 'class') {
+                diagnostics.push({
+                    code: 'node-definition-missing',
+                    message: `Class frame "${node.name}" must contain a class declaration.`,
+                    range: ZERO_RANGE,
+                });
+            }
+        }
+        if (isTypeNode) {
+            const declKind = classifyTsDeclaration(code, `${nodeId}.ts`);
+            if (declKind !== 'interface' && declKind !== 'type') {
+                diagnostics.push({
+                    code: 'node-definition-missing',
+                    message: `Type node "${node.name}" must contain a TypeScript interface or type alias declaration.`,
+                    range: ZERO_RANGE,
+                });
+            }
+        }
+        if (isClassFrame && (canonical === 'python' || canonical === 'typescript' || canonical === 'javascript') && classMeta?.hasMethods) {
             diagnostics.push({
                 code: 'class-frame-has-methods',
                 message: `Class frame "${node.name}" must contain only the class header and attributes/fields; move methods into owned method nodes.`,
@@ -597,7 +636,17 @@ export function indexNode(
         const isOverloadId = (canonical === 'csharp' || canonical === 'cpp' || canonical === 'arduino')
             && leafId.startsWith(`${node.name}__overload_`)
             && /^\d+$/.test(leafId.slice(`${node.name}__overload_`.length));
-        if (leafId !== node.name && !isOverloadId) {
+        const isMergedTypeId = isTypeNode
+            && leafId.startsWith(node.name)
+            && /^__type(?:_\d+)?$/.test(leafId.slice(node.name.length));
+        const isAccessorId = Boolean(node.classOwner)
+            && (canonical === 'typescript' || canonical === 'javascript')
+            && isValidTsAccessorLeafId(
+                leafId,
+                node.name,
+                extractTsMethodModifiers(code, `${nodeId}${canonical === 'javascript' ? '.js' : '.ts'}`).accessor,
+            );
+        if (leafId !== node.name && !isOverloadId && !isMergedTypeId && !isAccessorId) {
             diagnostics.push({ code: 'node-name-mismatch', message: `File name must match name "${node.name}".`, range: ZERO_RANGE });
         }
         if (options?.checkJpl60) {
@@ -605,7 +654,11 @@ export function indexNode(
             if (canonical === 'python') {
                 jpl = checkJpl60(node, code);
             } else if (!node.kind && (canonical === 'typescript' || canonical === 'javascript')) {
-                jpl = checkTsNodeCode(code, node.name, { contract: node.contract, language: canonical });
+                jpl = checkTsNodeCode(code, node.name, {
+                    contract: node.contract,
+                    language: canonical,
+                    isMethod: Boolean(node.classOwner),
+                });
             } else if (!node.kind && canonical === 'csharp') {
                 jpl = checkCSharpNodeCode(node, nodeId, code, { contract: node.contract, requireContract: true });
             } else if (!node.kind && (canonical === 'cpp' || canonical === 'arduino')) {
@@ -624,7 +677,7 @@ export function indexNode(
             ...parsed,
             ...base,
             source: code,
-            ...(isClassFrame ? { nodeKind: 'class' as const } : {}),
+            ...(isClassFrame ? { nodeKind: 'class' as const } : isTypeNode ? { nodeKind: 'type' as const } : {}),
             ...(node.classOwner ? { classOwner: node.classOwner } : {}),
             ...(classMeta ? { classMeta } : {}),
             imports: node.imports,
@@ -654,10 +707,84 @@ export function isMethodReceiverParam(
     return paramName === 'self' || paramName === 'cls';
 }
 
-/** Extracts decorators, class name, base classes, attribute fields, and whether any method exists in Python class source. */
+function extractTsClassFrameMetadata(
+    code: string | readonly string[],
+    language: 'typescript' | 'javascript',
+): ClassFrameMeta & { name: string } {
+    const empty: ClassFrameMeta & { name: string } = { name: '', decorators: [], bases: [], fields: [], hasMethods: false };
+    const source = `${typeof code === 'string' ? code.replace(/\r\n?/g, '\n') : codeLines(code.join('\n')).join('\n')}\n`;
+    const ext = language === 'javascript' ? '.jsx' : '.tsx';
+    const sf = ts.createSourceFile(`<class>${ext}`, source, ts.ScriptTarget.Latest, true, scriptKindForPath(`<class>${ext}`, source));
+    const diags = (sf as unknown as { parseDiagnostics?: readonly unknown[] }).parseDiagnostics ?? [];
+    if (diags.length > 0) return empty;
+    const stmts = sf.statements.filter(s => !ts.isEmptyStatement(s));
+    if (stmts.length !== 1 || !ts.isClassDeclaration(stmts[0])) return empty;
+    const cls = stmts[0];
+    const className = cls.name?.text ?? '';
+    const decorators = (ts.canHaveDecorators(cls) ? ts.getDecorators(cls) ?? [] : [])
+        .map(d => `@${d.expression.getText(sf).trim()}`);
+    const bases: string[] = [];
+    for (const hc of cls.heritageClauses ?? []) {
+        for (const t of hc.types) {
+            bases.push(t.getText(sf).trim());
+        }
+    }
+    const fields: ClassFrameField[] = [];
+    let hasMethods = false;
+    for (const member of cls.members) {
+        if (
+            ts.isMethodDeclaration(member)
+            || ts.isConstructorDeclaration(member)
+            || ts.isGetAccessorDeclaration(member)
+            || ts.isSetAccessorDeclaration(member)
+            || ts.isClassStaticBlockDeclaration(member)
+        ) {
+            hasMethods = true;
+            continue;
+        }
+        if (ts.isPropertyDeclaration(member)) {
+            if (member.initializer) {
+                let init: ts.Expression = member.initializer;
+                while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) {
+                    init = init.expression;
+                }
+                if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+                    hasMethods = true;
+                    continue;
+                }
+            }
+            const fieldName = member.name.getText(sf).trim();
+            const ann = member.type ? member.type.getText(sf).trim() : null;
+            const defVal = member.initializer ? member.initializer.getText(sf).trim() : null;
+            fields.push({
+                name: fieldName,
+                annotation: ann && ann.length > 0 ? ann : null,
+                defaultValue: defVal && defVal.length > 0 ? defVal : null,
+                raw: member.getText(sf).trim(),
+            });
+        } else if (ts.isIndexSignatureDeclaration(member)) {
+            const raw = member.getText(sf).trim();
+            const ann = member.type ? member.type.getText(sf).trim() : null;
+            fields.push({
+                name: member.parameters.map(p => p.getText(sf).trim()).join(', '),
+                annotation: ann && ann.length > 0 ? ann : null,
+                defaultValue: null,
+                raw,
+            });
+        }
+    }
+    return { name: className, decorators, bases, fields, hasMethods };
+}
+
+/** Extracts decorators, class name, base classes, attribute fields, and whether any method exists in Python or TS/JS class source. */
 export function extractClassFrameMetadata(
     code: string | readonly string[],
+    language: string = 'python',
 ): ClassFrameMeta & { name: string } {
+    const canonical = tryNormalizeLanguage(language);
+    if (canonical === 'typescript' || canonical === 'javascript') {
+        return extractTsClassFrameMetadata(code, canonical);
+    }
     const source = `${typeof code === 'string' ? code.replace(/\r\n?/g, '\n') : codeLines(code.join('\n')).join('\n')}\n`;
     const { tree, insertedOffsets, errors } = parseNormalizedPython(source);
     const mapOffset = (offset: number) => mapNormalizedOffset(offset, insertedOffsets);
@@ -856,18 +983,50 @@ export function checkNodeCode(
 ): Jpl60CheckResult {
     const canonical = tryNormalizeLanguage(options?.language ?? node.language) ?? 'python';
     if (canonical === 'typescript' || canonical === 'javascript') {
+        const ext = typeof node.extra?.extension === 'string'
+            ? node.extra.extension
+            : (canonical === 'javascript' ? '.js' : '.ts');
+        if (node.kind === 'prelude' || node.kind === 'epilogue') {
+            const parsed = parseTsModule(`${codeLines(code).join('\n')}\n`, `${nodeId}${ext}`, nodeId);
+            if (!parsed.valid) throw new SlateFormatError('code is not valid TypeScript/JavaScript');
+            return { valid: true, lineCount: codeLines(code).length, executableLines: codeLines(code).length, diagnostics: [] };
+        }
+        if (node.kind === 'class') {
+            const parsed = parseTsModule(`${codeLines(code).join('\n')}\n`, `${nodeId}${ext}`, nodeId);
+            if (!parsed.valid) throw new SlateFormatError('code is not valid TypeScript/JavaScript');
+            const topLevel = parsed.units.filter(u => u.parentId === null);
+            const declKind = classifyTsDeclaration(code, `${nodeId}${ext}`);
+            if (topLevel.length !== 1 || topLevel[0].name !== node.name || declKind !== 'class') {
+                throw new SlateFormatError(`class frame "${node.name}" must contain a class definition named "${node.name}".`);
+            }
+            if (extractClassFrameMetadata(code, canonical).hasMethods) {
+                throw new SlateFormatError(`Class frame "${node.name}" cannot contain method definitions; define methods as owned nodes instead.`);
+            }
+            return { valid: true, lineCount: codeLines(code).length, executableLines: codeLines(code).length, diagnostics: [] };
+        }
+        if (node.kind === 'type') {
+            const parsed = parseTsModule(`${codeLines(code).join('\n')}\n`, `${nodeId}${ext}`, nodeId);
+            if (!parsed.valid) throw new SlateFormatError('code is not valid TypeScript/JavaScript');
+            const topLevel = parsed.units.filter(u => u.parentId === null);
+            const declKind = classifyTsDeclaration(code, `${nodeId}${ext}`);
+            if (topLevel.length !== 1 || topLevel[0].name !== node.name || (declKind !== 'interface' && declKind !== 'type')) {
+                throw new SlateFormatError(`type node "${node.name}" must contain a single interface or type alias named "${node.name}".`);
+            }
+            return { valid: true, lineCount: codeLines(code).length, executableLines: codeLines(code).length, diagnostics: [] };
+        }
+        const isMethod = Boolean(node.classOwner);
         const result = checkTsNodeCode(code, node.name, {
             contract: options?.enforceJpl60 ? node.contract : undefined,
             enforceJpl60: false,
             language: canonical,
+            isMethod,
         });
-        if (node.kind) {
-            const parsed = parseTsModule(`${codeLines(code).join('\n')}\n`, `${nodeId}.ts`, nodeId);
-            if (!parsed.valid) throw new SlateFormatError('code is not valid TypeScript/JavaScript');
-            return { valid: true, lineCount: codeLines(code).length, executableLines: codeLines(code).length, diagnostics: [] };
-        }
         const structural = result.diagnostics.find(d =>
-            d.code === 'ts-syntax' || d.code === 'node-definition-missing' || d.code === 'node-extra-statements' || d.code === 'node-name-mismatch');
+            d.code === 'ts-syntax'
+            || d.code === 'ts-method-syntax'
+            || d.code === 'node-definition-missing'
+            || d.code === 'node-extra-statements'
+            || d.code === 'node-name-mismatch');
         if (structural) throw new SlateFormatError(structural.message);
         if (options?.enforceJpl60 && !result.valid) throw new SlateFormatError(result.diagnostics[0].message);
         return result;
@@ -924,30 +1083,44 @@ export function checkNodeCode(
     return result;
 }
 
-/** A new node from a typed TypeScript/JavaScript signature such as `export function clamp(x: number): number`. */
+/** A new node from a typed TypeScript/JavaScript signature (top-level function or owned class method). */
 export function tsNodeFromSignature(
     signature: string,
     intent: string,
     language: 'typescript' | 'javascript' = 'typescript',
     extension?: string,
+    options?: { classOwner?: string },
 ): SlateNode {
     const trimmed = signature.replace(/\r\n?/g, '\n').trim().replace(/[;{]\s*$/, '').trim();
+    const isMethod = Boolean(options?.classOwner);
     const body = '{\n    throw new Error("Not implemented");\n}';
     const full = `${trimmed} ${body}`;
     const ext = extension ?? (language === 'javascript' ? '.js' : '.ts');
-    const stubCheck = validateTsStubSource(`${full}\n`, ext, { minBodyStart: trimmed.length });
+    const stubCheck = validateTsStubSource(`${full}\n`, ext, { minBodyStart: trimmed.length, isMethod });
     if (!stubCheck.valid) {
-        throw new SlateFormatError(stubCheck.reason ?? 'enter one TypeScript/JavaScript signature, e.g. export function clamp(value: number, lower: number, upper: number): number');
+        throw new SlateFormatError(
+            stubCheck.reason
+            ?? (isMethod
+                ? 'enter one method signature, e.g. public add(x: number): void or constructor(value: number)'
+                : 'enter one TypeScript/JavaScript signature, e.g. export function clamp(value: number, lower: number, upper: number): number'),
+        );
     }
-    const parsed = parseTsModule(`${full}\n`, `<new>${ext}`);
+    const parsed = isMethod
+        ? parseTsMethodNode(`${full}\n`, `<new>${ext}`)
+        : parseTsModule(`${full}\n`, `<new>${ext}`);
     const topLevel = parsed.units.filter(u => u.parentId === null);
     const unit = parsed.valid && topLevel.length === 1 ? topLevel[0] : null;
-    if (!unit || !['function', 'class'].includes(unit.kind)) {
-        throw new SlateFormatError('enter one TypeScript/JavaScript signature, e.g. export function clamp(value: number, lower: number, upper: number): number');
+    if (!unit || (isMethod ? unit.kind !== 'method' : !['function', 'class'].includes(unit.kind))) {
+        throw new SlateFormatError(
+            isMethod
+                ? 'enter one method signature, e.g. public add(x: number): void or constructor(value: number)'
+                : 'enter one TypeScript/JavaScript signature, e.g. export function clamp(value: number, lower: number, upper: number): number',
+        );
     }
     return {
         name: unit.name,
         language,
+        ...(options?.classOwner ? { classOwner: options.classOwner } : {}),
         intent: intent.trim(),
         contract: '',
         context: [],
@@ -958,6 +1131,62 @@ export function tsNodeFromSignature(
         uses: [],
         code: codeLines(full),
         extra: extension ? { extension } : {},
+    };
+}
+
+/** A new `kind: 'type'` node from a TypeScript `interface` or `type` alias declaration. */
+export function tsTypeNodeFromDeclaration(
+    declaration: string,
+    intent: string,
+    extension = '.ts',
+    options?: { modulePath?: string; exported?: boolean; defaultExport?: boolean; contract?: string },
+): SlateNode {
+    const clean = declaration.replace(/\r\n?/g, '\n').trim();
+    const docName = `<type>${extension}`;
+    const parsed = parseTsModule(`${clean}\n`, docName);
+    if (!parsed.valid) {
+        throw new SlateFormatError(parsed.diagnostics[0]?.message ?? 'Invalid TypeScript interface or type alias declaration.');
+    }
+    const declKind = classifyTsDeclaration(`${clean}\n`, docName);
+    const topLevel = parsed.units.filter(u => u.parentId === null);
+    if ((declKind !== 'interface' && declKind !== 'type') || topLevel.length !== 1) {
+        throw new SlateFormatError('Type node must contain exactly one TypeScript interface or type alias declaration.');
+    }
+    const unit = topLevel[0];
+    const sf = ts.createSourceFile(docName, `${clean}\n`, ts.ScriptTarget.Latest, true, scriptKindForPath(docName, clean));
+    const stmt = sf.statements[0];
+    const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) ?? [] : [];
+    const hasExport = mods.some(m => m.kind === ts.SyntaxKind.ExportKeyword);
+    const hasDefault = mods.some(m => m.kind === ts.SyntaxKind.DefaultKeyword);
+    const exported = options?.exported ?? hasExport;
+    const defaultExport = options?.defaultExport ?? hasDefault;
+    let finalCode = clean;
+    if (exported && !hasExport) {
+        finalCode = `export ${defaultExport ? 'default ' : ''}${clean}`;
+    } else if (defaultExport && !hasDefault && hasExport) {
+        finalCode = clean.replace(/^export\s+/, 'export default ');
+    }
+    const extra: Record<string, unknown> = { extension };
+    if (options?.modulePath) {
+        extra.modulePath = options.modulePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    }
+    extra.exported = exported;
+    if (defaultExport) extra.defaultExport = true;
+
+    return {
+        name: unit.name,
+        language: 'typescript',
+        kind: 'type',
+        intent: intent.trim(),
+        contract: options?.contract?.trim() || `TypeScript ${declKind} declaration`,
+        context: [],
+        examples: [],
+        describedBy: 'human',
+        locked: false,
+        imports: [],
+        uses: [],
+        code: codeLines(finalCode),
+        extra,
     };
 }
 
@@ -980,17 +1209,26 @@ export function nodeFromSignature(signature: string, intent: string): SlateNode 
 
 const ALLOWED_CLASS_FIELD_NODES = new Set([':', 'Comment', 'AssignStatement', 'ExpressionStatement']);
 
-/** A new class frame node (`kind: 'class'`) from a class header such as `class ConvBlock(nn.Module)`. */
+export interface ClassFrameOptions {
+    language?: 'python' | 'typescript' | 'javascript' | string;
+    exported?: boolean;
+    defaultExport?: boolean;
+    extension?: string;
+    modulePath?: string;
+}
+
+/** A new class frame node (`kind: 'class'`) from a class header for Python (`class ConvBlock(nn.Module)`) or TypeScript/JavaScript (`export class Graph`). */
 export function classFrameFromHeader(
     signature: string,
     intent: string,
     fields: readonly string[] = [],
     decorators: readonly string[] = [],
     contract = '',
+    options?: ClassFrameOptions,
 ): SlateNode {
-    const cleanHeader = signature.replace(/\r\n?/g, '\n').trim().replace(/:$/, '').trimEnd();
-    if (!cleanHeader || /\bdef\b/.test(cleanHeader.split(/\s+/)[0] ?? '')) {
-        throw new SlateFormatError('enter one class header, e.g. class ConvBlock(nn.Module)');
+    const canonicalLang = options?.language ? tryNormalizeLanguage(options.language) : 'python';
+    if (options?.language && canonicalLang !== 'python' && canonicalLang !== 'typescript' && canonicalLang !== 'javascript') {
+        throw new SlateFormatError(`Unsupported language "${options.language}" for class frame.`);
     }
     const decoratorLines = decorators
         .map(d => d.replace(/\r\n?/g, '\n').trim())
@@ -1000,6 +1238,139 @@ export function classFrameFromHeader(
         if (/[\r\n]/.test(dec)) {
             throw new SlateFormatError(`Decorator "${dec}" must be single-line.`);
         }
+    }
+
+    if (canonicalLang === 'typescript' || canonicalLang === 'javascript') {
+        let cleanHeader = signature
+            .replace(/\r\n?/g, '\n')
+            .trim()
+            .replace(/\{\s*\}\s*$/, '')
+            .replace(/\{\s*$/, '')
+            .replace(/;\s*$/, '')
+            .trim();
+        if (!cleanHeader || /\bfunction\b/.test(cleanHeader.split(/\s+/)[0] ?? '')) {
+            throw new SlateFormatError('enter one TypeScript/JavaScript class header, e.g. export class Graph');
+        }
+        const headerHasExport = /^export\s+/.test(cleanHeader);
+        const headerHasDefault = /^export\s+default\s+/.test(cleanHeader);
+        const wantExport = options?.exported ?? headerHasExport;
+        const wantDefault = options?.defaultExport ?? headerHasDefault;
+        if (wantExport && !headerHasExport) {
+            cleanHeader = `export ${wantDefault ? 'default ' : ''}${cleanHeader}`;
+        } else if (wantDefault && headerHasExport && !headerHasDefault) {
+            cleanHeader = cleanHeader.replace(/^export\s+/, 'export default ');
+        }
+
+        const cleanFields = fields
+            .flatMap(f => f.replace(/\r\n?/g, '\n').split('\n'))
+            .map(line => line.trim())
+            .filter(Boolean)
+            .map(line => (line.startsWith('//') || line.startsWith('/*') || line.startsWith('*') || line.endsWith(';') || line.endsWith('{') || line.endsWith('}')) ? line : `${line};`);
+
+        const code = cleanFields.length > 0
+            ? [...decoratorLines, `${cleanHeader} {`, ...cleanFields.map(f => `    ${f}`), '}']
+            : [...decoratorLines, `${cleanHeader} {}`];
+        const full = `${code.join('\n')}\n`;
+        const modPath = options?.modulePath?.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+        const ext = options?.extension?.trim()
+            || (modPath?.endsWith('.tsx') ? '.tsx'
+                : modPath?.endsWith('.jsx') ? '.jsx'
+                : modPath?.endsWith('.js') ? '.js'
+                : modPath?.endsWith('.ts') ? '.ts'
+                : canonicalLang === 'javascript' ? '.js' : '.ts');
+        const sf = ts.createSourceFile(`<class>${ext}`, full, ts.ScriptTarget.Latest, true, scriptKindForPath(`<class>${ext}`, full));
+        const parseDiags = (sf as unknown as { parseDiagnostics?: readonly ts.DiagnosticWithLocation[] }).parseDiagnostics ?? [];
+        if (parseDiags.length > 0) {
+            const msg = ts.flattenDiagnosticMessageText(parseDiags[0].messageText, '\n');
+            throw new SlateFormatError(`Invalid ${canonicalLang} syntax in class frame: ${msg}`);
+        }
+        const stmts = sf.statements.filter(s => !ts.isEmptyStatement(s));
+        if (stmts.length !== 1 || !ts.isClassDeclaration(stmts[0]) || !stmts[0].name) {
+            throw new SlateFormatError('enter one TypeScript/JavaScript class header, e.g. export class Graph');
+        }
+        const cls = stmts[0];
+        const clsName = stmts[0].name.text;
+        for (const dec of (ts.canHaveDecorators(cls) ? ts.getDecorators(cls) ?? [] : [])) {
+            const decErr = validateTsClassDecorator(dec, sf);
+            if (decErr) throw new SlateFormatError(decErr);
+        }
+        for (const hc of cls.heritageClauses ?? []) {
+            if (hc.token === ts.SyntaxKind.ExtendsKeyword) {
+                for (const t of hc.types) {
+                    if (!isDottedTsIdentifierExpr(t.expression)) {
+                        throw new SlateFormatError(
+                            `Class frame extends clause must name a dotted identifier (refused "${t.expression.getText(sf)}").`,
+                        );
+                    }
+                }
+            }
+        }
+        for (const member of cls.members) {
+            if (ts.isPropertyDeclaration(member)) {
+                if (ts.isComputedPropertyName(member.name)) {
+                    throw new SlateFormatError(
+                        `Computed property names are refused in class frame fields (refused "${member.name.getText(sf)}").`,
+                    );
+                }
+                for (const dec of (ts.canHaveDecorators(member) ? ts.getDecorators(member) ?? [] : [])) {
+                    const decErr = validateTsClassDecorator(dec, sf);
+                    if (decErr) throw new SlateFormatError(decErr);
+                }
+                if (member.initializer) {
+                    let init: ts.Expression = member.initializer;
+                    while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) {
+                        init = init.expression;
+                    }
+                    if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+                        throw new SlateFormatError(
+                            `Class frame body only allows typed fields/properties (refused function-valued property "${member.name.getText(sf)}"). Move methods into owned method nodes.`,
+                        );
+                    }
+                    if (!isPureTsLiteralExpr(init)) {
+                        throw new SlateFormatError(
+                            `Class frame field initializer for "${member.name.getText(sf)}" must be a pure literal value (refused: "${member.initializer.getText(sf)}").`,
+                        );
+                    }
+                }
+                continue;
+            }
+            if (ts.isIndexSignatureDeclaration(member)) {
+                continue;
+            }
+            throw new SlateFormatError(
+                `Class frame body only allows typed fields/properties (refused "${member.getText(sf).trim()}"). Move methods into owned method nodes.`,
+            );
+        }
+
+        const clsMods = ts.canHaveModifiers(cls) ? ts.getModifiers(cls) ?? [] : [];
+        const clsHasExport = clsMods.some(m => m.kind === ts.SyntaxKind.ExportKeyword);
+        const clsHasDefault = clsMods.some(m => m.kind === ts.SyntaxKind.DefaultKeyword);
+        const extra: Record<string, unknown> = {
+            extension: ext,
+            ...(modPath ? { modulePath: modPath } : {}),
+            exported: wantExport || clsHasExport,
+            ...(wantDefault || clsHasDefault ? { defaultExport: true } : {}),
+        };
+        return {
+            name: clsName,
+            language: canonicalLang,
+            kind: 'class',
+            intent: intent.trim(),
+            contract: contract.trim(),
+            context: [],
+            examples: [],
+            describedBy: 'human',
+            locked: false,
+            imports: [],
+            uses: [],
+            code,
+            extra,
+        };
+    }
+
+    const cleanHeader = signature.replace(/\r\n?/g, '\n').trim().replace(/:$/, '').trimEnd();
+    if (!cleanHeader || /\bdef\b/.test(cleanHeader.split(/\s+/)[0] ?? '')) {
+        throw new SlateFormatError('enter one class header, e.g. class ConvBlock(nn.Module)');
     }
     const cleanFields = fields
         .flatMap(f => f.replace(/\r\n?/g, '\n').split('\n'))
@@ -1028,6 +1399,20 @@ export function classFrameFromHeader(
         : decOrClass?.name === 'ClassDefinition'
             ? decOrClass
             : null;
+    if (decOrClass?.name === 'DecoratedStatement') {
+        for (const dec of directNodeChildren(decOrClass).filter(c => c.name === 'Decorator')) {
+            const decErr = validatePythonStubDecorator(dec, normFull);
+            if (decErr) {
+                throw new SlateFormatError(decErr.reason ?? 'Invalid decorator in class frame.');
+            }
+        }
+    }
+    const argListNode = classNode ? directNodeChildren(classNode).find(c => c.name === 'ArgList') ?? null : null;
+    if (argListNode && hasSyntaxErrorOrForbiddenChild(argListNode, FORBIDDEN_PYTHON_TYPEDEF_NODES)) {
+        throw new SlateFormatError(
+            `Arbitrary expressions are refused in class frame base classes: "${normFull.slice(argListNode.from, argListNode.to).trim()}".`,
+        );
+    }
     const bodyNode = classNode ? directNodeChildren(classNode).find(c => c.name === 'Body') ?? null : null;
     if (!bodyNode) {
         throw new SlateFormatError('Class frame must have a valid body.');
@@ -1047,6 +1432,29 @@ export function classFrameFromHeader(
                 throw new SlateFormatError(
                     `Class frame body only allows docstrings, fields, or pass (refused expression "${full.slice(mapOffset(stmt.from), mapOffset(stmt.to)).trim()}").`,
                 );
+            }
+        } else if (stmt.name === 'AssignStatement') {
+            const kids = directNodeChildren(stmt).filter(c => c.name !== 'Comment');
+            for (const kid of kids) {
+                if (kid.name === 'TypeDef' && hasSyntaxErrorOrForbiddenChild(kid, FORBIDDEN_PYTHON_TYPEDEF_NODES)) {
+                    throw new SlateFormatError(
+                        `Arbitrary expressions are refused in class field type annotations: "${normFull.slice(kid.from, kid.to).trim()}".`,
+                    );
+                }
+                if (kid.name === 'UpdateOp') {
+                    throw new SlateFormatError(
+                        `Augmented assignment is refused in class frame fields: "${normFull.slice(stmt.from, stmt.to).trim()}".`,
+                    );
+                }
+            }
+            const assignIdx = kids.findIndex(k => k.name === 'AssignOp');
+            if (assignIdx >= 0) {
+                const rhsNodes = kids.slice(assignIdx + 1);
+                if (rhsNodes.length !== 1 || !isPurePythonLiteralNode(rhsNodes[0], normFull)) {
+                    throw new SlateFormatError(
+                        `Class frame field initializer must be a pure Python literal value (refused: "${normFull.slice(stmt.from, stmt.to).trim()}").`,
+                    );
+                }
             }
         }
     }
@@ -1197,6 +1605,15 @@ function validatePythonStubSignature(funcNode: SyntaxNode, source: string): Stub
     return null;
 }
 
+const FORBIDDEN_DECORATOR_IDENTIFIERS = new Set([
+    'eval', 'exec', 'execfile', '__import__', 'compile', 'open',
+    'Function', 'AsyncFunction', 'GeneratorFunction',
+    'fetch', 'XMLHttpRequest', 'WebSocket',
+    'setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask',
+    'require', 'process', 'globalThis', 'global', 'window', 'Reflect', 'Proxy',
+    'fs', 'child_process', 'os', 'subprocess', 'sys', 'shutil', 'ctypes', 'builtins', 'importlib', 'runpy', 'pty',
+]);
+
 function isDottedPythonName(node: SyntaxNode): boolean {
     if (node.type.isError) return false;
     if (node.name === 'VariableName') return true;
@@ -1205,6 +1622,20 @@ function isDottedPythonName(node: SyntaxNode): boolean {
         return kids.length === 3 && kids[1].name === '.' && kids[2].name === 'PropertyName' && isDottedPythonName(kids[0]);
     }
     return false;
+}
+
+function dottedPythonNameParts(node: SyntaxNode, source: string): string[] | null {
+    if (node.type.isError) return null;
+    if (node.name === 'VariableName') return [source.slice(node.from, node.to)];
+    if (node.name === 'MemberExpression') {
+        const kids = directNodeChildren(node).filter(c => c.name !== 'Comment');
+        if (kids.length === 3 && kids[1].name === '.' && kids[2].name === 'PropertyName') {
+            const left = dottedPythonNameParts(kids[0], source);
+            if (!left) return null;
+            return [...left, source.slice(kids[2].from, kids[2].to)];
+        }
+    }
+    return null;
 }
 
 function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubValidationResult | null {
@@ -1220,13 +1651,16 @@ function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubV
     // In @lezer/python, Decorator holds either flat [VariableName, ('.', VariableName|PropertyName)*, optional ArgList]
     // or an Expression/MemberExpression/CallExpression child.
     let argList: SyntaxNode | null = null;
+    let nameParts: string[] = [];
     if (kids[0].name === 'VariableName') {
+        nameParts.push(source.slice(kids[0].from, kids[0].to));
         let idx = 1;
         while (
             idx + 1 < kids.length
             && kids[idx].name === '.'
             && (kids[idx + 1].name === 'VariableName' || kids[idx + 1].name === 'PropertyName')
         ) {
+            nameParts.push(source.slice(kids[idx + 1].from, kids[idx + 1].to));
             idx += 2;
         }
         if (idx === kids.length - 1 && kids[idx].name === 'ArgList') {
@@ -1240,7 +1674,7 @@ function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubV
             };
         }
     } else if (kids.length === 1 && isDottedPythonName(kids[0])) {
-        return null;
+        nameParts = dottedPythonNameParts(kids[0], source) ?? [];
     } else if (kids.length === 1 && kids[0].name === 'CallExpression') {
         const callKids = directNodeChildren(kids[0]).filter(c => c.name !== 'Comment');
         if (callKids.length !== 2 || !isDottedPythonName(callKids[0]) || callKids[1].name !== 'ArgList') {
@@ -1249,11 +1683,20 @@ function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubV
                 reason: `Stub decorator callee must be a dotted identifier with literal arguments (refused: "${snippet}").`,
             };
         }
+        nameParts = dottedPythonNameParts(callKids[0], source) ?? [];
         argList = callKids[1];
     } else {
         return {
             valid: false,
             reason: `Arbitrary expressions are refused in stub decorators (refused: "${snippet}").`,
+        };
+    }
+
+    const forbiddenRoot = nameParts.length > 0 && FORBIDDEN_DECORATOR_IDENTIFIERS.has(nameParts[0]) ? nameParts[0] : null;
+    if (forbiddenRoot) {
+        return {
+            valid: false,
+            reason: `Forbidden builtin/runtime identifier "${forbiddenRoot}" in decorator: "${snippet}".`,
         };
     }
 
@@ -1474,6 +1917,46 @@ export function validateStubBody(signature: string, bodyText: string): StubValid
     return validateStubSource(`${cleanSig}:\n${indentedBody}\n`, { expectedHeaderLength: cleanSig.length });
 }
 
+function tsDottedIdentifierParts(expr: ts.Expression): string[] | null {
+    const parts: string[] = [];
+    let cur = expr;
+    while (ts.isPropertyAccessExpression(cur)) {
+        parts.unshift(cur.name.text);
+        cur = cur.expression;
+    }
+    if (!ts.isIdentifier(cur)) return null;
+    parts.unshift(cur.text);
+    return parts;
+}
+
+function isDottedTsIdentifierExpr(expr: ts.Expression): boolean {
+    return tsDottedIdentifierParts(expr) !== null;
+}
+
+function validateTsClassDecorator(dec: ts.Decorator, sf: ts.SourceFile): string | null {
+    const expr = dec.expression;
+    const calleeParts = ts.isCallExpression(expr)
+        ? tsDottedIdentifierParts(expr.expression)
+        : tsDottedIdentifierParts(expr);
+    if (!calleeParts) {
+        return ts.isCallExpression(expr)
+            ? `Class frame decorator "${dec.getText(sf)}" must target a dotted identifier.`
+            : `Class frame decorator "${dec.getText(sf)}" must be a dotted identifier with pure literal arguments.`;
+    }
+    const forbiddenRoot = calleeParts.length > 0 && FORBIDDEN_DECORATOR_IDENTIFIERS.has(calleeParts[0]) ? calleeParts[0] : null;
+    if (forbiddenRoot) {
+        return `Forbidden builtin/runtime identifier "${forbiddenRoot}" in class frame decorator "${dec.getText(sf)}".`;
+    }
+    if (ts.isCallExpression(expr)) {
+        for (const arg of expr.arguments) {
+            if (ts.isSpreadElement(arg) || !isPureTsLiteralExpr(arg)) {
+                return `Class frame decorator arguments must be pure literal values (refused "${arg.getText(sf)}").`;
+            }
+        }
+    }
+    return null;
+}
+
 function isPureTsLiteralExpr(expr: ts.Expression): boolean {
     let cur = expr;
     while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
@@ -1541,50 +2024,76 @@ function validateTsStubParams(params: ts.NodeArray<ts.ParameterDeclaration>): St
     return null;
 }
 
-/** Validates that a TypeScript/JavaScript function stub body contains ONLY empty blocks or `throw new Error("...")`. */
+/** Validates that a TypeScript/JavaScript function or owned-method stub body contains ONLY empty blocks or `throw new Error("...")`. */
 export function validateTsStubSource(
     fullCode: string,
     extension = '.tsx',
-    options?: { minBodyStart?: number },
+    options?: { minBodyStart?: number; isMethod?: boolean },
 ): StubValidationResult {
-    const parsed = parseTsModule(fullCode, `<stub>${extension}`);
+    const parsed = options?.isMethod
+        ? parseTsMethodNode(fullCode, `<stub>${extension}`)
+        : parseTsModule(fullCode, `<stub>${extension}`);
     if (!parsed.valid) {
         return { valid: false, reason: parsed.diagnostics[0]?.message ?? 'Invalid TypeScript/JavaScript stub syntax.' };
     }
-    const sf = ts.createSourceFile(`<stub>${extension}`, fullCode, ts.ScriptTarget.Latest, true, scriptKindForPath(`<stub>${extension}`, fullCode));
+    const wrapperPrefix = options?.isMethod ? 'class __SlateMethodHolder__ {\n' : '';
+    const parseInput = options?.isMethod ? `${wrapperPrefix}${fullCode}\n}\n` : fullCode;
+    const sf = ts.createSourceFile(`<stub>${extension}`, parseInput, ts.ScriptTarget.Latest, true, scriptKindForPath(`<stub>${extension}`, parseInput));
     if (sf.statements.length !== 1) {
         return { valid: false, reason: 'Stub must contain exactly one top-level declaration.' };
     }
-    const stmt = sf.statements[0];
-    const stmtDecorators = ts.canHaveDecorators(stmt) ? ts.getDecorators(stmt) : undefined;
-    if (stmtDecorators && stmtDecorators.length > 0) {
-        return { valid: false, reason: 'Decorators are refused in atomic stubs.' };
-    }
     let bodyBlock: ts.Block | null = null;
     let params: ts.NodeArray<ts.ParameterDeclaration> | null = null;
-    if (ts.isFunctionDeclaration(stmt)) {
-        bodyBlock = stmt.body ?? null;
-        params = stmt.parameters;
-    } else if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length === 1) {
-        let init = stmt.declarationList.declarations[0].initializer;
-        while (init && (ts.isAsExpression(init) || ts.isSatisfiesExpression(init) || ts.isParenthesizedExpression(init))) {
-            init = init.expression;
+    if (options?.isMethod) {
+        const cls = sf.statements[0];
+        if (!ts.isClassDeclaration(cls) || cls.members.length !== 1) {
+            return { valid: false, reason: 'Method stub must contain exactly one class member declaration.' };
         }
-        if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
-            if (!ts.isBlock(init.body)) {
-                return {
-                    valid: false,
-                    reason: 'Expression-bodied arrow functions are refused in stubs; use a block stub `{ throw new Error("Not implemented"); }`.',
-                };
+        const member = cls.members[0];
+        const memberDecorators = ts.canHaveDecorators(member) ? ts.getDecorators(member) : undefined;
+        if (memberDecorators && memberDecorators.length > 0) {
+            return { valid: false, reason: 'Decorators are refused in atomic stubs.' };
+        }
+        if (
+            ts.isMethodDeclaration(member)
+            || ts.isConstructorDeclaration(member)
+            || ts.isGetAccessorDeclaration(member)
+            || ts.isSetAccessorDeclaration(member)
+        ) {
+            bodyBlock = member.body ?? null;
+            params = member.parameters;
+        }
+    } else {
+        const stmt = sf.statements[0];
+        const stmtDecorators = ts.canHaveDecorators(stmt) ? ts.getDecorators(stmt) : undefined;
+        if (stmtDecorators && stmtDecorators.length > 0) {
+            return { valid: false, reason: 'Decorators are refused in atomic stubs.' };
+        }
+        if (ts.isFunctionDeclaration(stmt)) {
+            bodyBlock = stmt.body ?? null;
+            params = stmt.parameters;
+        } else if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length === 1) {
+            let init = stmt.declarationList.declarations[0].initializer;
+            while (init && (ts.isAsExpression(init) || ts.isSatisfiesExpression(init) || ts.isParenthesizedExpression(init))) {
+                init = init.expression;
             }
-            bodyBlock = init.body;
-            params = init.parameters;
+            if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+                if (!ts.isBlock(init.body)) {
+                    return {
+                        valid: false,
+                        reason: 'Expression-bodied arrow functions are refused in stubs; use a block stub `{ throw new Error("Not implemented"); }`.',
+                    };
+                }
+                bodyBlock = init.body;
+                params = init.parameters;
+            }
         }
     }
     if (!bodyBlock || !params) {
         return { valid: false, reason: 'No function body block found in TypeScript/JavaScript stub.' };
     }
-    if (options?.minBodyStart !== undefined && bodyBlock.getStart(sf) < options.minBodyStart) {
+    const adjustedBodyStart = bodyBlock.getStart(sf) - wrapperPrefix.length;
+    if (options?.minBodyStart !== undefined && adjustedBodyStart < options.minBodyStart) {
         return { valid: false, reason: 'TypeScript/JavaScript signature contains unexpected body tokens.' };
     }
     const paramErr = validateTsStubParams(params);
@@ -1625,20 +2134,33 @@ export function validateTsStubSource(
 }
 
 /** Validates a TypeScript/JavaScript signature + stub body combination. */
-export function validateTsStubBody(signature: string, bodyText: string, extension = '.tsx'): StubValidationResult {
+export function validateTsStubBody(
+    signature: string,
+    bodyText: string,
+    extension = '.tsx',
+    options?: { isMethod?: boolean },
+): StubValidationResult {
     const cleanSig = signature.replace(/\r\n?/g, '\n').trim().replace(/[;{]\s*$/, '').trim();
     const trimmedBody = bodyText.replace(/\r\n?/g, '\n').trim();
     const block = trimmedBody.startsWith('{') && trimmedBody.endsWith('}')
         ? trimmedBody
         : `{\n${trimmedBody.split('\n').map(l => `    ${l}`).join('\n')}\n}`;
-    return validateTsStubSource(`${cleanSig} ${block}\n`, extension, { minBodyStart: cleanSig.length });
+    return validateTsStubSource(`${cleanSig} ${block}\n`, extension, {
+        minBodyStart: cleanSig.length,
+        isMethod: options?.isMethod,
+    });
 }
 
 /** Validates whether an existing node's code is an unimplemented atomic stub. */
-export function validateNodeStub(node: Pick<SlateNode, 'code' | 'language'>, defaultLanguage = 'python'): StubValidationResult {
+export function validateNodeStub(
+    node: Pick<SlateNode, 'code' | 'language' | 'classOwner'>,
+    defaultLanguage = 'python',
+): StubValidationResult {
     const canonical = tryNormalizeLanguage(node.language ?? defaultLanguage) ?? 'python';
     if (canonical === 'typescript' || canonical === 'javascript') {
-        return validateTsStubSource(codeText(node), canonical === 'javascript' ? '.jsx' : '.tsx');
+        return validateTsStubSource(codeText(node), canonical === 'javascript' ? '.jsx' : '.tsx', {
+            isMethod: Boolean(node.classOwner),
+        });
     }
     return validateStubSource(codeText(node), { allowDecorators: true });
 }

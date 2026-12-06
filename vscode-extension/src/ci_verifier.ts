@@ -9,7 +9,12 @@ import type { ParsedUnit, SlateFlow } from './harness_protocol';
 import { compileProjectForLanguage, tryNormalizeLanguage } from './language_adapter';
 import { parseModule } from './python_adapter';
 import { extractClassFrameMetadata, isMethodReceiverParam, parseConfig, parseNode, type SlateCiConfig, type SlateConfig, type SlateNode } from './slate_folder';
-import { parseTsModule } from './ts_adapter';
+import {
+    classifyTsDeclaration,
+    extractTsMethodModifiers,
+    parseTsMethodNode,
+    parseTsModule,
+} from './ts_adapter';
 
 export interface ResolvedCiConfig {
     srcRoots: string[];
@@ -227,7 +232,7 @@ export function validateNodeSchema(data: unknown, sourceLabel = '<node>'): Schem
     if (typeof record.contract === 'string' && record.contract.trim().length === 0) {
         errors.push(`${sourceLabel}: "contract" is required documentation and must be a non-empty string`);
     }
-    const isExemptLineLimit = record.kind === 'class' || record.kind === 'prelude' || record.kind === 'epilogue';
+    const isExemptLineLimit = record.kind === 'class' || record.kind === 'prelude' || record.kind === 'epilogue' || record.kind === 'type';
     if (!isExemptLineLimit && Array.isArray(record.code)) {
         const flatLines = record.code.flatMap(line => (typeof line === 'string' ? line.split(/\r?\n/) : [line]));
         if (flatLines.length > 60) {
@@ -279,9 +284,13 @@ export function validateNodeAst(
     const nodeName = typeof node.name === 'string' ? node.name : '';
     const tsLang = isTsLikeLanguage(node.language ?? defaultLanguage);
 
+    const tsDocPath = tsLang
+        ? relativePath.replace(/\.json$/, tsLang === 'javascript' ? '.js' : '.ts')
+        : relativePath;
+
     if (node.kind === 'prelude' || node.kind === 'epilogue') {
         const parsed = tsLang
-            ? parseTsModule(codeText, relativePath.replace(/\.json$/, tsLang === 'javascript' ? '.js' : '.ts'))
+            ? parseTsModule(codeText, tsDocPath)
             : parseModule(codeText, relativePath);
         if (!parsed.valid) {
             const label = tsLang ? 'TypeScript/JavaScript' : 'Python';
@@ -290,9 +299,28 @@ export function validateNodeAst(
         return { valid: errors.length === 0, errors, warnings, unit: null };
     }
 
+    if (node.kind === 'type') {
+        if (!tsLang || tsLang === 'javascript') {
+            errors.push(`${relativePath}: kind "type" is only supported for TypeScript interface or type alias nodes.`);
+            return { valid: false, errors, warnings, unit: null };
+        }
+        const parsedType = parseTsModule(codeText, tsDocPath, nodeName);
+        if (!parsedType.valid) {
+            errors.push(`${relativePath}: TypeScript syntax error in type declaration "${nodeName}": ${parsedType.diagnostics.map(d => d.message).join('; ')}`);
+            return { valid: false, errors, warnings, unit: null };
+        }
+        const topLevelType = parsedType.units.filter(u => u.parentId === null);
+        const declKind = classifyTsDeclaration(codeText, tsDocPath);
+        if (topLevelType.length !== 1 || topLevelType[0].name !== nodeName || (declKind !== 'interface' && declKind !== 'type')) {
+            errors.push(`${relativePath}: type node "${nodeName}" must contain a single TypeScript interface or type alias named "${nodeName}".`);
+            return { valid: false, errors, warnings, unit: null };
+        }
+        return { valid: true, errors, warnings, unit: topLevelType[0] };
+    }
+
     if (node.kind === 'class') {
         const parsedClass = tsLang
-            ? parseTsModule(codeText, relativePath.replace(/\.json$/, tsLang === 'javascript' ? '.js' : '.ts'), nodeName)
+            ? parseTsModule(codeText, tsDocPath, nodeName)
             : parseModule(codeText, relativePath, nodeName);
         if (!parsedClass.valid) {
             const label = tsLang ? 'TypeScript/JavaScript' : 'Python';
@@ -300,21 +328,23 @@ export function validateNodeAst(
             return { valid: false, errors, warnings, unit: null };
         }
         const topLevelClass = parsedClass.units.filter(u => u.parentId === null);
-        if (topLevelClass.length !== 1 || topLevelClass[0].name !== nodeName || topLevelClass[0].kind !== 'class') {
+        const isValidTsClass = !tsLang || classifyTsDeclaration(codeText, tsDocPath) === 'class';
+        if (topLevelClass.length !== 1 || topLevelClass[0].name !== nodeName || topLevelClass[0].kind !== 'class' || !isValidTsClass) {
             errors.push(`${relativePath}: class frame "${nodeName}" must contain exactly one class definition named "${nodeName}".`);
             return { valid: false, errors, warnings, unit: null };
         }
-        if (!tsLang) {
-            const classMeta = extractClassFrameMetadata(codeLines);
-            if (classMeta.hasMethods) {
-                errors.push(`${relativePath}: [CLASS_FRAME_METHOD] Class frame "${nodeName}" cannot embed methods; define methods as owned nodes instead.`);
-            }
+        const classMeta = extractClassFrameMetadata(codeLines, tsLang ?? 'python');
+        if (classMeta.hasMethods) {
+            errors.push(`${relativePath}: [CLASS_FRAME_METHOD] Class frame "${nodeName}" cannot embed methods; define methods as owned nodes instead.`);
         }
         return { valid: errors.length === 0, errors, warnings, unit: topLevelClass[0] };
     }
 
+    const isOwnedMethod = typeof node.classOwner === 'string' && node.classOwner.trim().length > 0;
     const parsed = tsLang
-        ? parseTsModule(codeText, relativePath.replace(/\.json$/, tsLang === 'javascript' ? '.js' : '.ts'), nodeName)
+        ? (isOwnedMethod
+            ? parseTsMethodNode(codeText, tsDocPath, nodeName)
+            : parseTsModule(codeText, tsDocPath, nodeName))
         : parseModule(codeText, relativePath, nodeName);
 
     if (!parsed.valid) {
@@ -330,7 +360,6 @@ export function validateNodeAst(
     }
 
     const definition = topLevel[0];
-    const isOwnedMethod = typeof node.classOwner === 'string' && node.classOwner.trim().length > 0;
     if (definition.kind !== 'function' && !(isOwnedMethod && definition.kind === 'method')) {
         errors.push(`${relativePath}: atomic unit "${nodeName}" must be a function, but is "${definition.kind}"`);
     }
@@ -353,7 +382,13 @@ export function validateNodeAst(
         });
     }
 
-    if (!definition.returnAnnotation || definition.returnAnnotation.trim().length === 0) {
+    const tsMethodMods = isOwnedMethod && tsLang ? extractTsMethodModifiers(codeText, tsDocPath) : null;
+    const exemptReturnType = Boolean(
+        tsLang
+        && isOwnedMethod
+        && (nodeName === 'constructor' || tsMethodMods?.isConstructor || tsMethodMods?.accessor === 'set'),
+    );
+    if (!exemptReturnType && (!definition.returnAnnotation || definition.returnAnnotation.trim().length === 0)) {
         errors.push(`${relativePath}: [STRICT_TYPING] Function "${nodeName}" is missing a return type annotation (-> ReturnType)`);
     }
 
@@ -560,11 +595,12 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
                     );
                 }
             } else if (unit.parentId === null && unit.kind === 'class') {
+                const isTsTypeDecl = Boolean(unit.signature?.startsWith('interface ') || unit.signature?.startsWith('type '));
                 if (!documentedUnits.has(unit.name)) {
                     errors.push(
-                        `[ROGUE_CLASS] Undocumented class "${unit.name}" found at ${relativePath}:${unit.ranges.name.start.line + 1}. Every defined class must originate from and map to a documented slate/nodes/ class frame unit.`,
+                        `[ROGUE_CLASS] Undocumented ${isTsTypeDecl ? 'type' : 'class'} "${unit.name}" found at ${relativePath}:${unit.ranges.name.start.line + 1}. Every defined ${isTsTypeDecl ? 'type/interface' : 'class'} must originate from and map to a documented slate/nodes/ unit.`,
                     );
-                } else {
+                } else if (!isTsTypeDecl) {
                     const frameMethods = classFrameMethods.get(unit.name);
                     if (frameMethods && !libraryUnits.has(unit.name)) {
                         for (const member of parsed.units) {
@@ -883,7 +919,7 @@ export function checkProjectTests(
         }
     }
     for (const [nodeId, node] of nodesById) {
-        if (node.kind === 'prelude' || node.kind === 'epilogue' || node.kind === 'class') continue;
+        if (node.kind === 'prelude' || node.kind === 'epilogue' || node.kind === 'class' || node.kind === 'type') continue;
         const ownerClassName = node.classOwner ? nodesById.get(node.classOwner)?.name : undefined;
         atomicNodes.push({ nodeId, node, ownerClassName });
     }
@@ -916,15 +952,16 @@ export function checkProjectTests(
         let mappedAny = false;
         for (const { nodeId, node, ownerClassName } of atomicNodes) {
             const namePattern = new RegExp(`\\b${escapeRegExp(node.name)}\\b`);
+            const isCtor = node.name === '__init__' || node.name === 'constructor';
             const initMatch = Boolean(
                 ownerClassName
-                && node.name === '__init__'
-                && new RegExp(`\\b${escapeRegExp(ownerClassName)}\\s*\\(`).test(testEntry.text),
+                && isCtor
+                && new RegExp(`\\b(?:new\\s+)?${escapeRegExp(ownerClassName)}(?:\\s*<[^>]*>)?\\s*\\(`).test(testEntry.text),
             );
             const methodOnClassMatch = Boolean(
                 ownerClassName
                 && new RegExp(`\\b${escapeRegExp(ownerClassName)}\\b`).test(testEntry.text)
-                && (node.name === '__init__' || namePattern.test(testEntry.text)),
+                && (isCtor || namePattern.test(testEntry.text)),
             );
             if (namePattern.test(testEntry.text) || initMatch || methodOnClassMatch) {
                 coveredByExternalTests.add(nodeId);
@@ -1036,7 +1073,7 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
             continue;
         }
         parsedNodeRecords.set(nodeId, data);
-        if (data.kind !== 'prelude' && data.kind !== 'epilogue' && data.kind !== 'class') {
+        if (data.kind !== 'prelude' && data.kind !== 'epilogue' && data.kind !== 'class' && data.kind !== 'type') {
             atomicNodesCount++;
         }
 

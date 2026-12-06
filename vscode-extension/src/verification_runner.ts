@@ -2,14 +2,24 @@ import { parser as pyParser } from '@lezer/python';
 import * as child_process from 'child_process';
 import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
+import { builtinModules } from 'module';
 import * as path from 'path';
 import * as ts from 'typescript';
+import { pathToFileURL } from 'url';
 import type { NodeVerificationResult, VerificationState } from './harness_protocol';
 import { normalizeCompileOutputPath, tryNormalizeLanguage } from './language_types';
 import type { SlateNode } from './slate_folder';
 import { codeText } from './slate_folder';
 import { identifierNames, parseModule, sourceHash, splitImport, topLevelBindings, type PythonImport } from './python_adapter';
-import { containsJsxSyntax, parseTsModule, scriptKindForPath, splitTsImport } from './ts_adapter';
+import {
+    assembleTsClassLines,
+    containsJsxSyntax,
+    extractTsMethodModifiers,
+    parseTsMethodNode,
+    parseTsModule,
+    scriptKindForPath,
+    splitTsImport,
+} from './ts_adapter';
 
 export type PythonValidateCallMode = 'strict' | 'lax' | 'off';
 
@@ -35,6 +45,7 @@ export function collectExpandedDependencies(
     const folderOf = (id: string) => (id.includes('/') ? id.slice(0, id.lastIndexOf('/')) : '');
     const methodsByOwner = new Map<string, string[]>();
     const preludesByFolder = new Map<string, string[]>();
+    const mergedTypesByFolderAndName = new Map<string, string[]>();
     for (const [candidateId, candidateNode] of allNodes) {
         if (candidateNode.classOwner) {
             let list = methodsByOwner.get(candidateNode.classOwner);
@@ -53,11 +64,23 @@ export function collectExpandedDependencies(
             }
             list.push(candidateId);
         }
+        if (candidateNode.kind === 'type') {
+            const key = `${folderOf(candidateId)}::${candidateNode.name}`;
+            let list = mergedTypesByFolderAndName.get(key);
+            if (!list) {
+                list = [];
+                mergedTypesByFolderAndName.set(key, list);
+            }
+            list.push(candidateId);
+        }
     }
     for (const list of methodsByOwner.values()) {
         list.sort();
     }
     for (const list of preludesByFolder.values()) {
+        list.sort();
+    }
+    for (const list of mergedTypesByFolderAndName.values()) {
         list.sort();
     }
 
@@ -75,7 +98,7 @@ export function collectExpandedDependencies(
             return;
         }
         visiting.add(depId);
-        for (const subId of [...depNode.context, ...depNode.uses]) {
+        for (const subId of [...(depNode.context ?? []), ...(depNode.uses ?? [])]) {
             visit(subId);
         }
         for (const preludeId of preludesByFolder.get(folderOf(depId)) ?? []) {
@@ -84,6 +107,13 @@ export function collectExpandedDependencies(
         if (depNode.kind === 'class') {
             for (const methodId of methodsByOwner.get(depId) ?? []) {
                 visit(methodId);
+            }
+            for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(depId)}::${depNode.name}`) ?? []) {
+                visit(mergedTypeId);
+            }
+        } else if (!depNode.kind && !depNode.classOwner) {
+            for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(depId)}::${depNode.name}`) ?? []) {
+                visit(mergedTypeId);
             }
         }
         if (depNode.classOwner) {
@@ -102,9 +132,19 @@ export function collectExpandedDependencies(
                 extraSeeds.push(methodId);
             }
         }
+        const rootOwnerNode = allNodes.get(rootNode.classOwner);
+        if (rootOwnerNode) {
+            for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(rootNode.classOwner)}::${rootOwnerNode.name}`) ?? []) {
+                extraSeeds.push(mergedTypeId);
+            }
+        }
+    } else if (!rootNode.kind) {
+        for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(rootId)}::${rootNode.name}`) ?? []) {
+            extraSeeds.push(mergedTypeId);
+        }
     }
 
-    for (const depId of [...rootNode.context, ...rootNode.uses, ...extraSeeds]) {
+    for (const depId of [...(rootNode.context ?? []), ...(rootNode.uses ?? []), ...extraSeeds]) {
         visit(depId);
     }
     return { dependencies, missingDeps: Array.from(missingSet).sort() };
@@ -606,19 +646,45 @@ function buildTsPositionalArgs(paramNames: readonly string[], rec: Record<string
     return args;
 }
 
-/** Formats structured cases into standalone TypeScript/JavaScript test() blocks. */
-export function formatCasesAsTs(node: SlateNode, cases: unknown[], language: 'typescript' | 'javascript' = 'typescript'): string[] {
+/** Formats structured cases into standalone TypeScript/JavaScript test() blocks (including owned class methods and constructors). */
+export function formatCasesAsTs(
+    node: SlateNode,
+    cases: unknown[],
+    language: 'typescript' | 'javascript' = 'typescript',
+    options?: { ownerClassName?: string; isStaticMethod?: boolean; isConstructor?: boolean },
+): string[] {
     if (!TS_IDENTIFIER.test(node.name)) {
         throw new Error(`Invalid TypeScript/JavaScript identifier for verification: "${node.name}".`);
+    }
+    if (options?.ownerClassName && !TS_IDENTIFIER.test(options.ownerClassName)) {
+        throw new Error(`Invalid TypeScript/JavaScript owner class identifier for verification: "${options.ownerClassName}".`);
     }
     const extHint = typeof node.extra?.extension === 'string'
         ? node.extra.extension
         : (language === 'javascript' ? '.js' : '.ts');
-    const parsed = parseTsModule(codeText(node), `<cases>${extHint}`, node.name);
+    const isMethod = Boolean(node.classOwner) || Boolean(options?.ownerClassName);
+    const parsed = isMethod
+        ? parseTsMethodNode(codeText(node), `<cases>${extHint}`, node.name)
+        : parseTsModule(codeText(node), `<cases>${extHint}`, node.name);
     const targetUnit = parsed.units.find(u => u.parentId === null && u.name === node.name);
-    const paramNames = (targetUnit?.params ?? []).filter(p => p.name !== 'this' && p.name !== 'self').map(p => p.name);
+    const methodMods = isMethod ? extractTsMethodModifiers(codeText(node), `<cases>${extHint}`) : null;
+    const isConstructor = options?.isConstructor ?? (Boolean(isMethod) && (node.name === 'constructor' || methodMods?.isConstructor === true));
+    const isStaticMethod = options?.isStaticMethod ?? Boolean(methodMods?.isStatic);
+    const accessorKind = isMethod ? (methodMods?.accessor ?? null) : null;
+    const paramNames = (targetUnit?.params ?? []).filter(p => p.name !== 'this').map(p => p.name);
+    const hasAwaitInCodeCase = cases.some(
+        c => c && typeof c === 'object' && typeof (c as { code?: unknown }).code === 'string' && /\bawait\b/.test((c as { code: string }).code),
+    );
     const isAsync = Boolean(targetUnit?.async)
-        || Boolean(targetUnit?.returnAnnotation && /^\s*Promise\s*</.test(targetUnit.returnAnnotation));
+        || Boolean(targetUnit?.returnAnnotation && /^\s*Promise\s*</.test(targetUnit.returnAnnotation))
+        || hasAwaitInCodeCase;
+
+    const formatInitArgList = (rawInit: unknown): string => {
+        if (rawInit === undefined) return '';
+        if (Array.isArray(rawInit)) return rawInit.map(v => JSON.stringify(v)).join(', ');
+        if (rawInit && typeof rawInit === 'object') return Object.values(rawInit as Record<string, unknown>).map(v => JSON.stringify(v)).join(', ');
+        return JSON.stringify(rawInit);
+    };
 
     const lines: string[] = [];
     lines.push(`test(${JSON.stringify(`structured cases for ${node.name}`)}, ${isAsync ? 'async ' : ''}() => {`);
@@ -661,31 +727,63 @@ export function formatCasesAsTs(node: SlateNode, cases: unknown[], language: 'ty
             : (typeof obj.expectedError === 'string' && obj.expectedError.trim() ? obj.expectedError.trim() : undefined);
         const inputs = obj.inputs ?? obj.input ?? obj.args ?? obj.params;
 
-        let callExpr: string | null = null;
+        let formattedArgs: string | null = null;
         if (Array.isArray(inputs)) {
-            callExpr = `${node.name}(${inputs.map(v => JSON.stringify(v)).join(', ')})`;
+            formattedArgs = inputs.map(v => JSON.stringify(v)).join(', ');
         } else if (inputs && typeof inputs === 'object') {
             const rec = inputs as Record<string, unknown>;
             const recKeys = Object.keys(rec);
             const posArgs = buildTsPositionalArgs(paramNames, rec, recKeys);
             if (posArgs) {
-                callExpr = `${node.name}(${posArgs.join(', ')})`;
+                formattedArgs = posArgs.join(', ');
             } else if (paramNames.length === 1) {
-                callExpr = `${node.name}(${JSON.stringify(rec)})`;
+                formattedArgs = JSON.stringify(rec);
             } else {
-                callExpr = `${node.name}(${Object.values(rec).map(v => JSON.stringify(v)).join(', ')})`;
+                formattedArgs = Object.values(rec).map(v => JSON.stringify(v)).join(', ');
             }
         } else if (inputs !== undefined) {
-            callExpr = `${node.name}(${JSON.stringify(inputs)})`;
+            formattedArgs = JSON.stringify(inputs);
         } else {
             const keys = Object.keys(obj).filter(k => !CASE_METADATA_KEYS.has(k));
             if (keys.length > 0) {
                 const posArgs = buildTsPositionalArgs(paramNames, obj, keys);
-                if (posArgs) {
-                    callExpr = `${node.name}(${posArgs.join(', ')})`;
+                formattedArgs = posArgs ? posArgs.join(', ') : keys.map(k => JSON.stringify(obj[k])).join(', ');
+            }
+        }
+
+        if (formattedArgs === null && accessorKind === 'get') {
+            formattedArgs = '';
+        }
+
+        let callExpr: string | null = null;
+        if (formattedArgs !== null) {
+            if (options?.ownerClassName) {
+                if (isConstructor) {
+                    callExpr = `new ${options.ownerClassName}(${formattedArgs})`;
+                } else if (accessorKind === 'get') {
+                    if (isStaticMethod) {
+                        callExpr = `${options.ownerClassName}.${node.name}`;
+                    } else {
+                        lines.push(`    const _inst_${index} = new ${options.ownerClassName}(${formatInitArgList(obj.init)});`);
+                        callExpr = `_inst_${index}.${node.name}`;
+                    }
+                } else if (accessorKind === 'set') {
+                    if (formattedArgs.trim().length > 0) {
+                        if (isStaticMethod) {
+                            callExpr = `(${options.ownerClassName}.${node.name} = ${formattedArgs})`;
+                        } else {
+                            lines.push(`    const _inst_${index} = new ${options.ownerClassName}(${formatInitArgList(obj.init)});`);
+                            callExpr = `(_inst_${index}.${node.name} = ${formattedArgs})`;
+                        }
+                    }
+                } else if (isStaticMethod) {
+                    callExpr = `${options.ownerClassName}.${node.name}(${formattedArgs})`;
                 } else {
-                    callExpr = `${node.name}(${keys.map(k => JSON.stringify(obj[k])).join(', ')})`;
+                    lines.push(`    const _inst_${index} = new ${options.ownerClassName}(${formatInitArgList(obj.init)});`);
+                    callExpr = `_inst_${index}.${node.name}(${formattedArgs})`;
                 }
+            } else {
+                callExpr = `${node.name}(${formattedArgs})`;
             }
         }
 
@@ -1568,6 +1666,7 @@ export interface VerificationOptions {
     language?: string;
     validateCall?: PythonValidateCallMode;
     configOutDir?: string;
+    moduleMocks?: Readonly<Record<string, string>>;
     executeCommand?: (cmd: string, args: string[], cwd: string, timeoutMs: number, signal?: AbortSignal) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>;
 }
 
@@ -2047,7 +2146,14 @@ export async function runNodeVerification(options: VerificationOptions): Promise
     };
 }
 
-const TS_HARNESS_SOURCE = `const { isDeepStrictEqual } = require('node:util');
+function buildTsHarnessSource(isEsm: boolean): string {
+    const header = isEsm
+        ? `import { pathToFileURL } from 'node:url';\nimport { isDeepStrictEqual } from 'node:util';`
+        : `const { isDeepStrictEqual } = require('node:util');`;
+    const loadEntry = isEsm
+        ? `await import(pathToFileURL(testEntry).href);`
+        : `require(testEntry);`;
+    return `${header}
 
 const __slateTests = [];
 function describe(_name, fn) { fn(); }
@@ -2068,6 +2174,8 @@ function makeMatchers(actual, negated) {
         toBeNull: () => check(actual === null, 'Expected null, received ' + JSON.stringify(actual)),
         toBeUndefined: () => check(actual === undefined, 'Expected undefined, received ' + JSON.stringify(actual)),
         toBeDefined: () => check(actual !== undefined, 'Expected defined value, received undefined'),
+        toBeNaN: () => check(typeof actual === 'number' && Number.isNaN(actual), 'Expected NaN, received ' + String(actual)),
+        toBeInstanceOf: (ctor) => check(typeof ctor === 'function' && actual instanceof ctor, 'Expected value to be instance of ' + (ctor && ctor.name ? ctor.name : String(ctor))),
         toContain: (item) => {
             const has = typeof actual === 'string'
                 ? actual.includes(String(item))
@@ -2118,7 +2226,7 @@ globalThis.__slateFragment = Symbol.for('slate.fragment');
     let passed = 0;
     let failed = 0;
     try {
-        require(testEntry);
+        ${loadEntry}
     } catch (err) {
         failed += 1;
         failures.push('module load: ' + (err && err.stack ? err.stack : String(err)));
@@ -2137,6 +2245,10 @@ globalThis.__slateFragment = Symbol.for('slate.fragment');
     process.exit(failed > 0 ? 1 : 0);
 })();
 `;
+}
+
+const TS_HARNESS_SOURCE = buildTsHarnessSource(false);
+const TS_ESM_HARNESS_SOURCE = buildTsHarnessSource(true);
 
 const TS_PRELUDE_DECLARATIONS = `
 declare function describe(name: string, fn: () => void): void;
@@ -2151,6 +2263,8 @@ interface SlateExpectMatchers {
     toBeNull(): void;
     toBeUndefined(): void;
     toBeDefined(): void;
+    toBeNaN(): void;
+    toBeInstanceOf(ctor: abstract new (...args: any[]) => unknown): void;
     toContain(item: unknown): void;
     toHaveLength(len: number): void;
     toBeGreaterThan(n: number): void;
@@ -2280,6 +2394,7 @@ function inspectTsModuleDeclarations(
     const seenValues = new Set<string>();
     const seenTypes = new Set<string>();
     const seenExportedVars = new Set<string>();
+    const seenNamedExportedVal = new Set<string>();
     const seenUnexportedVal = new Set<string>();
     const seenUnexportedType = new Set<string>();
 
@@ -2309,6 +2424,9 @@ function inspectTsModuleDeclarations(
             if ((kind === 'type' || kind === 'both') && !seenTypes.has(sym)) {
                 seenTypes.add(sym);
                 typeSymbols.push(sym);
+            }
+            if (isNamedExport && (kind === 'value' || kind === 'both')) {
+                seenNamedExportedVal.add(sym);
             }
             if (!isNamedExport) {
                 if (kind === 'type') {
@@ -2354,7 +2472,8 @@ function inspectTsModuleDeclarations(
         }
     }
 
-    return { allSymbols, valueSymbols, typeSymbols, exportedVariables, unexportedValues, unexportedTypes };
+    const finalUnexportedTypes = unexportedTypes.filter(sym => !seenNamedExportedVal.has(sym));
+    return { allSymbols, valueSymbols, typeSymbols, exportedVariables, unexportedValues, unexportedTypes: finalUnexportedTypes };
 }
 
 function collectTsReferencedNamespaces(
@@ -2704,8 +2823,8 @@ function runStrictTsTypecheck(
         strict: true,
         noEmit: true,
         target: ts.ScriptTarget.ES2022,
-        module: ts.ModuleKind.CommonJS,
-        moduleResolution: ts.ModuleResolutionKind.Node10,
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
         ...(useStandaloneJsx
             ? { jsx: ts.JsxEmit.React, jsxFactory: '__slateJsx', jsxFragmentFactory: '__slateFragment' }
             : { jsx: ts.JsxEmit.ReactJSX }),
@@ -2917,21 +3036,17 @@ function resolveRelativeWorkspaceFile(
     return null;
 }
 
-function rewriteRelativeModuleSpecifiers(
+function rewriteAnyModuleSpecifiers(
     source: string,
     fileName: string,
-    isInternal: (spec: string) => boolean,
-    resolveSpec: (spec: string) => string | null,
+    transformSpec: (spec: string) => string | null,
 ): string {
     const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, scriptKindForPath(fileName, source));
     const edits: Array<{ from: number; to: number; text: string }> = [];
 
     const considerLiteral = (lit: ts.StringLiteralLike): void => {
-        const spec = lit.text;
-        if (!spec.startsWith('./') && !spec.startsWith('../')) return;
-        if (isInternal(spec)) return;
-        const rewritten = resolveSpec(spec);
-        if (!rewritten || rewritten === spec) return;
+        const rewritten = transformSpec(lit.text);
+        if (!rewritten || rewritten === lit.text) return;
         edits.push({
             from: lit.getStart(sf),
             to: lit.getEnd(),
@@ -2968,6 +3083,243 @@ function rewriteRelativeModuleSpecifiers(
         out = out.slice(0, edit.from) + edit.text + out.slice(edit.to);
     }
     return out;
+}
+
+const NODE_BUILTIN_SET = new Set<string>([
+    ...builtinModules,
+    ...builtinModules.map(m => (m.startsWith('node:') ? m : `node:${m}`)),
+]);
+
+function collectExternalSpecifiers(sources: ReadonlyArray<{ fileName: string; code: string }>): string[] {
+    const specs = new Set<string>();
+    const addSpec = (raw: string): void => {
+        if (!raw || raw.startsWith('./') || raw.startsWith('../') || raw.startsWith('/')) return;
+        if (raw === 'vitest' || raw === '@jest/globals' || raw === 'node:test') return;
+        if (NODE_BUILTIN_SET.has(raw)) return;
+        specs.add(raw);
+    };
+    for (const entry of sources) {
+        const sf = ts.createSourceFile(entry.fileName, entry.code, ts.ScriptTarget.Latest, true, scriptKindForPath(entry.fileName, entry.code));
+        const visit = (astNode: ts.Node): void => {
+            if (ts.isImportDeclaration(astNode) && ts.isStringLiteralLike(astNode.moduleSpecifier)) {
+                addSpec(astNode.moduleSpecifier.text);
+            } else if (ts.isExportDeclaration(astNode) && astNode.moduleSpecifier && ts.isStringLiteralLike(astNode.moduleSpecifier)) {
+                addSpec(astNode.moduleSpecifier.text);
+            } else if (ts.isCallExpression(astNode) && astNode.arguments.length >= 1 && ts.isStringLiteralLike(astNode.arguments[0])) {
+                const isStaticRequire = ts.isIdentifier(astNode.expression) && astNode.expression.text === 'require' && astNode.arguments.length === 1;
+                const isDynamicImport = astNode.expression.kind === ts.SyntaxKind.ImportKeyword;
+                if (isStaticRequire || isDynamicImport) {
+                    addSpec(astNode.arguments[0].text);
+                }
+            }
+            ts.forEachChild(astNode, visit);
+        };
+        ts.forEachChild(sf, visit);
+    }
+    return [...specs];
+}
+
+function fileContainsEsmSyntax(filePath: string): boolean {
+    try {
+        const content = fs.readFileSync(filePath, 'utf8');
+        const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+        return sf.statements.some(stmt =>
+            ts.isImportDeclaration(stmt)
+            || ts.isExportDeclaration(stmt)
+            || ts.isExportAssignment(stmt)
+            || (ts.canHaveModifiers(stmt) && Boolean(ts.getModifiers(stmt)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))),
+        );
+    } catch {
+        return false;
+    }
+}
+
+function pickExportTarget(entry: unknown, preferImport: boolean): { target: string | null; importOnly: boolean } {
+    if (typeof entry === 'string') return { target: entry, importOnly: false };
+    if (Array.isArray(entry)) {
+        for (const item of entry) {
+            const res = pickExportTarget(item, preferImport);
+            if (res.target) return res;
+        }
+        return { target: null, importOnly: false };
+    }
+    if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        const hasRequire = Object.prototype.hasOwnProperty.call(rec, 'require');
+        const hasImport = Object.prototype.hasOwnProperty.call(rec, 'import');
+        const importOnly = hasImport && !hasRequire;
+        const order = preferImport
+            ? ['import', 'node', 'default', 'require']
+            : ['node', 'import', 'default', 'require'];
+        for (const key of order) {
+            if (Object.prototype.hasOwnProperty.call(rec, key)) {
+                const res = pickExportTarget(rec[key], preferImport);
+                if (res.target) {
+                    return { target: res.target, importOnly: importOnly || res.importOnly };
+                }
+            }
+        }
+    }
+    return { target: null, importOnly: false };
+}
+
+function resolveExportFieldTarget(
+    exportsField: unknown,
+    subpath: string,
+): { relTarget: string | null; importOnly: boolean } {
+    if (!exportsField) return { relTarget: null, importOnly: false };
+    const lookupKey = subpath ? `./${subpath}` : '.';
+    if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
+        if (lookupKey !== '.') return { relTarget: null, importOnly: false };
+        const picked = pickExportTarget(exportsField, true);
+        return { relTarget: picked.target, importOnly: picked.importOnly };
+    }
+    if (typeof exportsField === 'object') {
+        const rec = exportsField as Record<string, unknown>;
+        const keys = Object.keys(rec);
+        const isConditionMap = keys.some(k => !k.startsWith('.'));
+        if (isConditionMap) {
+            if (lookupKey !== '.') return { relTarget: null, importOnly: false };
+            const picked = pickExportTarget(rec, true);
+            return { relTarget: picked.target, importOnly: picked.importOnly };
+        }
+        if (Object.prototype.hasOwnProperty.call(rec, lookupKey)) {
+            const picked = pickExportTarget(rec[lookupKey], true);
+            return { relTarget: picked.target, importOnly: picked.importOnly };
+        }
+        for (const pattern of keys) {
+            const starIdx = pattern.indexOf('*');
+            if (starIdx < 0) continue;
+            const prefix = pattern.slice(0, starIdx);
+            const suffix = pattern.slice(starIdx + 1);
+            if (lookupKey.startsWith(prefix) && lookupKey.endsWith(suffix) && lookupKey.length >= prefix.length + suffix.length) {
+                const starMatch = lookupKey.slice(prefix.length, lookupKey.length - suffix.length);
+                const picked = pickExportTarget(rec[pattern], true);
+                if (picked.target) {
+                    return { relTarget: picked.target.replace(/\*/g, starMatch), importOnly: picked.importOnly };
+                }
+            }
+        }
+    }
+    return { relTarget: null, importOnly: false };
+}
+
+function detectAndResolveExternalEsm(
+    workspaceRoot: string,
+    specifiers: readonly string[],
+): { needsEsm: boolean; urlRewrites: Map<string, string> } {
+    let needsEsm = false;
+    const urlRewrites = new Map<string, string>();
+    if (specifiers.length === 0) return { needsEsm, urlRewrites };
+
+    const searchRoots: string[] = [];
+    let dir = path.resolve(workspaceRoot);
+    for (let i = 0; i < 8; i++) {
+        searchRoots.push(dir);
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+    }
+
+    const probeFile = (candidate: string): string | null => {
+        const attempts = candidate.endsWith('.js') || candidate.endsWith('.mjs') || candidate.endsWith('.cjs')
+            ? [candidate]
+            : [candidate, `${candidate}.mjs`, `${candidate}.js`, `${candidate}.cjs`, path.join(candidate, 'index.mjs'), path.join(candidate, 'index.js')];
+        for (const p of attempts) {
+            try {
+                if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+            } catch {
+                // Ignore stat errors
+            }
+        }
+        return null;
+    };
+
+    for (const spec of specifiers) {
+        const parts = spec.split('/');
+        const isScoped = spec.startsWith('@') && parts.length >= 2;
+        const pkgName = isScoped ? `${parts[0]}/${parts[1]}` : parts[0];
+        const subpath = isScoped ? parts.slice(2).join('/') : parts.slice(1).join('/');
+
+        for (const root of searchRoots) {
+            const pkgDir = path.join(root, 'node_modules', ...pkgName.split('/'));
+            if (!fs.existsSync(pkgDir)) continue;
+
+            let pkgJson: { type?: string; main?: string; module?: string; exports?: unknown } | null = null;
+            const pkgJsonPath = path.join(pkgDir, 'package.json');
+            if (fs.existsSync(pkgJsonPath)) {
+                try {
+                    pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+                } catch {
+                    pkgJson = null;
+                }
+            }
+
+            let resolvedFile: string | null = null;
+            let importOnly = false;
+            if (pkgJson?.exports) {
+                const exp = resolveExportFieldTarget(pkgJson.exports, subpath);
+                importOnly = exp.importOnly;
+                if (exp.relTarget) {
+                    resolvedFile = probeFile(path.resolve(pkgDir, exp.relTarget));
+                }
+            }
+            if (!resolvedFile) {
+                if (!subpath) {
+                    const entryCandidate = pkgJson?.module ?? pkgJson?.main ?? 'index.js';
+                    resolvedFile = probeFile(path.resolve(pkgDir, entryCandidate))
+                        ?? probeFile(path.join(pkgDir, 'index.mjs'))
+                        ?? probeFile(path.join(pkgDir, 'index.js'));
+                } else {
+                    resolvedFile = probeFile(path.resolve(pkgDir, subpath));
+                }
+            }
+            if (!resolvedFile) break;
+
+            const isEsmFile = resolvedFile.endsWith('.mjs')
+                || (!resolvedFile.endsWith('.cjs') && (pkgJson?.type === 'module' || importOnly || fileContainsEsmSyntax(resolvedFile)));
+            if (isEsmFile) {
+                needsEsm = true;
+                urlRewrites.set(spec, pathToFileURL(resolvedFile).href);
+            } else if (subpath && !resolvedFile.endsWith('.cjs') && !pkgJson?.exports) {
+                urlRewrites.set(spec, pathToFileURL(resolvedFile).href);
+            }
+            break;
+        }
+    }
+
+    return { needsEsm, urlRewrites };
+}
+
+function sortTsVerificationMethods(methods: ReadonlyArray<[string, SlateNode]>): Array<[string, SlateNode]> {
+    return [...methods].sort(([leftId, left], [rightId, right]) => {
+        const leftHasOrder = left.order !== undefined;
+        const rightHasOrder = right.order !== undefined;
+        if (leftHasOrder && rightHasOrder && left.order !== right.order) {
+            return left.order! - right.order!;
+        }
+        const leftIsCtor = left.name === 'constructor' || left.name === '__init__';
+        const rightIsCtor = right.name === 'constructor' || right.name === '__init__';
+        if (!leftHasOrder && !rightHasOrder) {
+            if (leftIsCtor && !rightIsCtor) return -1;
+            if (rightIsCtor && !leftIsCtor) return 1;
+        }
+        if (leftHasOrder !== rightHasOrder) return leftHasOrder ? -1 : 1;
+        return leftId.localeCompare(rightId);
+    });
+}
+
+function rewriteRelativeModuleSpecifiers(
+    source: string,
+    fileName: string,
+    isInternal: (spec: string) => boolean,
+    resolveSpec: (spec: string) => string | null,
+): string {
+    return rewriteAnyModuleSpecifiers(source, fileName, (spec) => {
+        if (!spec.startsWith('./') && !spec.startsWith('../')) return null;
+        if (isInternal(spec)) return null;
+        return resolveSpec(spec);
+    });
 }
 
 function classifyWsExtFile(filePath: string): { virtualExt: string; isDeclaration: boolean } {
@@ -3099,6 +3451,7 @@ async function runTsNodeVerification(
         signal,
         language,
         configOutDir: rawConfigOutDir,
+        moduleMocks,
     } = options;
 
     const currentHash = sourceHash(codeText(node));
@@ -3131,6 +3484,17 @@ async function runTsNodeVerification(
         };
     }
 
+    const ownerNode = node.classOwner ? dependencies?.get(node.classOwner) : undefined;
+    if (node.classOwner && !ownerNode) {
+        return {
+            nodeId,
+            state: 'failed',
+            timestamp: Date.now(),
+            sourceHash: currentHash,
+            diagnostics: [`Owned method "${nodeId || node.name}" requires owning class frame "${node.classOwner}" in verification dependencies.`],
+        };
+    }
+
     let configOutDir = rawConfigOutDir;
     if (configOutDir === undefined) {
         try {
@@ -3153,24 +3517,93 @@ async function runTsNodeVerification(
     fs.mkdirSync(buildDir, { recursive: true });
 
     try {
-        const depEntries = dependencies
-            ? Array.from(dependencies.entries()).filter(([, d]) => d.name !== node.name && d.code.length > 0)
+        const allDepEntries = dependencies
+            ? Array.from(dependencies.entries()).filter(([depId, d]) => depId !== nodeId && d !== node && d.code.length > 0)
             : [];
 
-        const extHint = typeof node.extra?.extension === 'string' ? node.extra.extension : undefined;
-        const combinedJsxSource = `${node.code.join('\n')}\n${node.check?.join('\n') ?? ''}`;
+        const depClassFrameIds = new Set<string>();
+        const depClassNameById = new Map<string, string>();
+        for (const [depId, dep] of allDepEntries) {
+            if (dep.kind === 'class' && dep !== ownerNode) {
+                depClassFrameIds.add(depId);
+                depClassNameById.set(depId, dep.name);
+            }
+        }
+
+        const siblingMethods: Array<[string, SlateNode]> = [];
+        const ownerMergedTypes: Array<[string, SlateNode]> = [];
+        const targetMergedTypes: Array<[string, SlateNode]> = [];
+        const methodsByClassDep = new Map<string, Array<[string, SlateNode]>>();
+        const mergedTypesByClassDep = new Map<string, Array<[string, SlateNode]>>();
+        const standaloneDepEntries: Array<[string, SlateNode]> = [];
+
+        for (const [depId, dep] of allDepEntries) {
+            if (ownerNode && dep === ownerNode) continue;
+            if (node.classOwner && dep.classOwner === node.classOwner) {
+                siblingMethods.push([depId, dep]);
+                continue;
+            }
+            if (ownerNode && dep.kind === 'type' && dep.name === ownerNode.name) {
+                ownerMergedTypes.push([depId, dep]);
+                continue;
+            }
+            if (!ownerNode && dep.kind === 'type' && dep.name === node.name) {
+                targetMergedTypes.push([depId, dep]);
+                continue;
+            }
+            if (dep.classOwner && depClassFrameIds.has(dep.classOwner)) {
+                const list = methodsByClassDep.get(dep.classOwner) ?? [];
+                list.push([depId, dep]);
+                methodsByClassDep.set(dep.classOwner, list);
+                continue;
+            }
+            if (dep.kind === 'type') {
+                let matchedClassId: string | null = null;
+                for (const [clsId, clsName] of depClassNameById) {
+                    if (clsName === dep.name) {
+                        matchedClassId = clsId;
+                        break;
+                    }
+                }
+                if (matchedClassId) {
+                    const list = mergedTypesByClassDep.get(matchedClassId) ?? [];
+                    list.push([depId, dep]);
+                    mergedTypesByClassDep.set(matchedClassId, list);
+                    continue;
+                }
+            }
+            standaloneDepEntries.push([depId, dep]);
+        }
+
+        const primaryExportName = ownerNode ? ownerNode.name : node.name;
+        const safeBase = primaryExportName;
+
+        const targetModuleExtraCode = [
+            ...(ownerNode ? ownerNode.code : []),
+            ...siblingMethods.flatMap(([, m]) => m.code),
+            ...ownerMergedTypes.flatMap(([, t]) => t.code),
+            ...targetMergedTypes.flatMap(([, t]) => t.code),
+        ].join('\n');
+        const extHint = typeof (ownerNode ?? node).extra?.extension === 'string'
+            ? String((ownerNode ?? node).extra.extension)
+            : typeof node.extra?.extension === 'string'
+                ? node.extra.extension
+                : undefined;
+        const combinedJsxSource = `${targetModuleExtraCode}\n${node.code.join('\n')}\n${node.check?.join('\n') ?? ''}`;
         const needsJsx = containsJsxSyntax(combinedJsxSource, extHint);
         const ext = language === 'javascript' ? (needsJsx ? '.jsx' : '.js') : (needsJsx ? '.tsx' : '.ts');
-        const safeBase = node.name;
 
-        // Prepare each dependency in its own isolated module so per-module imports never clash
+        // Prepare each standalone/class-assembled dependency in its own isolated module so per-module imports never clash
         interface DepModuleSpec {
             depId: string;
             dep: SlateNode;
+            rawCodeLines: string[];
+            rawImports: string[];
             moduleBase: string;
             ext: string;
             tsPath: string;
             cjsPath: string;
+            mjsPath: string;
             needsJsx: boolean;
             exportedSymbols: string[];
             exportedValues: Set<string>;
@@ -3178,25 +3611,50 @@ async function runTsNodeVerification(
             source: string;
         }
 
-        const depSpecsRaw = depEntries.map(([depId, dep], idx) => {
+        const depSpecsRaw = standaloneDepEntries.map(([depId, dep], idx) => {
             const depExtHint = typeof dep.extra?.extension === 'string' ? dep.extra.extension : undefined;
-            const depBodyText = dep.code.join('\n');
+            const depOwnedMethods = dep.kind === 'class' ? sortTsVerificationMethods(methodsByClassDep.get(depId) ?? []) : [];
+            const depMergedTypes = dep.kind === 'class' ? (mergedTypesByClassDep.get(depId) ?? []) : [];
+            const assembledLines: string[] = [];
+            for (const [, tNode] of depMergedTypes) {
+                assembledLines.push(...tNode.code);
+            }
+            if (dep.kind === 'class') {
+                assembledLines.push(
+                    ...assembleTsClassLines(
+                        dep.code,
+                        depOwnedMethods.map(([id, m]) => ({ id, labelPrefix: 'Owned', node: m })),
+                        { memberComments: true },
+                    ),
+                );
+            } else {
+                assembledLines.push(...dep.code);
+            }
+            const combinedDepImports = [
+                ...(dep.imports ?? []),
+                ...depOwnedMethods.flatMap(([, m]) => m.imports ?? []),
+                ...depMergedTypes.flatMap(([, t]) => t.imports ?? []),
+            ];
+            const depBodyText = assembledLines.join('\n');
             const depNeedsJsx = containsJsxSyntax(depBodyText, depExtHint);
             const depExt = language === 'javascript' ? (depNeedsJsx ? '.jsx' : '.js') : (depNeedsJsx ? '.tsx' : '.ts');
             const moduleBase = `__slate_dep_${idx}`;
             const decls = inspectTsModuleDeclarations(depBodyText, `${moduleBase}${depExt}`);
             const exportedSymbols = decls.allSymbols.length > 0
                 ? decls.allSymbols
-                : (!dep.kind ? [dep.name] : []);
-            const exportedValues = new Set<string>(decls.allSymbols.length > 0 ? decls.valueSymbols : (!dep.kind ? [dep.name] : []));
+                : (!dep.kind || dep.kind === 'class' ? [dep.name] : []);
+            const exportedValues = new Set<string>(decls.allSymbols.length > 0 ? decls.valueSymbols : (!dep.kind || dep.kind === 'class' ? [dep.name] : []));
             const exportedTypes = new Set<string>(decls.allSymbols.length > 0 ? decls.typeSymbols : []);
             return {
                 depId,
                 dep,
+                rawCodeLines: assembledLines,
+                rawImports: combinedDepImports,
                 moduleBase,
                 ext: depExt,
                 tsPath: path.join(buildDir, `${moduleBase}${depExt}`),
                 cjsPath: path.join(buildDir, `${moduleBase}.cjs`),
+                mjsPath: path.join(buildDir, `${moduleBase}.mjs`),
                 needsJsx: depNeedsJsx,
                 decls,
                 exportedSymbols,
@@ -3296,14 +3754,30 @@ async function runTsNodeVerification(
         };
 
         const availableSymbols = new Set<string>([
+            primaryExportName,
             node.name,
             ...depSpecsRaw.flatMap(d => (d.dep.kind ? d.exportedSymbols : [d.dep.name, ...d.exportedSymbols])),
         ]);
 
         const depModules: DepModuleSpec[] = depSpecsRaw.map((spec) => {
-            const { depId, dep, moduleBase, ext: depExt, tsPath, cjsPath, needsJsx: depNeedsJsx, decls, exportedSymbols, exportedValues, exportedTypes } = spec;
-            const depImports = dedupeNormalizedImports(stripInjectedImports(dep.imports ?? [], availableSymbols, false));
-            const depLines = stripInjectedImports(dep.code, availableSymbols, false);
+            const {
+                depId,
+                dep,
+                rawCodeLines,
+                rawImports,
+                moduleBase,
+                ext: depExt,
+                tsPath,
+                cjsPath,
+                mjsPath,
+                needsJsx: depNeedsJsx,
+                decls,
+                exportedSymbols,
+                exportedValues,
+                exportedTypes,
+            } = spec;
+            const depImports = dedupeNormalizedImports(stripInjectedImports(rawImports, availableSymbols, false));
+            const depLines = stripInjectedImports(rawCodeLines, availableSymbols, false);
             const depText = depLines.join('\n');
             const depRefs = collectTsReferencedNamespaces(depText, `dep_${dep.name}${depExt}`);
             const boundValuesInDep = new Set<string>([...depImports.bindings, ...decls.valueSymbols]);
@@ -3318,20 +3792,20 @@ async function runTsNodeVerification(
                 depParts,
             );
 
-            // Support mutual recursion (helper calling target function)
+            // Support mutual recursion (helper calling target function or owning class)
             if (
-                (depRefs.valueRefs.has(node.name) || depRefs.typeRefs.has(node.name))
-                && !boundValuesInDep.has(node.name)
-                && !boundTypesInDep.has(node.name)
+                (depRefs.valueRefs.has(primaryExportName) || depRefs.typeRefs.has(primaryExportName))
+                && !boundValuesInDep.has(primaryExportName)
+                && !boundTypesInDep.has(primaryExportName)
             ) {
-                depParts.push(`import { ${node.name} } from './${safeBase}_impl';`);
-                recordDepSymbol(node.name, boundValuesInDep, boundTypesInDep);
+                depParts.push(`import { ${primaryExportName} } from './${safeBase}_impl';`);
+                recordDepSymbol(primaryExportName, boundValuesInDep, boundTypesInDep);
             }
 
             depParts.push(...depLines);
             if (decls.unexportedValues.length > 0) {
                 depParts.push(`export { ${decls.unexportedValues.join(', ')} };`);
-            } else if (decls.allSymbols.length === 0 && !dep.kind) {
+            } else if (decls.allSymbols.length === 0 && (!dep.kind || dep.kind === 'class')) {
                 depParts.push(`export { ${dep.name} };`);
             }
             if (decls.unexportedTypes.length > 0) {
@@ -3341,10 +3815,13 @@ async function runTsNodeVerification(
             return {
                 depId,
                 dep,
+                rawCodeLines,
+                rawImports,
                 moduleBase,
                 ext: depExt,
                 tsPath,
                 cjsPath,
+                mjsPath,
                 needsJsx: depNeedsJsx,
                 exportedSymbols,
                 exportedValues,
@@ -3353,9 +3830,40 @@ async function runTsNodeVerification(
             };
         });
 
-        // Build target module with ONLY target's own imports + explicit imports from isolated dep modules
-        const targetImports = dedupeNormalizedImports(stripInjectedImports(node.imports ?? [], availableSymbols, false));
-        const targetLines = stripInjectedImports(node.code, availableSymbols, false);
+        // Build target module: assemble class frame + siblings + target method when node.classOwner is set,
+        // and inline any same-name declaration-merged `kind: 'type'` companion.
+        let assembledTargetCodeLines: string[];
+        let rawTargetImports: string[];
+        if (ownerNode) {
+            const sortedOwnerMethods = sortTsVerificationMethods(siblingMethods).map(([id, m]) => ({
+                id,
+                labelPrefix: 'Sibling',
+                node: m,
+            }));
+            sortedOwnerMethods.push({ id: nodeId, labelPrefix: 'Target', node });
+            assembledTargetCodeLines = [
+                ...ownerMergedTypes.flatMap(([, t]) => t.code),
+                ...assembleTsClassLines(ownerNode.code, sortedOwnerMethods, { memberComments: true }),
+            ];
+            rawTargetImports = [
+                ...(ownerNode.imports ?? []),
+                ...siblingMethods.flatMap(([, m]) => m.imports ?? []),
+                ...ownerMergedTypes.flatMap(([, t]) => t.imports ?? []),
+                ...(node.imports ?? []),
+            ];
+        } else {
+            assembledTargetCodeLines = [
+                ...targetMergedTypes.flatMap(([, t]) => t.code),
+                ...node.code,
+            ];
+            rawTargetImports = [
+                ...targetMergedTypes.flatMap(([, t]) => t.imports ?? []),
+                ...(node.imports ?? []),
+            ];
+        }
+
+        const targetImports = dedupeNormalizedImports(stripInjectedImports(rawTargetImports, availableSymbols, false));
+        const targetLines = stripInjectedImports(assembledTargetCodeLines, availableSymbols, false);
         const targetText = targetLines.join('\n');
         const targetRefs = collectTsReferencedNamespaces(targetText, `target${ext}`);
         const targetDecls = inspectTsModuleDeclarations(targetText, `target${ext}`);
@@ -3366,24 +3874,31 @@ async function runTsNodeVerification(
         emitAllDepImports(depModules, targetRefs, boundValuesInTarget, boundTypesInTarget, implParts);
         implParts.push(...targetLines);
 
-        if (targetDecls.unexportedValues.includes(node.name) || !targetDecls.allSymbols.includes(node.name)) {
-            implParts.push(`export { ${node.name} };`);
+        if (targetDecls.unexportedValues.includes(primaryExportName) || !targetDecls.allSymbols.includes(primaryExportName)) {
+            implParts.push(`export { ${primaryExportName} };`);
         }
         const implSource = implParts.join('\n') + '\n';
 
-        // Build test module importing target symbol (plus any dep symbols directly referenced in testBody)
+        // Build test module importing primaryExportName (plus any dep symbols directly referenced in testBody)
+        const targetMods = ownerNode
+            ? extractTsMethodModifiers(codeText(node), `${node.name}${ext}`)
+            : null;
         const testBodyLines: string[] = [];
         if (hasCheck && node.check) {
             testBodyLines.push(...stripInjectedImports(node.check, availableSymbols, true));
         }
         if (hasCases && node.cases) {
-            testBodyLines.push(...formatCasesAsTs(node, node.cases, language));
+            testBodyLines.push(...formatCasesAsTs(node, node.cases, language, {
+                ownerClassName: ownerNode?.name,
+                isStaticMethod: Boolean(targetMods?.isStatic),
+                isConstructor: Boolean(ownerNode && (node.name === 'constructor' || targetMods?.isConstructor)),
+            }));
         }
         const testBodyText = testBodyLines.join('\n');
         const testRefs = collectTsReferencedNamespaces(testBodyText, `test_${safeBase}${ext}`);
         const testDecls = inspectTsModuleDeclarations(testBodyText, `test_${safeBase}${ext}`);
-        const boundValuesInTest = new Set<string>([node.name, ...testDecls.valueSymbols]);
-        const boundTypesInTest = new Set<string>([node.name, ...testDecls.typeSymbols, ...testDecls.exportedVariables]);
+        const boundValuesInTest = new Set<string>([primaryExportName, ...testDecls.valueSymbols]);
+        const boundTypesInTest = new Set<string>([primaryExportName, ...testDecls.typeSymbols, ...testDecls.exportedVariables]);
         for (const line of testBodyLines) {
             if (/^\s*import\b/.test(line)) {
                 for (const item of splitTsImport(line)) {
@@ -3394,7 +3909,7 @@ async function runTsNodeVerification(
                 }
             }
         }
-        const testHeader: string[] = [`import { ${node.name} } from './${safeBase}_impl';`];
+        const testHeader: string[] = [`import { ${primaryExportName} } from './${safeBase}_impl';`];
         for (const line of targetImports.lines) {
             for (const item of splitTsImport(line)) {
                 if (item.module.startsWith('./') || item.module.startsWith('../')) continue;
@@ -3431,9 +3946,64 @@ async function runTsNodeVerification(
             testTsPath,
             testSource: rawTestSource,
         });
-        const finalImplSource = materialized.implSource;
-        const testSource = materialized.testSource;
+        let finalImplSource = materialized.implSource;
+        let testSource = materialized.testSource;
         const wsExtModules = materialized.wsExtModules;
+
+        // Materialize optional isolated module mocks (`options.moduleMocks` or `node.extra.verifyMocks`)
+        const rawMocks: Record<string, string> = {};
+        if (node.extra?.verifyMocks && typeof node.extra.verifyMocks === 'object' && !Array.isArray(node.extra.verifyMocks)) {
+            for (const [k, v] of Object.entries(node.extra.verifyMocks as Record<string, unknown>)) {
+                if (typeof v === 'string') rawMocks[k] = v;
+            }
+        }
+        if (moduleMocks) {
+            for (const [k, v] of Object.entries(moduleMocks)) {
+                if (typeof v === 'string') rawMocks[k] = v;
+            }
+        }
+        interface MockModuleSpec {
+            specifier: string;
+            moduleBase: string;
+            tsPath: string;
+            cjsPath: string;
+            mjsPath: string;
+            source: string;
+        }
+        const mockModules: MockModuleSpec[] = [];
+        const mockSpecToRootRel = new Map<string, string>();
+        const mockSpecToNestedRel = new Map<string, string>();
+        const mockSpecToSiblingRel = new Map<string, string>();
+        const mockEntries = Object.entries(rawMocks);
+        if (mockEntries.length > 0) {
+            const mocksDir = path.join(buildDir, '__mocks');
+            mockEntries.forEach(([spec, mockCode], idx) => {
+                const moduleBase = `mock_${idx}`;
+                const mockTsPath = path.join(mocksDir, `${moduleBase}.ts`);
+                const mockCjsPath = path.join(mocksDir, `${moduleBase}.cjs`);
+                const mockMjsPath = path.join(mocksDir, `${moduleBase}.mjs`);
+                assertPathInsideDir(buildDir, mockTsPath, 'mockTsPath');
+                mockModules.push({ specifier: spec, moduleBase, tsPath: mockTsPath, cjsPath: mockCjsPath, mjsPath: mockMjsPath, source: mockCode });
+                mockSpecToRootRel.set(spec, `./__mocks/${moduleBase}`);
+                mockSpecToNestedRel.set(spec, `../__mocks/${moduleBase}`);
+                mockSpecToSiblingRel.set(spec, `./${moduleBase}`);
+            });
+            for (const mockMod of mockModules) {
+                mockMod.source = rewriteAnyModuleSpecifiers(
+                    mockMod.source,
+                    mockMod.tsPath,
+                    s => (s !== mockMod.specifier ? (mockSpecToSiblingRel.get(s) ?? null) : null),
+                );
+            }
+            for (const depSpec of depModules) {
+                depSpec.source = rewriteAnyModuleSpecifiers(depSpec.source, depSpec.tsPath, s => mockSpecToRootRel.get(s) ?? null);
+            }
+            for (const extMod of wsExtModules) {
+                extMod.source = rewriteAnyModuleSpecifiers(extMod.source, extMod.tsPath, s => mockSpecToNestedRel.get(s) ?? null);
+            }
+            finalImplSource = rewriteAnyModuleSpecifiers(finalImplSource, implTsPath, s => mockSpecToRootRel.get(s) ?? null);
+            testSource = rewriteAnyModuleSpecifiers(testSource, testTsPath, s => mockSpecToRootRel.get(s) ?? null);
+        }
 
         const anyNeedsJsx = needsJsx || depModules.some(d => d.needsJsx) || wsExtModules.some(m => m.needsJsx);
         const useStandaloneJsx = anyNeedsJsx && !hasWorkspaceReactTypes(workspaceRoot);
@@ -3445,6 +4015,9 @@ async function runTsNodeVerification(
         if (language === 'typescript') {
             const virtualFiles = new Map<string, string>([[preludePath, preludeContent]]);
             const checkedFiles: string[] = [];
+            for (const mockMod of mockModules) {
+                virtualFiles.set(mockMod.tsPath, mockMod.source);
+            }
             for (const depSpec of depModules) {
                 virtualFiles.set(depSpec.tsPath, depSpec.source);
                 checkedFiles.push(depSpec.tsPath);
@@ -3471,10 +4044,20 @@ async function runTsNodeVerification(
             }
         }
 
+        const externalSpecs = collectExternalSpecifiers([
+            ...mockModules.map(m => ({ fileName: m.tsPath, code: m.source })),
+            ...depModules.map(d => ({ fileName: d.tsPath, code: d.source })),
+            ...wsExtModules.filter(w => !w.isDeclaration).map(w => ({ fileName: w.tsPath, code: w.source })),
+            { fileName: implTsPath, code: finalImplSource },
+            { fileName: testTsPath, code: testSource },
+        ]);
+        const { needsEsm, urlRewrites } = detectAndResolveExternalEsm(workspaceRoot, externalSpecs);
+
+        const runtimeExt = needsEsm ? '.mjs' : '.cjs';
         const transpileOpts: ts.TranspileOptions = {
             compilerOptions: {
                 target: ts.ScriptTarget.ES2022,
-                module: ts.ModuleKind.CommonJS,
+                module: needsEsm ? ts.ModuleKind.ESNext : ts.ModuleKind.CommonJS,
                 ...(useStandaloneJsx
                     ? { jsx: ts.JsxEmit.React, jsxFactory: '__slateJsx', jsxFragmentFactory: '__slateFragment' }
                     : { jsx: ts.JsxEmit.ReactJSX }),
@@ -3482,19 +4065,29 @@ async function runTsNodeVerification(
             },
             reportDiagnostics: true,
         };
+
+        const rewriteForRuntimeRoot = (src: string, fileName: string): string => {
+            if (!needsEsm) return src;
+            return rewriteAnyModuleSpecifiers(src, fileName, spec => urlRewrites.get(spec) ?? null);
+        };
         const depTranspiled = depModules.map(depSpec => ({
             spec: depSpec,
-            result: ts.transpileModule(depSpec.source, { ...transpileOpts, fileName: depSpec.tsPath }),
+            result: ts.transpileModule(rewriteForRuntimeRoot(depSpec.source, depSpec.tsPath), { ...transpileOpts, fileName: depSpec.tsPath }),
+        }));
+        const mockTranspiled = mockModules.map(mockMod => ({
+            mock: mockMod,
+            result: ts.transpileModule(rewriteForRuntimeRoot(mockMod.source, mockMod.tsPath), { ...transpileOpts, fileName: mockMod.tsPath }),
         }));
         const wsExtTranspiled = wsExtModules
             .filter(extMod => !extMod.isDeclaration)
             .map(extMod => ({
                 mod: extMod,
-                result: ts.transpileModule(extMod.source, { ...transpileOpts, fileName: extMod.tsPath }),
+                result: ts.transpileModule(rewriteForRuntimeRoot(extMod.source, extMod.tsPath), { ...transpileOpts, fileName: extMod.tsPath }),
             }));
-        const implTranspiled = ts.transpileModule(finalImplSource, { ...transpileOpts, fileName: implTsPath });
-        const testTranspiled = ts.transpileModule(testSource, { ...transpileOpts, fileName: testTsPath });
+        const implTranspiled = ts.transpileModule(rewriteForRuntimeRoot(finalImplSource, implTsPath), { ...transpileOpts, fileName: implTsPath });
+        const testTranspiled = ts.transpileModule(rewriteForRuntimeRoot(testSource, testTsPath), { ...transpileOpts, fileName: testTsPath });
         const syntaxErrors = [
+            ...mockTranspiled.flatMap(m => m.result.diagnostics ?? []),
             ...depTranspiled.flatMap(d => d.result.diagnostics ?? []),
             ...wsExtTranspiled.flatMap(w => w.result.diagnostics ?? []),
             ...(implTranspiled.diagnostics ?? []),
@@ -3515,45 +4108,95 @@ async function runTsNodeVerification(
         }
 
         const testBase = `${safeBase}_test`;
-        const implCjsPath = path.join(buildDir, `${safeBase}_impl.cjs`);
-        const testCjsPath = path.join(buildDir, `${testBase}.cjs`);
-        const harnessPath = path.join(buildDir, '__slate_harness.cjs');
-        assertPathInsideDir(buildDir, implCjsPath, 'implCjsPath');
-        assertPathInsideDir(buildDir, testCjsPath, 'testCjsPath');
+        const implRunPath = path.join(buildDir, `${safeBase}_impl${runtimeExt}`);
+        const testRunPath = path.join(buildDir, `${testBase}${runtimeExt}`);
+        const harnessPath = path.join(buildDir, `__slate_harness${runtimeExt}`);
+        assertPathInsideDir(buildDir, implRunPath, 'implRunPath');
+        assertPathInsideDir(buildDir, testRunPath, 'testRunPath');
 
         const escapedSafeBase = safeBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const wsExtModuleBases = new Set(wsExtModules.map(m => m.moduleBase));
-        const rewriteLocalRequires = (jsCode: string): string =>
-            jsCode.replace(
-                new RegExp(`require\\((['"])(\\.\\/(?:__slate_dep_\\d+|${escapedSafeBase}_impl|__ws_ext\\/ws_\\d+_[A-Za-z0-9_-]+))\\1\\)`, 'g'),
-                (full, quote: string, target: string) => {
-                    if (target.startsWith('./__ws_ext/')) {
-                        const base = target.slice('./__ws_ext/'.length);
-                        if (!wsExtModuleBases.has(base)) return full;
+        const mockModuleBases = new Set(mockModules.map(m => m.moduleBase));
+        const internalRootRe = new RegExp(`^\\.\\/(?:__slate_dep_\\d+|${escapedSafeBase}_impl|__ws_ext\\/ws_\\d+_[A-Za-z0-9_-]+|__mocks\\/mock_\\d+)$`);
+
+        const rewriteLocalRuntimeSpecs = (jsCode: string, fileLabel: string): string => {
+            if (needsEsm) {
+                return rewriteAnyModuleSpecifiers(jsCode, fileLabel, (spec) => {
+                    if (internalRootRe.test(spec)) {
+                        if (spec.startsWith('./__ws_ext/') && !wsExtModuleBases.has(spec.slice('./__ws_ext/'.length))) return null;
+                        if (spec.startsWith('./__mocks/') && !mockModuleBases.has(spec.slice('./__mocks/'.length))) return null;
+                        return `${spec}.mjs`;
                     }
+                    return null;
+                });
+            }
+            return jsCode.replace(
+                new RegExp(`require\\((['"])(\\.\\/(?:__slate_dep_\\d+|${escapedSafeBase}_impl|__ws_ext\\/ws_\\d+_[A-Za-z0-9_-]+|__mocks\\/mock_\\d+))\\1\\)`, 'g'),
+                (full, quote: string, target: string) => {
+                    if (target.startsWith('./__ws_ext/') && !wsExtModuleBases.has(target.slice('./__ws_ext/'.length))) return full;
+                    if (target.startsWith('./__mocks/') && !mockModuleBases.has(target.slice('./__mocks/'.length))) return full;
                     return `require(${quote}${target}.cjs${quote})`;
                 },
             );
-        const rewriteWsExtRequires = (jsCode: string): string =>
-            jsCode.replace(
+        };
+        const rewriteWsExtRuntimeSpecs = (jsCode: string, fileLabel: string): string => {
+            if (needsEsm) {
+                return rewriteAnyModuleSpecifiers(jsCode, fileLabel, (spec) => {
+                    const extMatch = spec.match(/^\.\/(ws_\d+_[A-Za-z0-9_-]+)$/);
+                    if (extMatch && wsExtModuleBases.has(extMatch[1])) return `./${extMatch[1]}.mjs`;
+                    const mockMatch = spec.match(/^\.\.\/__mocks\/(mock_\d+)$/);
+                    if (mockMatch && mockModuleBases.has(mockMatch[1])) return `../__mocks/${mockMatch[1]}.mjs`;
+                    return null;
+                });
+            }
+            let out = jsCode.replace(
                 /require\((['"])\.\/(ws_\d+_[A-Za-z0-9_-]+)\1\)/g,
                 (full, quote: string, base: string) => (wsExtModuleBases.has(base) ? `require(${quote}./${base}.cjs${quote})` : full),
             );
+            out = out.replace(
+                /require\((['"])\.\.\/__mocks\/(mock_\d+)\1\)/g,
+                (full, quote: string, base: string) => (mockModuleBases.has(base) ? `require(${quote}../__mocks/${base}.cjs${quote})` : full),
+            );
+            return out;
+        };
 
+        const rewriteMockRuntimeSpecs = (jsCode: string, fileLabel: string): string => {
+            if (needsEsm) {
+                return rewriteAnyModuleSpecifiers(jsCode, fileLabel, (spec) => {
+                    const mockMatch = spec.match(/^\.\/(mock_\d+)$/);
+                    if (mockMatch && mockModuleBases.has(mockMatch[1])) return `./${mockMatch[1]}.mjs`;
+                    return null;
+                });
+            }
+            return jsCode.replace(
+                /require\((['"])\.\/(mock_\d+)\1\)/g,
+                (full, quote: string, base: string) => (mockModuleBases.has(base) ? `require(${quote}./${base}.cjs${quote})` : full),
+            );
+        };
+
+        if (mockTranspiled.length > 0) {
+            fs.mkdirSync(path.join(buildDir, '__mocks'), { recursive: true });
+            for (const item of mockTranspiled) {
+                const outPath = needsEsm ? item.mock.mjsPath : item.mock.cjsPath;
+                fs.writeFileSync(outPath, rewriteMockRuntimeSpecs(item.result.outputText, item.mock.tsPath), 'utf8');
+            }
+        }
         if (wsExtTranspiled.length > 0) {
             fs.mkdirSync(path.join(buildDir, '__ws_ext'), { recursive: true });
             for (const item of wsExtTranspiled) {
-                fs.writeFileSync(item.mod.cjsPath, rewriteWsExtRequires(item.result.outputText), 'utf8');
+                const outPath = needsEsm ? path.join(buildDir, '__ws_ext', `${item.mod.moduleBase}.mjs`) : item.mod.cjsPath;
+                fs.writeFileSync(outPath, rewriteWsExtRuntimeSpecs(item.result.outputText, item.mod.tsPath), 'utf8');
             }
         }
         for (const item of depTranspiled) {
-            fs.writeFileSync(item.spec.cjsPath, rewriteLocalRequires(item.result.outputText), 'utf8');
+            const outPath = needsEsm ? item.spec.mjsPath : item.spec.cjsPath;
+            fs.writeFileSync(outPath, rewriteLocalRuntimeSpecs(item.result.outputText, item.spec.tsPath), 'utf8');
         }
-        fs.writeFileSync(implCjsPath, rewriteLocalRequires(implTranspiled.outputText), 'utf8');
-        fs.writeFileSync(testCjsPath, rewriteLocalRequires(testTranspiled.outputText), 'utf8');
-        fs.writeFileSync(harnessPath, TS_HARNESS_SOURCE, 'utf8');
+        fs.writeFileSync(implRunPath, rewriteLocalRuntimeSpecs(implTranspiled.outputText, implTsPath), 'utf8');
+        fs.writeFileSync(testRunPath, rewriteLocalRuntimeSpecs(testTranspiled.outputText, testTsPath), 'utf8');
+        fs.writeFileSync(harnessPath, needsEsm ? TS_ESM_HARNESS_SOURCE : TS_HARNESS_SOURCE, 'utf8');
 
-    const runRes = await executeCommand(process.execPath, [harnessPath, testCjsPath], buildDir, timeoutMs, signal);
+    const runRes = await executeCommand(process.execPath, [harnessPath, testRunPath], buildDir, timeoutMs, signal);
     if (signal?.aborted) {
         return { nodeId, state: 'failed', timestamp: Date.now(), sourceHash: currentHash, diagnostics: ['Verification was cancelled.'] };
     }

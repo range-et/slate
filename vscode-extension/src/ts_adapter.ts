@@ -179,6 +179,44 @@ function inferJsxReturnAnnotation(fn: ts.FunctionLikeDeclarationBase, sourceFile
     return null;
 }
 
+function extractMemberModifiers(
+    member: ts.Node,
+    fnLike: ts.FunctionLikeDeclarationBase,
+): {
+    accessibility: 'public' | 'private' | 'protected' | null;
+    isStatic: boolean;
+    isAsync: boolean;
+    isOverride: boolean;
+    accessor: 'get' | 'set' | null;
+} {
+    const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) ?? [] : [];
+    let accessibility: 'public' | 'private' | 'protected' | null = null;
+    let isStatic = false;
+    let isOverride = false;
+    for (const m of mods) {
+        if (m.kind === ts.SyntaxKind.PublicKeyword) accessibility = 'public';
+        else if (m.kind === ts.SyntaxKind.PrivateKeyword) accessibility = 'private';
+        else if (m.kind === ts.SyntaxKind.ProtectedKeyword) accessibility = 'protected';
+        else if (m.kind === ts.SyntaxKind.StaticKeyword) isStatic = true;
+        else if (m.kind === ts.SyntaxKind.OverrideKeyword) isOverride = true;
+    }
+    const isAsync = hasAsyncModifier(fnLike) || mods.some(m => m.kind === ts.SyntaxKind.AsyncKeyword);
+    const accessor = ts.isGetAccessorDeclaration(member)
+        ? 'get'
+        : ts.isSetAccessorDeclaration(member)
+            ? 'set'
+            : null;
+    return { accessibility, isStatic, isAsync, isOverride, accessor };
+}
+
+function formatTypeParametersSlice(
+    typeParameters: ts.NodeArray<ts.TypeParameterDeclaration> | undefined,
+    sourceFile: ts.SourceFile,
+): string {
+    if (!typeParameters || typeParameters.length === 0) return '';
+    return `<${typeParameters.map(tp => tp.getText(sourceFile).trim()).join(', ')}>`;
+}
+
 function parseTsDetailed(source: string, documentPath = '<memory>', nodeId?: string): ParsedTsDetails {
     const nodeName = nodeId?.split('/').pop();
     const starts = lineStarts(source);
@@ -223,14 +261,20 @@ function parseTsDetailed(source: string, documentPath = '<memory>', nodeId?: str
         parent: ParsedUnit | null,
         fnLike?: ts.FunctionLikeDeclarationBase,
         extraDecorators: string[] = [],
+        explicitName?: string,
     ): ParsedUnit => {
-        const name = nameNode.getText(sourceFile).trim();
+        const name = explicitName ?? nameNode.getText(sourceFile).trim();
         const qualifiedName = parent ? `${parent.qualifiedName}.${name}` : name;
-        const isNode = !parent && nodeName !== undefined && name === nodeName;
+        const isMergedTypeMatch = Boolean(
+            nodeName
+            && (ts.isInterfaceDeclaration(declNode) || ts.isTypeAliasDeclaration(declNode))
+            && nodeName.startsWith(name)
+            && /^__type(?:_\d+)?$/.test(nodeName.slice(name.length)),
+        );
+        const isNode = !parent && nodeName !== undefined && (name === nodeName || isMergedTypeMatch);
         const id = isNode ? nodeId! : stableTsId(documentPath, kind, qualifiedName);
 
         const wrapperFrom = wrapperNode.getStart(sourceFile);
-        const declFrom = declNode.getStart(sourceFile);
         const declTo = meaningfulEnd(source, wrapperNode.getEnd());
         const decorators = [
             ...extraDecorators,
@@ -257,11 +301,14 @@ function parseTsDetailed(source: string, documentPath = '<memory>', nodeId?: str
             const asynchronous = hasAsyncModifier(fnLike);
             const parameters = rawParameterSlice(fnLike, source, sourceFile);
             const params = extractUnitParams(fnLike.parameters, sourceFile);
-            const returnAnnotation = inferJsxReturnAnnotation(fnLike, sourceFile);
+            const isCtor = ts.isConstructorDeclaration(fnLike);
+            const isSetter = ts.isSetAccessorDeclaration(fnLike);
+            const returnAnnotation = (isCtor || isSetter) ? null : inferJsxReturnAnnotation(fnLike, sourceFile);
             const isExported = hasExportModifier(wrapperNode) || hasExportModifier(declNode);
             const isDefault = hasDefaultModifier(wrapperNode) || hasDefaultModifier(declNode);
             const exportPrefix = isExported ? (isDefault ? 'export default ' : 'export ') : '';
             const asyncPrefix = asynchronous ? 'async ' : '';
+            const typeParamsStr = formatTypeParametersSlice(fnLike.typeParameters, sourceFile);
             const retSuffix = returnAnnotation ? `: ${returnAnnotation}` : '';
 
             unit.async = asynchronous;
@@ -270,11 +317,21 @@ function parseTsDetailed(source: string, documentPath = '<memory>', nodeId?: str
             unit.returnAnnotation = returnAnnotation;
 
             if (ts.isArrowFunction(fnLike)) {
-                unit.signature = `${exportPrefix}const ${name} = ${asyncPrefix}(${parameters})${retSuffix} =>`;
-            } else if (ts.isMethodDeclaration(fnLike) || ts.isConstructorDeclaration(fnLike)) {
-                unit.signature = `${asyncPrefix}${name}(${parameters})${retSuffix}`;
+                unit.signature = `${exportPrefix}const ${name} = ${asyncPrefix}${typeParamsStr}(${parameters})${retSuffix} =>`;
+            } else if (
+                ts.isMethodDeclaration(fnLike)
+                || ts.isConstructorDeclaration(fnLike)
+                || ts.isGetAccessorDeclaration(fnLike)
+                || ts.isSetAccessorDeclaration(fnLike)
+            ) {
+                const modInfo = extractMemberModifiers(declNode, fnLike);
+                const accPrefix = modInfo.accessibility ? `${modInfo.accessibility} ` : '';
+                const staticPrefix = modInfo.isStatic ? 'static ' : '';
+                const overridePrefix = modInfo.isOverride ? 'override ' : '';
+                const accessorPrefix = modInfo.accessor ? `${modInfo.accessor} ` : '';
+                unit.signature = `${accPrefix}${staticPrefix}${overridePrefix}${asyncPrefix}${accessorPrefix}${name}${typeParamsStr}(${parameters})${retSuffix}`;
             } else {
-                unit.signature = `${exportPrefix}${asyncPrefix}function ${name}(${parameters})${retSuffix}`;
+                unit.signature = `${exportPrefix}${asyncPrefix}function ${name}${typeParamsStr}(${parameters})${retSuffix}`;
             }
         } else if (ts.isInterfaceDeclaration(declNode)) {
             unit.signature = `interface ${name}`;
@@ -304,40 +361,20 @@ function parseTsDetailed(source: string, documentPath = '<memory>', nodeId?: str
             const kind: ParsedUnit['kind'] = parent ? 'nested_class' : 'class';
             const unit = registerUnit(kind, node.name, node, node, parent);
             for (const member of node.members) {
-                if (ts.isMethodDeclaration(member) && member.name) {
+                if (
+                    (ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member))
+                    && member.name
+                ) {
                     const methodUnit = registerUnit('method', member.name, member, member, unit, member);
                     if (member.body) {
                         ts.forEachChild(member.body, child => visit(child, methodUnit));
                     }
                 } else if (ts.isConstructorDeclaration(member)) {
                     const ctorToken = member.getChildren(sourceFile).find(c => c.kind === ts.SyntaxKind.ConstructorKeyword) ?? member;
-                    const ctorUnit: ParsedUnit = {
-                        id: stableTsId(documentPath, 'method', `${unit.qualifiedName}.__init__`),
-                        identity: 'provisional',
-                        kind: 'method',
-                        name: '__init__',
-                        qualifiedName: `${unit.qualifiedName}.__init__`,
-                        parentId: unit.id,
-                        ranges: {
-                            name: rangeAt(starts, ctorToken.getStart(sourceFile), ctorToken.getEnd()),
-                            declaration: rangeAt(starts, member.getStart(sourceFile), meaningfulEnd(source, member.getEnd())),
-                        },
-                        annotation: null,
-                        decorators: extractDecorators(member, sourceFile),
-                        async: false,
-                        parameters: rawParameterSlice(member, source, sourceFile),
-                        params: [
-                            { name: 'self', annotation: null, default: null, kind: 'positional' },
-                            ...extractUnitParams(member.parameters, sourceFile),
-                        ],
-                        returnAnnotation: unit.name,
-                        signature: `constructor(${rawParameterSlice(member, source, sourceFile)})`,
-                    };
-                    units.push(ctorUnit);
-                    offsets.set(ctorUnit.id, {
-                        code: { from: member.getStart(sourceFile), to: meaningfulEnd(source, member.getEnd()) },
-                        wrapper: { from: member.getStart(sourceFile), to: meaningfulEnd(source, member.getEnd()) },
-                    });
+                    const ctorUnit = registerUnit('method', ctorToken, member, member, unit, member, [], 'constructor');
+                    if (member.body) {
+                        ts.forEachChild(member.body, child => visit(child, ctorUnit));
+                    }
                 }
             }
             return;
@@ -398,6 +435,379 @@ function parseTsDetailed(source: string, documentPath = '<memory>', nodeId?: str
 export function parseTsModule(source: string, documentPath = '<memory>', nodeId?: string): ParseModuleResult {
     const { sourceFile: _sf, offsets: _offsets, ...result } = parseTsDetailed(source, documentPath, nodeId);
     return result;
+}
+
+const TS_METHOD_HOLDER_NAME = '__SlateMethodHolder__';
+
+function shiftWrappedRange(range: SourceRange): SourceRange {
+    return {
+        start: { line: Math.max(0, range.start.line - 1), character: range.start.character },
+        end: { line: Math.max(0, range.end.line - 1), character: range.end.character },
+    };
+}
+
+export interface TsMethodModifiers {
+    valid: boolean;
+    name: string;
+    accessibility: 'public' | 'private' | 'protected' | null;
+    isStatic: boolean;
+    isAsync: boolean;
+    isOverride: boolean;
+    isConstructor: boolean;
+    accessor: 'get' | 'set' | null;
+}
+
+/**
+ * Extract modifiers (`public`/`private`/`protected`, `static`, `async`, `override`, `get`/`set`)
+ * from a standalone TypeScript/JavaScript class-member method source snippet.
+ */
+export function extractTsMethodModifiers(
+    source: string,
+    documentPath = '<method>.ts',
+): TsMethodModifiers {
+    const empty: TsMethodModifiers = {
+        valid: false,
+        name: '',
+        accessibility: null,
+        isStatic: false,
+        isAsync: false,
+        isOverride: false,
+        isConstructor: false,
+        accessor: null,
+    };
+    const wrapped = `class ${TS_METHOD_HOLDER_NAME} {\n${source}\n}\n`;
+    const sf = ts.createSourceFile(documentPath, wrapped, ts.ScriptTarget.Latest, true, scriptKindForPath(documentPath, wrapped));
+    if (getParseDiagnostics(sf).length > 0 || sf.statements.length !== 1) return empty;
+    const cls = sf.statements[0];
+    if (!ts.isClassDeclaration(cls) || cls.name?.text !== TS_METHOD_HOLDER_NAME || cls.members.length !== 1) {
+        return empty;
+    }
+    const member = cls.members[0];
+    if (ts.isConstructorDeclaration(member)) {
+        const mods = extractMemberModifiers(member, member);
+        return {
+            valid: true,
+            name: 'constructor',
+            accessibility: mods.accessibility,
+            isStatic: false,
+            isAsync: false,
+            isOverride: false,
+            isConstructor: true,
+            accessor: null,
+        };
+    }
+    if (
+        (ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member))
+        && member.name
+    ) {
+        const mods = extractMemberModifiers(member, member);
+        return {
+            valid: true,
+            name: member.name.getText(sf).trim(),
+            accessibility: mods.accessibility,
+            isStatic: mods.isStatic,
+            isAsync: mods.isAsync,
+            isOverride: mods.isOverride,
+            isConstructor: false,
+            accessor: mods.accessor,
+        };
+    }
+    return empty;
+}
+
+/**
+ * Parse a standalone TypeScript/JavaScript owned-method node (`constructor(...) { ... }`,
+ * `static async ...`, `private _foo(...)`, `get/set ...`) inside a synthetic class wrapper,
+ * promoting its member(s) to top-level `method` units with line coordinates adjusted back to `source`.
+ */
+export function parseTsMethodNode(
+    source: string,
+    documentPath = '<method>.ts',
+    nodeId?: string,
+): ParseModuleResult {
+    const wrapped = `class ${TS_METHOD_HOLDER_NAME} {\n${source}\n}\n`;
+    const detailed = parseTsDetailed(wrapped, documentPath);
+    if (!detailed.valid) {
+        return {
+            path: documentPath,
+            sourceHash: sourceHash(source),
+            valid: false,
+            units: [],
+            diagnostics: detailed.diagnostics.map(d => ({
+                ...d,
+                range: shiftWrappedRange(d.range),
+            })),
+        };
+    }
+
+    const sf = detailed.sourceFile;
+    if (
+        sf.statements.length !== 1
+        || !ts.isClassDeclaration(sf.statements[0])
+        || sf.statements[0].name?.text !== TS_METHOD_HOLDER_NAME
+    ) {
+        return {
+            path: documentPath,
+            sourceHash: sourceHash(source),
+            valid: false,
+            units: [],
+            diagnostics: [{
+                code: 'ts-syntax',
+                message: 'Owned method code must contain valid class member syntax without extra top-level statements.',
+                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+            }],
+        };
+    }
+
+    const cls = sf.statements[0];
+    const hasNonMethodMember = cls.members.some(m =>
+        !ts.isMethodDeclaration(m)
+        && !ts.isConstructorDeclaration(m)
+        && !ts.isGetAccessorDeclaration(m)
+        && !ts.isSetAccessorDeclaration(m));
+    if (hasNonMethodMember) {
+        return {
+            path: documentPath,
+            sourceHash: sourceHash(source),
+            valid: false,
+            units: [],
+            diagnostics: [{
+                code: 'ts-method-syntax',
+                message: 'Owned method code must contain only method, getter/setter, or constructor declarations.',
+                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+            }],
+        };
+    }
+
+    const implementedMembers = cls.members.filter(m =>
+        !ts.isMethodDeclaration(m) || Boolean(m.body));
+    if (implementedMembers.length !== 1) {
+        return {
+            path: documentPath,
+            sourceHash: sourceHash(source),
+            valid: false,
+            units: [],
+            diagnostics: [{
+                code: 'ts-method-count',
+                message: 'Owned method code must declare exactly one constructor, method, or accessor.',
+                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+            }],
+        };
+    }
+
+    const holderUnit = detailed.units.find(u => u.parentId === null && u.kind === 'class' && u.name === TS_METHOD_HOLDER_NAME);
+    if (!holderUnit) {
+        return {
+            path: documentPath,
+            sourceHash: sourceHash(source),
+            valid: false,
+            units: [],
+            diagnostics: [],
+        };
+    }
+
+    const nodeName = nodeId?.split('/').pop();
+    const directMethods = detailed.units.filter(u => u.parentId === holderUnit.id && u.kind === 'method');
+    const singleImplMember = implementedMembers[0];
+    const memberAccessor = ts.isGetAccessorDeclaration(singleImplMember)
+        ? 'get'
+        : ts.isSetAccessorDeclaration(singleImplMember)
+            ? 'set'
+            : null;
+    const remappedIds = new Map<string, string>();
+    const promotedUnits: ParsedUnit[] = [];
+
+    for (const unit of detailed.units) {
+        if (unit.id === holderUnit.id) continue;
+        if (unit.parentId === holderUnit.id && unit.kind === 'method') {
+            const accessorLeafMatch = memberAccessor !== null && nodeName === `${unit.name}__${memberAccessor}`;
+            const isNode = nodeName !== undefined && (unit.name === nodeName || accessorLeafMatch) && directMethods.length === 1;
+            const nextId = isNode ? nodeId! : stableTsId(documentPath, 'method', unit.name);
+            remappedIds.set(unit.id, nextId);
+            promotedUnits.push({
+                ...unit,
+                id: nextId,
+                identity: isNode ? 'durable' : 'provisional',
+                qualifiedName: unit.name,
+                parentId: null,
+                ranges: {
+                    name: shiftWrappedRange(unit.ranges.name),
+                    declaration: shiftWrappedRange(unit.ranges.declaration),
+                },
+            });
+        } else {
+            const mappedParentId = unit.parentId ? (remappedIds.get(unit.parentId) ?? unit.parentId) : null;
+            const prefix = `${TS_METHOD_HOLDER_NAME}.`;
+            const nextQName = unit.qualifiedName.startsWith(prefix)
+                ? unit.qualifiedName.slice(prefix.length)
+                : unit.qualifiedName;
+            promotedUnits.push({
+                ...unit,
+                parentId: mappedParentId,
+                qualifiedName: nextQName,
+                ranges: {
+                    name: shiftWrappedRange(unit.ranges.name),
+                    declaration: shiftWrappedRange(unit.ranges.declaration),
+                },
+            });
+        }
+    }
+
+    return {
+        path: documentPath,
+        sourceHash: sourceHash(source),
+        valid: true,
+        units: promotedUnits,
+        diagnostics: [],
+    };
+}
+
+/**
+ * Classify a single top-level TypeScript/JavaScript declaration (`class`, `interface`, `type`, `function`, `enum`, `other`).
+ */
+export function classifyTsDeclaration(
+    source: string,
+    documentPath = '<memory>.ts',
+): 'class' | 'interface' | 'type' | 'function' | 'enum' | 'other' {
+    const sf = ts.createSourceFile(documentPath, source, ts.ScriptTarget.Latest, true, scriptKindForPath(documentPath, source));
+    if (getParseDiagnostics(sf).length > 0) return 'other';
+    const stmts = sf.statements.filter(s => !ts.isEmptyStatement(s));
+    if (stmts.length !== 1) return 'other';
+    const stmt = stmts[0];
+    if (ts.isClassDeclaration(stmt)) return 'class';
+    if (ts.isInterfaceDeclaration(stmt)) return 'interface';
+    if (ts.isTypeAliasDeclaration(stmt)) return 'type';
+    if (ts.isFunctionDeclaration(stmt)) return 'function';
+    if (ts.isEnumDeclaration(stmt)) return 'enum';
+    if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length === 1) {
+        const init = stmt.declarationList.declarations[0].initializer;
+        if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+            return 'function';
+        }
+    }
+    return 'other';
+}
+
+/**
+ * Partition top-level bindings declared in a TS/JS source snippet into runtime value bindings
+ * vs type-namespace bindings (`interface`, `type`, `import type`, `class`/`enum` dual bindings).
+ */
+export function tsTopLevelBindingKinds(
+    source: string,
+    documentPath = '<memory>.ts',
+): { values: Set<string>; types: Set<string> } {
+    const values = new Set<string>();
+    const types = new Set<string>();
+    const sf = ts.createSourceFile(documentPath, source, ts.ScriptTarget.Latest, true, scriptKindForPath(documentPath, source));
+    const collectBindingName = (nameNode: ts.BindingName): void => {
+        if (ts.isIdentifier(nameNode)) {
+            values.add(nameNode.text);
+        } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+            for (const el of nameNode.elements) {
+                if (ts.isBindingElement(el)) collectBindingName(el.name);
+            }
+        }
+    };
+    for (const stmt of sf.statements) {
+        if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+                collectBindingName(decl.name);
+            }
+        } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+            values.add(stmt.name.text);
+        } else if ((ts.isClassDeclaration(stmt) || ts.isEnumDeclaration(stmt)) && stmt.name) {
+            values.add(stmt.name.text);
+            types.add(stmt.name.text);
+        } else if ((ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) && stmt.name) {
+            types.add(stmt.name.text);
+        } else if (ts.isImportDeclaration(stmt)) {
+            for (const item of splitTsImport(stmt.getText(sf))) {
+                if (!item.binding) continue;
+                types.add(item.binding);
+                if (!item.isTypeOnly) values.add(item.binding);
+            }
+        }
+    }
+    return { values, types };
+}
+
+/**
+ * Whether valid TS source contains exclusively `interface` and/or `type` alias declarations.
+ */
+export function isTsTypeOnlySource(source: string, documentPath = '<memory>.ts'): boolean {
+    const sf = ts.createSourceFile(documentPath, source, ts.ScriptTarget.Latest, true, scriptKindForPath(documentPath, source));
+    if (getParseDiagnostics(sf).length > 0) return false;
+    const stmts = sf.statements.filter(s => !ts.isEmptyStatement(s));
+    return stmts.length > 0 && stmts.every(s => ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s));
+}
+
+function commentLinesForTs(label: string, text: string): string[] {
+    return text.trim()
+        ? text.trim().split(/\r\n?|\n/).map((line, index) => `    // ${index === 0 ? `${label}: ` : '  '}${line}`)
+        : [];
+}
+
+/**
+ * Assemble a TypeScript/JavaScript `kind: 'class'` frame and its sorted `classOwner` method nodes
+ * into one cohesive `class Foo { ... }` source block using TypeScript AST class-brace spans.
+ */
+export function assembleTsClassLines(
+    frameCode: readonly string[],
+    methods: ReadonlyArray<{
+        id?: string;
+        labelPrefix?: string;
+        node: { name: string; intent?: string; contract?: string; code: readonly string[] };
+    }>,
+    options?: { includeSlateComments?: boolean; memberComments?: boolean },
+): string[] {
+    if (methods.length === 0) return [...frameCode];
+    const source = frameCode.join('\n');
+    const sf = ts.createSourceFile('<class-frame>.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const classDecl = sf.statements.find(s => ts.isClassDeclaration(s));
+    if (!classDecl) {
+        return [...frameCode];
+    }
+    const endPos = classDecl.getEnd();
+    const closeBraceIdx = source.lastIndexOf('}', endPos - 1);
+    const openBraceIdx = classDecl.members.pos > 0
+        ? source.lastIndexOf('{', classDecl.members.pos)
+        : source.indexOf('{', classDecl.getStart(sf));
+    if (closeBraceIdx < 0 || openBraceIdx < 0 || closeBraceIdx <= openBraceIdx) {
+        return [...frameCode];
+    }
+
+    const beforeOpen = source.slice(0, openBraceIdx + 1).trimEnd();
+    const insideBody = source.slice(openBraceIdx + 1, closeBraceIdx);
+    const afterClose = source.slice(closeBraceIdx + 1).trim();
+
+    const insideLines = insideBody.replace(/\r\n?/g, '\n').split('\n');
+    while (insideLines.length > 0 && insideLines[0].trim() === '') insideLines.shift();
+    while (insideLines.length > 0 && insideLines[insideLines.length - 1].trim() === '') insideLines.pop();
+
+    const out: string[] = [...beforeOpen.split('\n')];
+    if (insideLines.length > 0) {
+        out.push(...insideLines);
+    }
+
+    for (const item of methods) {
+        out.push('');
+        if (options?.includeSlateComments && item.id) {
+            out.push(`    // slate: nodes/${item.id}`);
+            if (item.node.intent) out.push(...commentLinesForTs('intent', item.node.intent));
+            if (item.node.contract) out.push(...commentLinesForTs('contract', item.node.contract));
+        } else if (options?.memberComments) {
+            out.push(`    // ${item.labelPrefix ?? 'Owned'} method: ${item.node.name}`);
+        }
+        const rawCodeLines = item.node.code.flatMap(l => l.replace(/\r\n?/g, '\n').split('\n'));
+        while (rawCodeLines.length > 0 && rawCodeLines[0].trim() === '') rawCodeLines.shift();
+        while (rawCodeLines.length > 0 && rawCodeLines[rawCodeLines.length - 1].trim() === '') rawCodeLines.pop();
+        for (const line of rawCodeLines) {
+            out.push(line.length > 0 ? `    ${line}` : '');
+        }
+    }
+
+    out.push(afterClose ? `}${afterClose}` : '}');
+    return out;
 }
 
 /**
@@ -590,10 +1000,17 @@ function unwrapTsExpression(expr: ts.Expression): ts.Expression {
     return cur;
 }
 
-/** Return names of nested functions, arrow/function variable bindings, or classes defined directly inside a function body (excluding methods inside local classes). */
-export function findNestedTsDefinitions(source: string, documentPath = '<memory>.tsx'): string[] {
+/** Return names of nested functions, arrow/function variable bindings, or classes defined directly inside a function or method body (excluding methods inside local classes). */
+export function findNestedTsDefinitions(
+    source: string,
+    documentPath = '<memory>.tsx',
+    options?: { asClassMember?: boolean },
+): string[] {
     const names: string[] = [];
-    const sf = ts.createSourceFile(documentPath, source, ts.ScriptTarget.Latest, true, scriptKindForPath(documentPath, source));
+    const parseSource = options?.asClassMember
+        ? `class ${TS_METHOD_HOLDER_NAME} {\n${source}\n}\n`
+        : source;
+    const sf = ts.createSourceFile(documentPath, parseSource, ts.ScriptTarget.Latest, true, scriptKindForPath(documentPath, parseSource));
 
     const visit = (node: ts.Node, scope: 'module' | 'function' | 'class'): void => {
         if (ts.isFunctionDeclaration(node)) {
@@ -799,7 +1216,12 @@ export function createTsStub(
     params: ReadonlyArray<UnitParam | { name: string; annotation?: string | null; default?: string | null; kind?: UnitParam['kind'] }>,
     returnType: string | null = 'void',
     kind: 'function' | 'arrow' | 'method' | 'class' | 'component' | 'operator' = 'function',
-    options?: CreateStubOptions & { language?: 'typescript' | 'javascript' },
+    options?: CreateStubOptions & {
+        language?: 'typescript' | 'javascript';
+        accessibility?: 'public' | 'private' | 'protected';
+        override?: boolean;
+        accessor?: 'get' | 'set';
+    },
 ): string {
     const isJs = options?.language === 'javascript';
     const exported = options?.exported !== false;
@@ -837,8 +1259,22 @@ export function createTsStub(
     }
 
     if (kind === 'method') {
+        const visPrefix = !isJs && (options?.accessibility ?? options?.visibility) && (options?.accessibility ?? options?.visibility) !== 'internal'
+            ? `${options?.accessibility ?? options?.visibility} `
+            : '';
+        if (name === 'constructor') {
+            return [
+                `${visPrefix}constructor(${formattedParams}) {`,
+                `    throw new Error("Not implemented: constructor");`,
+                `}`,
+            ].join('\n');
+        }
+        const staticPrefix = options?.static ? 'static ' : '';
+        const overridePrefix = !isJs && options?.override ? 'override ' : '';
+        const accessorPrefix = options?.accessor ? `${options.accessor} ` : '';
+        const methodRetSuffix = options?.accessor === 'set' ? '' : retSuffix;
         return [
-            `${asyncPrefix}${name}(${formattedParams})${retSuffix} {`,
+            `${visPrefix}${staticPrefix}${overridePrefix}${asyncPrefix}${accessorPrefix}${name}(${formattedParams})${methodRetSuffix} {`,
             `    throw new Error("Not implemented: ${name}");`,
             `}`,
         ].join('\n');
@@ -857,7 +1293,7 @@ export function createTsStub(
 export function checkTsNodeCode(
     code: string | readonly string[],
     expectedName: string,
-    options?: CheckNodeCodeOptions,
+    options?: CheckNodeCodeOptions & { isMethod?: boolean },
 ): Jpl60CheckResult {
     const rawLines = typeof code === 'string' ? codeLines(code) : [...code];
     const lines = rawLines.flatMap(line => line.split(/\r?\n/));
@@ -875,8 +1311,11 @@ export function checkTsNodeCode(
     }
 
     const source = `${lines.join('\n')}\n`;
-    const docPath = options?.language === 'javascript' ? `${expectedName}.jsx` : `${expectedName}.tsx`;
-    const parsed = parseTsModule(source, docPath, expectedName);
+    const isJsLang = options?.language === 'javascript' || options?.language === 'js' || options?.language === 'jsx';
+    const docPath = isJsLang ? `${expectedName}.jsx` : `${expectedName}.tsx`;
+    const parsed = options?.isMethod
+        ? parseTsMethodNode(source, docPath, expectedName)
+        : parseTsModule(source, docPath, expectedName);
     if (!parsed.valid) {
         for (const diag of parsed.diagnostics) {
             diagnostics.push({ code: diag.code, message: diag.message });
@@ -903,8 +1342,9 @@ export function checkTsNodeCode(
         });
     }
 
-    const strictTypes = options?.strictTypes ?? (options?.language !== 'javascript' && options?.language !== 'js' && options?.language !== 'jsx');
-    if (def && def.kind === 'function' && strictTypes) {
+    const strictTypes = options?.strictTypes ?? !isJsLang;
+    const isCallableKind = def && (def.kind === 'function' || (options?.isMethod && def.kind === 'method'));
+    if (isCallableKind && strictTypes) {
         for (const p of def.params ?? []) {
             if (!p.annotation || !p.annotation.trim()) {
                 diagnostics.push({
@@ -913,7 +1353,9 @@ export function checkTsNodeCode(
                 });
             }
         }
-        if (!def.returnAnnotation || !def.returnAnnotation.trim()) {
+        const modInfo = options?.isMethod ? extractTsMethodModifiers(source, docPath) : null;
+        const returnOptional = expectedName === 'constructor' || modInfo?.isConstructor || modInfo?.accessor === 'set';
+        if (!returnOptional && (!def.returnAnnotation || !def.returnAnnotation.trim())) {
             diagnostics.push({
                 code: 'jpl60-return-annotation',
                 message: `Function "${expectedName}" is missing an explicit return type annotation.`,

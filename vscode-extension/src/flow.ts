@@ -261,11 +261,17 @@ export interface Port {
     optional?: boolean;
 }
 
-/** A function's parameters, or a class's `__init__` parameters without `self`. */
+/** A function's parameters, or a class's constructor (`__init__`/`constructor`) parameters without `self`/`cls`. */
 export function unitSignature(unit: ParsedUnit, units: ParsedUnit[]): CallableSignature {
     if (unit.kind === 'class' || unit.kind === 'nested_class') {
-        const init = units.find(candidate => candidate.parentId === unit.id && candidate.name === '__init__');
-        return { name: unit.name, params: init?.params?.slice(1) ?? [], returns: unit.name };
+        const init = units.find(
+            candidate => candidate.parentId === unit.id && (candidate.name === '__init__' || candidate.name === 'constructor'),
+        );
+        const rawParams = init?.params ?? [];
+        const params = init?.name === '__init__' && (rawParams[0]?.name === 'self' || rawParams[0]?.name === 'cls')
+            ? rawParams.slice(1)
+            : rawParams.filter(p => p.name !== 'this');
+        return { name: unit.name, params, returns: unit.name };
     }
     return { name: unit.name, params: unit.params ?? [], returns: unit.returnAnnotation ?? null };
 }

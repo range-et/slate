@@ -75,8 +75,8 @@ export interface HarnessDocument extends ParseModuleResult {
     stale: boolean;
     /** The node's code text (unit ranges are relative to it). */
     source?: string;
-    /** Special node kind: `prelude`/`epilogue` module state or `class` frame container. */
-    nodeKind?: 'prelude' | 'epilogue' | 'class';
+    /** Special node kind: `prelude`/`epilogue` module state, `class` frame container, or `type` TS interface/type declaration. */
+    nodeKind?: 'prelude' | 'epilogue' | 'class' | 'type';
     /** Owning class frame node ID when this node represents an atomic class method. */
     classOwner?: string;
     /** Extracted class frame header, bases, decorators, and property fields when `nodeKind === 'class'`. */

@@ -321,7 +321,8 @@ describe('compileTypeScript scope-aware auto-imports (Issue #61 TS parity)', () 
         const result = compileTypeScript(nodes, { slate: 3, name: 'demo', language: 'typescript' });
         expect(result.diagnostics).toEqual([]);
         const appTsx = result.files.get('app.tsx')!;
-        expect(appTsx).toContain('import { SaveCfg, save, keyName } from "./shared";');
+        expect(appTsx).toContain('import type { SaveCfg } from "./shared";');
+        expect(appTsx).toContain('import { save, keyName } from "./shared";');
         expect(appTsx).toContain('import SaveBadge from "./ui";');
         expect(parseTsModule(appTsx, 'app.tsx').valid).toBe(true);
 
