@@ -20,11 +20,17 @@ import {
 } from '../language_types';
 import type { SlateConfig, SlateNode } from '../slate_folder';
 import {
+    assembleTsClassLines,
     checkTsNodeCode,
+    classifyTsDeclaration,
+    extractTsMethodModifiers,
+    isTsTypeOnlySource,
+    parseTsMethodNode,
     parseTsModule,
     scriptKindForPath,
     splitTsImport,
     tsIdentifierNames,
+    tsTopLevelBindingKinds,
     tsTopLevelBindings,
 } from '../ts_adapter';
 import { projectModuleName, type CompileDiagnostic, type CompileResult } from './python';
@@ -118,7 +124,7 @@ export function tsNodeSignature(node: SlateNode): CallableSignature | null {
     return unit ? unitSignature(unit, units) : null;
 }
 
-function ensureExportedDeclaration(lines: string[]): string[] {
+function ensureExportedDeclaration(lines: string[], defaultExport = false): string[] {
     if (lines.length === 0) return lines;
     const result = [...lines];
     for (let i = 0; i < result.length; i++) {
@@ -126,10 +132,15 @@ function ensureExportedDeclaration(lines: string[]): string[] {
         if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*') || trimmed.startsWith('@')) {
             continue;
         }
-        if (trimmed.startsWith('export ')) break;
-        if (/^(async\s+)?function\s+|^(const|let|var|class|interface|type|enum)\s+/.test(trimmed)) {
-            const indent = result[i].match(/^[ \t]*/)?.[0] ?? '';
-            result[i] = `${indent}export ${trimmed}`;
+        const indent = result[i].match(/^[ \t]*/)?.[0] ?? '';
+        if (trimmed.startsWith('export ')) {
+            if (defaultExport && !/^export\s+default\b/.test(trimmed)) {
+                result[i] = `${indent}export default ${trimmed.slice('export '.length).trimStart()}`;
+            }
+            break;
+        }
+        if (/^(?:async\s+)?function\s+|^(?:abstract\s+)?class\s+|^(?:const|let|var|interface|type|enum)\s+/.test(trimmed)) {
+            result[i] = `${indent}${defaultExport ? 'export default ' : 'export '}${trimmed}`;
         }
         break;
     }
@@ -166,12 +177,25 @@ function mergeTsImports(lines: string[]): string[] {
         }
     }
 
-    return orderedEntries.map(entry => {
-        if (entry.kind === 'raw') return entry.line;
+    const out: string[] = [];
+    for (const entry of orderedEntries) {
+        if (entry.kind === 'raw') {
+            out.push(entry.line);
+            continue;
+        }
         const group = namedByMod.get(entry.module)!;
         const modSpec = entry.isType ? entry.module.slice('type:'.length) : entry.module;
-        return `import ${entry.isType ? 'type ' : ''}{ ${group.specs.join(', ')} } from "${modSpec}";`;
-    });
+        let specs = group.specs;
+        if (entry.isType) {
+            const valGroup = namedByMod.get(modSpec);
+            if (valGroup) {
+                specs = specs.filter(s => !valGroup.specs.includes(s));
+            }
+        }
+        if (specs.length === 0) continue;
+        out.push(`import ${entry.isType ? 'type ' : ''}{ ${specs.join(', ')} } from "${modSpec}";`);
+    }
+    return out;
 }
 
 function relativeModuleSpecifier(fromFile: string, toFile: string): string {
@@ -350,14 +374,21 @@ function collectInferTypeNames(node: ts.Node, bound: Set<string>): void {
  * parameters, nested declarations, imports, property/JSX attribute names, and
  * lowercase intrinsic JSX tags.
  */
-export function tsFreeIdentifierNames(source: string, documentPath = '<memory>'): Set<string> {
+export function tsFreeIdentifierNames(
+    source: string,
+    documentPath = '<memory>',
+    options?: { asClassMember?: boolean },
+): Set<string> {
     const free = new Set<string>();
+    const parseSource = options?.asClassMember
+        ? `class __SlateMethodHolder__ {\n${source}\n}\n`
+        : source;
     const sf = ts.createSourceFile(
         documentPath,
-        source,
+        parseSource,
         ts.ScriptTarget.Latest,
         true,
-        scriptKindForPath(documentPath, source),
+        scriptKindForPath(documentPath, parseSource),
     );
 
     const isBound = (name: string, scopes: TsLexicalScope[], inType: boolean): boolean =>
@@ -1290,6 +1321,29 @@ function normalizeExistingFiles(
     return out;
 }
 
+function tsClassConstructorSignature(
+    classNode: SlateNode,
+    ownedMethods: ReadonlyArray<[string, SlateNode]>,
+): CallableSignature | null {
+    const ext = typeof classNode.extra?.extension === 'string' ? classNode.extra.extension : '.ts';
+    const ctorEntry = ownedMethods.find(([, method]) => method.name === 'constructor' || method.name === '__init__');
+    if (ctorEntry) {
+        const [, ctorNode] = ctorEntry;
+        const parsed = parseTsMethodNode(`${ctorNode.code.join('\n')}\n`, `<sig>${ext}`).units;
+        const ctorUnit = parsed.find(item => item.parentId === null && item.kind === 'method');
+        if (ctorUnit) {
+            const rawParams = ctorUnit.params ?? [];
+            const params = rawParams[0]?.name === 'self' || rawParams[0]?.name === 'cls'
+                ? rawParams.slice(1)
+                : rawParams;
+            return { name: classNode.name, params, returns: classNode.name };
+        }
+    }
+    const units = parseTsModule(`${classNode.code.join('\n')}\n`, `<sig>${ext}`).units;
+    const unit = units.find(item => item.parentId === null && item.name === classNode.name);
+    return unit ? unitSignature(unit, units) : null;
+}
+
 /**
  * Compile TypeScript and JavaScript `SlateNode` definitions and wired `SlateFlow` compositions into
  * `.ts`, `.tsx`, `.js`, and `.jsx` files with `// Generated by Slate — do not edit by hand.` headers.
@@ -1320,6 +1374,13 @@ export function compileTypeScript(
         const node = sourceNodes.get(clean);
         const flow = node ? undefined : flows.get(clean);
         if (flow) return { signature: flowSignature(flow), imports: [] };
+        if (node?.kind === 'class') {
+            const owned = [...sourceNodes]
+                .filter(([, candidate]) => candidate.classOwner === clean)
+                .map(([id, candidate]) => [id, candidate] as [string, SlateNode]);
+            const sig = tsClassConstructorSignature(node, owned);
+            return sig ? { signature: sig, imports: node.imports ?? [], isClass: true } : null;
+        }
         if (node) {
             const ext = typeof node.extra?.extension === 'string' ? node.extra.extension : '.tsx';
             const units = parseTsModule(`${node.code.join('\n')}\n`, `<sig>${ext}`).units;
@@ -1365,7 +1426,9 @@ export function compileTypeScript(
             : normLang === 'javascript'
               ? '.js'
               : '.ts';
-        const parsed = parseTsModule(`${node.code.join('\n')}\n`, `${nodeId}${ext}`, nodeId);
+        const parsed = node.classOwner
+            ? parseTsMethodNode(`${node.code.join('\n')}\n`, `${nodeId}${ext}`, nodeId)
+            : parseTsModule(`${node.code.join('\n')}\n`, `${nodeId}${ext}`, nodeId);
         if (!parsed.valid) {
             error(`${nodeId}: code is not valid TypeScript/JavaScript.`);
             continue;
@@ -1373,12 +1436,89 @@ export function compileTypeScript(
         valid.set(nodeId, node);
     }
 
+    const topLevelValid = new Map<string, SlateNode>();
+    const ownedMethodsByOwner = new Map<string, Array<[string, SlateNode]>>();
+    for (const [nodeId, node] of valid) {
+        if (!node.classOwner) {
+            topLevelValid.set(nodeId, node);
+            continue;
+        }
+        const ownerNode = valid.get(node.classOwner);
+        if (!ownerNode || ownerNode.kind !== 'class') {
+            error(`${nodeId}: classOwner "${node.classOwner}" does not exist or is not a class frame.`);
+            continue;
+        }
+        const ext = typeof node.extra?.extension === 'string'
+            ? node.extra.extension
+            : normLangForExt(node, config);
+        const parsedMethod = parseTsMethodNode(`${node.code.join('\n')}\n`, `${nodeId}${ext}`, nodeId);
+        const topMethodUnits = parsedMethod.units.filter(u => u.parentId === null);
+        if (topMethodUnits.length !== 1 || topMethodUnits[0].kind !== 'method' || topMethodUnits[0].name !== node.name) {
+            error(`${nodeId}: owned method must define a single method named "${node.name}".`);
+            continue;
+        }
+        const list = ownedMethodsByOwner.get(node.classOwner) ?? [];
+        list.push([nodeId, node]);
+        ownedMethodsByOwner.set(node.classOwner, list);
+    }
+
+    function normLangForExt(node: SlateNode, cfg: SlateConfig): string {
+        try {
+            return normalizeLanguage(node.language ?? cfg.language) === 'javascript' ? '.js' : '.ts';
+        } catch {
+            return '.ts';
+        }
+    }
+
+    const rootModule = projectModuleName(config.name);
+    for (const [ownerId, methodList] of ownedMethodsByOwner) {
+        methodList.sort(([leftId, left], [rightId, right]) => {
+            const leftHasOrder = left.order !== undefined;
+            const rightHasOrder = right.order !== undefined;
+            if (leftHasOrder && rightHasOrder && left.order !== right.order) {
+                return left.order! - right.order!;
+            }
+            const leftIsCtor = left.name === 'constructor' || left.name === '__init__';
+            const rightIsCtor = right.name === 'constructor' || right.name === '__init__';
+            if (!leftHasOrder && !rightHasOrder) {
+                if (leftIsCtor && !rightIsCtor) return -1;
+                if (rightIsCtor && !leftIsCtor) return 1;
+            }
+            if (leftHasOrder !== rightHasOrder) return leftHasOrder ? -1 : 1;
+            return leftId.localeCompare(rightId);
+        });
+
+        const ownerNode = valid.get(ownerId)!;
+        const ownerExt = typeof ownerNode.extra?.extension === 'string' ? ownerNode.extra.extension : '.ts';
+        const ownerFolder = folderOf(ownerId);
+        const ownerFile = typeof ownerNode.extra?.modulePath === 'string' && ownerNode.extra.modulePath.trim()
+            ? ownerNode.extra.modulePath.trim()
+            : (ownerFolder ? `${ownerFolder}${ownerExt}` : `${rootModule}${ownerExt}`);
+
+        const seenNames = new Map<string, { id: string; accessor: 'get' | 'set' | null }>();
+        for (const [methodId, methodNode] of methodList) {
+            const mods = extractTsMethodModifiers(`${methodNode.code.join('\n')}\n`, `${methodId}${ownerExt}`);
+            const prev = seenNames.get(methodNode.name);
+            const isAccessorPair = Boolean(
+                prev
+                && ((prev.accessor === 'get' && mods.accessor === 'set')
+                    || (prev.accessor === 'set' && mods.accessor === 'get')),
+            );
+            if (prev && !isAccessorPair) {
+                error(`${ownerFile}: duplicate method "${methodNode.name}" on class ${ownerNode.name} (${prev.id} vs ${methodId}).`);
+            } else if (!prev) {
+                seenNames.set(methodNode.name, { id: methodId, accessor: mods.accessor });
+            }
+        }
+    }
+
     if (options?.checkJpl60) {
         for (const [nodeId, node] of valid) {
-            if (node.kind) continue;
+            if (node.kind === 'prelude' || node.kind === 'epilogue' || node.kind === 'class' || node.kind === 'type') continue;
             const jpl = checkTsNodeCode(node.code, node.name, {
                 language: node.language ?? config.language,
                 contract: node.contract,
+                isMethod: Boolean(node.classOwner),
             });
             for (const diag of jpl.diagnostics) {
                 diagnostics.push({ severity: 'warning', message: `${nodeId}: ${diag.message}` });
@@ -1386,8 +1526,7 @@ export function compileTypeScript(
         }
     }
 
-    const folders = [...new Set([...valid.keys()].map(folderOf))].sort();
-    const rootModule = projectModuleName(config.name);
+    const folders = [...new Set([...topLevelValid.keys()].map(folderOf))].sort();
     if (folders.includes('') && folders.includes(rootModule)) {
         error(`Folder ${rootModule}/ collides with the module for root-level nodes.`);
     }
@@ -1395,12 +1534,12 @@ export function compileTypeScript(
 
     const folderPathMap = new Map<string, string>();
     for (const folder of folders) {
-        const implicitMembers = [...valid].filter(
+        const implicitMembers = [...topLevelValid].filter(
             ([nodeId, n]) => folderOf(nodeId) === folder && !(typeof n.extra?.modulePath === 'string' && n.extra.modulePath.trim()),
         );
         const membersForExt = implicitMembers.length > 0
             ? implicitMembers
-            : [...valid].filter(([nodeId]) => folderOf(nodeId) === folder);
+            : [...topLevelValid].filter(([nodeId]) => folderOf(nodeId) === folder);
 
         const explicitExt = membersForExt
             .map(([, n]) => (typeof n.extra?.extension === 'string' ? n.extra.extension : null))
@@ -1432,7 +1571,7 @@ export function compileTypeScript(
     const fileForNode = new Map<string, string>();
     const sourceFoldersByFile = new Map<string, Set<string>>();
 
-    for (const [nodeId, node] of valid) {
+    for (const [nodeId, node] of topLevelValid) {
         const folder = folderOf(nodeId);
         const rawOutPath = typeof node.extra?.modulePath === 'string' && node.extra.modulePath.trim()
             ? node.extra.modulePath.trim()
@@ -1454,12 +1593,18 @@ export function compileTypeScript(
     const modulePath = (folder: string) => folderPathMap.get(folder) ?? `${folder || rootModule}.ts`;
 
     const preludeNames = new Map<string, Set<string>>();
+    const preludeBindingKinds = new Map<string, { values: Set<string>; types: Set<string> }>();
     const definitions = new Map<string, string[]>();
-    for (const [nodeId, node] of valid) {
+    const nodeIsTypeOnly = new Map<string, boolean>();
+    for (const [nodeId, node] of topLevelValid) {
+        const nodeFile = fileForNode.get(nodeId) ?? modulePath(folderOf(nodeId));
+        const codeStr = node.code.join('\n');
         if (node.kind === 'prelude') {
-            preludeNames.set(nodeId, tsTopLevelBindings(node.code.join('\n'), fileForNode.get(nodeId) ?? modulePath(folderOf(nodeId))));
-        } else if (!node.kind) {
+            preludeNames.set(nodeId, tsTopLevelBindings(codeStr, nodeFile));
+            preludeBindingKinds.set(nodeId, tsTopLevelBindingKinds(codeStr, nodeFile));
+        } else if (!node.kind || node.kind === 'class' || node.kind === 'type') {
             definitions.set(node.name, [...(definitions.get(node.name) ?? []), nodeId]);
+            nodeIsTypeOnly.set(nodeId, node.kind === 'type' || isTsTypeOnlySource(codeStr, nodeFile));
         }
     }
 
@@ -1491,95 +1636,164 @@ export function compileTypeScript(
         for (const [nodeId, node] of members) {
             if (node.kind === 'prelude') {
                 preludeNames.get(nodeId)!.forEach(name => localNames.add(name));
-            } else if (!node.kind) {
+            } else if (!node.kind || node.kind === 'class' || node.kind === 'type') {
                 localNames.add(node.name);
             }
         }
 
         const external: string[] = [];
         const crossModule: string[] = [];
-        const origins = new Map<string, string>();
-        const bind = (name: string, origin: string, nodeId: string) => {
-            const previous = origins.get(name);
-            if (previous && previous !== origin) {
-                error(`${outFilePath}: name collision on "${name}" (${previous} vs ${origin}, in ${nodeId}).`);
-            } else {
-                origins.set(name, origin);
+        const valueOrigins = new Map<string, string>();
+        const typeOrigins = new Map<string, string>();
+        const bind = (
+            name: string,
+            origin: string,
+            nodeId: string,
+            ns: 'value' | 'type' | 'both',
+            allowInterfaceMerge = false,
+        ) => {
+            if (ns === 'value' || ns === 'both') {
+                const prevVal = valueOrigins.get(name);
+                if (prevVal && prevVal !== origin) {
+                    error(`${outFilePath}: name collision on "${name}" (${prevVal} vs ${origin}, in ${nodeId}).`);
+                } else {
+                    valueOrigins.set(name, origin);
+                }
+            }
+            if (ns === 'type' || ns === 'both') {
+                const prevType = typeOrigins.get(name);
+                if (prevType && prevType !== origin && !allowInterfaceMerge) {
+                    error(`${outFilePath}: name collision on "${name}" (${prevType} vs ${origin}, in ${nodeId}).`);
+                } else if (!prevType) {
+                    typeOrigins.set(name, origin);
+                }
             }
         };
 
         for (const [nodeId, node] of members) {
-            if (!node.kind) bind(node.name, `node ${nodeId}`, nodeId);
-        }
-
-        for (const [nodeId, node] of members) {
-            const names = tsFreeIdentifierNames(node.code.join('\n'), outFilePath);
-            const own = new Set<string>();
-            for (const line of node.imports) {
-                const parsed = splitTsImport(line);
-                if (!parsed.length) {
-                    error(`${nodeId}: "${line}" is not a valid TypeScript/JavaScript import.`);
-                }
-                for (const item of parsed) {
-                    external.push(item.line);
-                    if (!item.binding) continue;
-                    own.add(item.binding);
-                    bind(item.binding, `"${item.line}"`, nodeId);
-                }
-            }
-
-            const importFrom = (targetNodeId: string, name: string) => {
-                const targetFile = fileForNode.get(targetNodeId);
-                if (!targetFile || targetFile === outFilePath) return;
-                const relSpec = relativeModuleSpecifier(outFilePath, targetFile);
-                const targetNode = valid.get(targetNodeId);
-                const line = targetNode && isDefaultExportNode(targetNode)
-                    ? `import ${name} from "${relSpec}";`
-                    : `import { ${name} } from "${relSpec}";`;
-                crossModule.push(line);
-                own.add(name);
-                bind(name, `"${line}"`, nodeId);
-                moduleEdges.set(outFilePath, (moduleEdges.get(outFilePath) ?? new Set()).add(targetFile));
-            };
-
-            for (const target of node.uses) {
-                if (target.startsWith('lib:')) {
-                    const externalLib = tsLibraryImport(target, outFilePath, config.compile?.outDir);
-                    if (externalLib) {
-                        if (!library.has(target)) {
-                            error(`${nodeId} uses ${target}, which is not in the library.`);
+            if (node.kind === 'prelude') {
+                const kinds = preludeBindingKinds.get(nodeId);
+                if (kinds) {
+                    for (const v of kinds.values) {
+                        bind(v, `prelude ${nodeId}`, nodeId, kinds.types.has(v) ? 'both' : 'value');
+                    }
+                    for (const t of kinds.types) {
+                        if (!kinds.values.has(t)) {
+                            bind(t, `prelude ${nodeId}`, nodeId, 'type', true);
                         }
-                        const item = splitTsImport(externalLib)[0];
-                        if (item?.binding && names.has(item.binding)) {
-                            crossModule.push(externalLib);
-                            own.add(item.binding);
-                            bind(item.binding, `"${externalLib}"`, nodeId);
-                        }
-                        continue;
                     }
                 }
-                const used = valid.get(target);
-                if (!used) {
-                    error(`${nodeId} uses ${target}, which ${nodes.has(target) ? 'did not compile' : 'does not exist'}.`);
-                    continue;
-                }
-                if (fileForNode.get(target) === outFilePath) continue;
-                if (used.kind === 'prelude') {
-                    [...preludeNames.get(target)!]
-                        .filter(name => names.has(name))
-                        .forEach(name => importFrom(target, name));
-                } else if (!used.kind && names.has(used.name)) {
-                    importFrom(target, used.name);
+            } else if (!node.kind) {
+                const isTypeOnly = nodeIsTypeOnly.get(nodeId) === true;
+                const isIface = isTypeOnly && classifyTsDeclaration(node.code.join('\n'), outFilePath) === 'interface';
+                bind(node.name, `node ${nodeId}`, nodeId, isTypeOnly ? 'type' : 'value', isIface);
+            } else if (node.kind === 'class') {
+                bind(node.name, `node ${nodeId}`, nodeId, 'both', true);
+            } else if (node.kind === 'type') {
+                const isIface = classifyTsDeclaration(node.code.join('\n'), outFilePath) === 'interface';
+                bind(node.name, `node ${nodeId}`, nodeId, 'type', isIface);
+            }
+        }
+
+        for (const [memberId, memberNode] of members) {
+            const unitsToResolve: Array<[string, SlateNode, string | null]> = [
+                [memberId, memberNode, memberNode.kind === 'class' ? memberNode.name : null],
+            ];
+            if (memberNode.kind === 'class') {
+                for (const [methodId, methodNode] of ownedMethodsByOwner.get(memberId) ?? []) {
+                    unitsToResolve.push([methodId, methodNode, memberNode.name]);
                 }
             }
+            for (const [nodeId, node, owningClassName] of unitsToResolve) {
+                const names = tsFreeIdentifierNames(node.code.join('\n'), outFilePath, {
+                    asClassMember: Boolean(node.classOwner),
+                });
+                const own = new Set<string>();
+                for (const line of node.imports) {
+                    const parsed = splitTsImport(line);
+                    if (!parsed.length) {
+                        error(`${nodeId}: "${line}" is not a valid TypeScript/JavaScript import.`);
+                    }
+                    for (const item of parsed) {
+                        external.push(item.line);
+                        if (!item.binding) continue;
+                        own.add(item.binding);
+                        bind(item.binding, `"${item.line}"`, nodeId, item.isTypeOnly ? 'type' : 'both');
+                    }
+                }
 
-            for (const name of names) {
-                if (name === node.name || own.has(name) || localNames.has(name)) continue;
-                const candidates = (definitions.get(name) ?? []).filter(candidate => fileForNode.get(candidate) !== outFilePath);
-                if (candidates.length === 1) {
-                    importFrom(candidates[0], name);
-                } else if (candidates.length > 1) {
-                    error(`${nodeId}: "${name}" matches ${candidates.join(', ')}; add the intended one to "uses".`);
+                const importFrom = (targetNodeId: string, name: string, forceTypeOnly?: boolean) => {
+                    const targetFile = fileForNode.get(targetNodeId);
+                    if (!targetFile || targetFile === outFilePath) return;
+                    const relSpec = relativeModuleSpecifier(outFilePath, targetFile);
+                    const targetNode = valid.get(targetNodeId);
+                    const isType = forceTypeOnly ?? (nodeIsTypeOnly.get(targetNodeId) === true);
+                    const typePrefix = isType ? 'type ' : '';
+                    const line = targetNode && isDefaultExportNode(targetNode)
+                        ? `import ${typePrefix}${name} from "${relSpec}";`
+                        : `import ${typePrefix}{ ${name} } from "${relSpec}";`;
+                    crossModule.push(line);
+                    own.add(name);
+                    bind(name, `"${line}"`, nodeId, isType ? 'type' : 'both');
+                    moduleEdges.set(outFilePath, (moduleEdges.get(outFilePath) ?? new Set()).add(targetFile));
+                };
+
+                for (const target of node.uses) {
+                    if (target.startsWith('lib:')) {
+                        const externalLib = tsLibraryImport(target, outFilePath, config.compile?.outDir);
+                        if (externalLib) {
+                            if (!library.has(target)) {
+                                error(`${nodeId} uses ${target}, which is not in the library.`);
+                            }
+                            const item = splitTsImport(externalLib)[0];
+                            if (item?.binding && names.has(item.binding)) {
+                                crossModule.push(externalLib);
+                                own.add(item.binding);
+                                bind(item.binding, `"${externalLib}"`, nodeId, item.isTypeOnly ? 'type' : 'both');
+                            }
+                            continue;
+                        }
+                    }
+                    const rawUsed = valid.get(target);
+                    if (!rawUsed) {
+                        error(`${nodeId} uses ${target}, which ${nodes.has(target) ? 'did not compile' : 'does not exist'}.`);
+                        continue;
+                    }
+                    const resolvedTargetId = rawUsed.classOwner ? rawUsed.classOwner : target;
+                    const used = rawUsed.classOwner ? valid.get(rawUsed.classOwner) : rawUsed;
+                    if (!used || fileForNode.get(resolvedTargetId) === outFilePath) continue;
+                    if (used.kind === 'prelude') {
+                        const pKinds = preludeBindingKinds.get(resolvedTargetId);
+                        [...preludeNames.get(resolvedTargetId)!]
+                            .filter(name => names.has(name))
+                            .forEach(name => {
+                                const isTypeBinding = Boolean(pKinds && pKinds.types.has(name) && !pKinds.values.has(name));
+                                importFrom(resolvedTargetId, name, isTypeBinding);
+                            });
+                    } else if ((!used.kind || used.kind === 'class' || used.kind === 'type') && names.has(used.name)) {
+                        importFrom(resolvedTargetId, used.name);
+                    }
+                }
+
+                for (const name of names) {
+                    if (name === node.name || name === owningClassName || own.has(name) || localNames.has(name)) continue;
+                    const rawCandidates = (definitions.get(name) ?? []).filter(candidate => fileForNode.get(candidate) !== outFilePath);
+                    // Collapse declaration-merged siblings in the same target file, preferring the runtime value/class node.
+                    const byTargetFile = new Map<string, string>();
+                    for (const candidate of rawCandidates) {
+                        const tf = fileForNode.get(candidate);
+                        if (!tf) continue;
+                        const prev = byTargetFile.get(tf);
+                        if (!prev || (nodeIsTypeOnly.get(prev) === true && nodeIsTypeOnly.get(candidate) !== true)) {
+                            byTargetFile.set(tf, candidate);
+                        }
+                    }
+                    const candidates = [...byTargetFile.values()];
+                    if (candidates.length === 1) {
+                        importFrom(candidates[0], name);
+                    } else if (candidates.length > 1) {
+                        error(`${nodeId}: "${name}" matches ${candidates.join(', ')}; add the intended one to "uses".`);
+                    }
                 }
             }
         }
@@ -1595,7 +1809,8 @@ export function compileTypeScript(
 
         const neededFromPrelude = new Set<string>();
         for (const [otherId, otherNode] of valid) {
-            if (fileForNode.get(otherId) !== outFilePath && otherNode.uses.some(u => fileForNode.get(u) === outFilePath && valid.get(u)?.kind === 'prelude')) {
+            const otherFile = otherNode.classOwner ? fileForNode.get(otherNode.classOwner) : fileForNode.get(otherId);
+            if (otherFile !== outFilePath && otherNode.uses.some(u => fileForNode.get(u) === outFilePath && valid.get(u)?.kind === 'prelude')) {
                 for (const u of otherNode.uses) {
                     if (fileForNode.get(u) === outFilePath && valid.get(u)?.kind === 'prelude') {
                         const pSet = preludeNames.get(u);
@@ -1606,9 +1821,27 @@ export function compileTypeScript(
         }
 
         const blocks = members.map(([nodeId, node]) => {
+            if (node.kind === 'class') {
+                const ownedMethods = ownedMethodsByOwner.get(nodeId) ?? [];
+                let frameLines = node.code;
+                if (node.extra?.exported !== false || definitions.get(node.name)?.length === 1) {
+                    frameLines = ensureExportedDeclaration(frameLines, isDefaultExportNode(node));
+                }
+                const assembled = assembleTsClassLines(
+                    frameLines,
+                    ownedMethods.map(([methodId, methodNode]) => ({ id: methodId, node: methodNode })),
+                    { includeSlateComments: true },
+                );
+                return [
+                    `// slate: nodes/${nodeId}`,
+                    ...commentLines('intent', node.intent),
+                    ...commentLines('contract', node.contract),
+                    ...assembled,
+                ].join('\n');
+            }
             let codeLinesOut = node.code;
-            if (!node.kind && (node.extra?.exported !== false || definitions.get(node.name)?.length === 1)) {
-                codeLinesOut = ensureExportedDeclaration(node.code);
+            if ((!node.kind || node.kind === 'type') && (node.extra?.exported !== false || definitions.get(node.name)?.length === 1)) {
+                codeLinesOut = ensureExportedDeclaration(node.code, isDefaultExportNode(node));
             } else if (node.kind === 'prelude' && neededFromPrelude.size > 0) {
                 codeLinesOut = ensureExportedDeclaration(node.code);
             }

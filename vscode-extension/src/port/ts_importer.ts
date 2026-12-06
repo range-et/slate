@@ -17,11 +17,20 @@ export { EPILOGUE, PRELUDE, type PortReport };
 const SUPPORTED_EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js'] as const;
 export type TsFileExtension = (typeof SUPPORTED_EXTENSIONS)[number];
 
-interface TsDefinition {
+interface TsSplitMethod {
     name: string;
     code: string;
+}
+
+interface TsDefinition {
+    name: string;
+    storageName: string;
+    code: string;
+    kind?: NodeKind;
+    isTypeOnly: boolean;
     exported: boolean;
     defaultExport: boolean;
+    methods?: TsSplitMethod[];
 }
 
 interface TsModuleScan {
@@ -57,27 +66,125 @@ function normalizePath(path: string): string {
     return path.replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
-function topLevelDefinitionName(stmt: ts.Statement, sf: ts.SourceFile): string | null {
-    if (
-        (ts.isFunctionDeclaration(stmt) ||
-            ts.isClassDeclaration(stmt) ||
-            ts.isInterfaceDeclaration(stmt) ||
-            ts.isTypeAliasDeclaration(stmt) ||
-            ts.isEnumDeclaration(stmt)) &&
-        stmt.name
-    ) {
-        return stmt.name.text;
+function dedentTsBlock(raw: string, baseIndentLen: number): string {
+    return raw.replace(/\r\n?/g, '\n').split('\n').map(line => {
+        if (!line.trim()) return '';
+        let cut = 0;
+        while (cut < baseIndentLen && cut < line.length && (line[cut] === ' ' || line[cut] === '\t')) {
+            cut++;
+        }
+        return line.slice(cut);
+    }).join('\n');
+}
+
+function splitTsClassNode(
+    stmt: ts.ClassDeclaration,
+    classFrom: number,
+    className: string,
+    source: string,
+    sf: ts.SourceFile,
+    filePath: string,
+    warnings: string[],
+): { frameCode: string; methods: TsSplitMethod[] } | null {
+    const hasStaticBlock = stmt.members.some(m => ts.isClassStaticBlockDeclaration(m));
+    if (hasStaticBlock) {
+        warnings.push(`${filePath}: class ${className} kept monolithic (contains static initializer block).`);
+        return null;
+    }
+
+    const rawMethods: Array<{ name: string; from: number; memberStart: number; to: number }> = [];
+    for (const member of stmt.members) {
+        if (
+            ts.isMethodDeclaration(member)
+            || ts.isGetAccessorDeclaration(member)
+            || ts.isSetAccessorDeclaration(member)
+            || ts.isConstructorDeclaration(member)
+        ) {
+            if (!ts.isConstructorDeclaration(member) && member.name && ts.isComputedPropertyName(member.name)) {
+                warnings.push(`${filePath}: class ${className} kept monolithic (computed method property name).`);
+                return null;
+            }
+            const methodName = ts.isConstructorDeclaration(member)
+                ? 'constructor'
+                : member.name!.getText(sf).trim();
+            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(methodName)) {
+                warnings.push(`${filePath}: class ${className} kept monolithic (non-identifier method name "${methodName}").`);
+                return null;
+            }
+            const memberStart = member.getStart(sf);
+            const comments = ts.getLeadingCommentRanges(source, member.getFullStart());
+            const from = comments && comments.length > 0 ? comments[0].pos : memberStart;
+            rawMethods.push({ name: methodName, from, memberStart, to: member.getEnd() });
+        }
+    }
+
+    if (rawMethods.length === 0) {
+        return { frameCode: source.slice(classFrom, stmt.getEnd()).trimEnd(), methods: [] };
+    }
+
+    const methodNames = rawMethods.map(m => m.name);
+    if (new Set(methodNames).size !== methodNames.length) {
+        warnings.push(`${filePath}: class ${className} kept monolithic (duplicate method or getter/setter name).`);
+        return null;
+    }
+
+    const methods: TsSplitMethod[] = rawMethods.map(m => {
+        const lineStart = source.lastIndexOf('\n', m.memberStart - 1) + 1;
+        const baseIndent = source.slice(lineStart, m.memberStart).match(/^[ \t]*/)?.[0].length ?? 0;
+        const fromAtLineStart = source.lastIndexOf('\n', m.from - 1) + 1;
+        const rawSlice = source.slice(fromAtLineStart, m.to);
+        return {
+            name: m.name,
+            code: dedentTsBlock(rawSlice, baseIndent).trimEnd(),
+        };
+    });
+
+    const segments: string[] = [];
+    let cursor = classFrom;
+    const stmtEnd = stmt.getEnd();
+    for (const m of rawMethods) {
+        const cutFrom = source.lastIndexOf('\n', m.from - 1) + 1;
+        segments.push(source.slice(cursor, Math.max(cursor, cutFrom)));
+        cursor = m.to;
+        if (cursor < stmtEnd && source[cursor] === ';') cursor++;
+        while (cursor < stmtEnd && (source[cursor] === ' ' || source[cursor] === '\t')) cursor++;
+        if (cursor < stmtEnd && source[cursor] === '\r') cursor++;
+        if (cursor < stmtEnd && source[cursor] === '\n') cursor++;
+    }
+    segments.push(source.slice(cursor, stmtEnd));
+    let frameCode = segments.join('').replace(/\r\n?/g, '\n').replace(/\n[ \t]*\n\}/g, '\n}').trimEnd();
+    // Collapse `class Foo {\n}` cleanly
+    frameCode = frameCode.replace(/\{\n[ \t]*\}$/, '{}');
+    const checkSf = ts.createSourceFile(filePath, `${frameCode}\n`, ts.ScriptTarget.Latest, true, scriptKindForPath(filePath, frameCode));
+    const parseDiags = (checkSf as unknown as { parseDiagnostics?: readonly unknown[] }).parseDiagnostics ?? [];
+    if (parseDiags.length > 0) {
+        warnings.push(`${filePath}: class ${className} kept monolithic (frame parse check failed).`);
+        return null;
+    }
+
+    return { frameCode, methods };
+}
+
+function topLevelDefinitionInfo(
+    stmt: ts.Statement,
+    sf: ts.SourceFile,
+): { name: string; isTypeOnly: boolean; kind?: NodeKind } | null {
+    if (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) {
+        return { name: stmt.name.text, isTypeOnly: true, kind: 'type' };
+    }
+    if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt) || ts.isEnumDeclaration(stmt)) && stmt.name) {
+        return { name: stmt.name.text, isTypeOnly: false };
     }
     if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length === 1) {
         const decl = stmt.declarationList.declarations[0];
         if (ts.isIdentifier(decl.name) && decl.initializer) {
             if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) {
-                return decl.name.text;
+                return { name: decl.name.text, isTypeOnly: false };
             }
             if (ts.isCallExpression(decl.initializer) && decl.initializer.arguments.length > 0) {
                 const firstArg = decl.initializer.arguments[0];
                 if (ts.isArrowFunction(firstArg) || ts.isFunctionExpression(firstArg)) {
-                    return decl.name.text;
+                    return { name: decl.name.text, isTypeOnly: false };
                 }
             }
         }
@@ -105,6 +212,7 @@ function scanTsModule(
     ext: TsFileExtension,
     defaultLanguage: 'typescript' | 'javascript',
     warnings: string[],
+    splitClasses: boolean,
 ): TsModuleScan {
     const sf = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true, scriptKindForPath(path, source));
     const language: 'typescript' | 'javascript' =
@@ -116,6 +224,20 @@ function scanTsModule(
     const defined = new Set<string>();
     let bucket: 'prelude' | 'epilogue' = 'prelude';
 
+    const usedStorageNames = new Set<string>();
+    const allocateStorageName = (baseName: string, suffix: string): string => {
+        let candidate = `${baseName}${suffix}`;
+        if (!usedStorageNames.has(candidate)) {
+            usedStorageNames.add(candidate);
+            return candidate;
+        }
+        let n = 2;
+        while (usedStorageNames.has(`${baseName}${suffix}_${n}`)) n++;
+        candidate = `${baseName}${suffix}_${n}`;
+        usedStorageNames.add(candidate);
+        return candidate;
+    };
+
     for (const stmt of sf.statements) {
         const fullText = source.slice(stmt.getStart(sf), stmt.getEnd()).trim();
         if (!fullText) continue;
@@ -125,21 +247,70 @@ function scanTsModule(
             continue;
         }
 
-        const defName = topLevelDefinitionName(stmt, sf);
-        if (defName !== null) {
+        const defInfo = topLevelDefinitionInfo(stmt, sf);
+        if (defInfo !== null) {
+            const defName = defInfo.name;
             if (defName === PRELUDE || defName === EPILOGUE) {
                 warnings.push(`${path}: ${defName} is a reserved node name; it stays in the ${bucket}.`);
                 buckets[bucket].push(fullText);
                 continue;
             }
-            const existingIdx = definitions.findIndex(d => d.name === defName);
-            if (existingIdx >= 0) {
-                warnings.push(`${path}: ${defName} is defined more than once; kept the last definition.`);
-                definitions.splice(existingIdx, 1);
+
+            let storageName = defName;
+            const existingSameName = definitions.filter(d => d.name === defName);
+            if (existingSameName.length > 0) {
+                const existingTypeOnly = existingSameName.filter(d => d.isTypeOnly);
+                const existingValue = existingSameName.filter(d => !d.isTypeOnly);
+                if (defInfo.isTypeOnly && existingValue.length > 0) {
+                    // TS declaration merging (`class Foo` before `interface Foo`): keep both!
+                    storageName = allocateStorageName(defName, '__type');
+                } else if (!defInfo.isTypeOnly && existingTypeOnly.length > 0 && existingValue.length === 0) {
+                    // TS declaration merging (`interface Foo` before `class Foo`): promote type entry to `__type`.
+                    for (const prevType of existingTypeOnly) {
+                        prevType.storageName = allocateStorageName(defName, '__type');
+                    }
+                    usedStorageNames.add(defName);
+                } else if (defInfo.isTypeOnly && ts.isInterfaceDeclaration(stmt) && existingValue.length === 0) {
+                    // Merge multiple `interface Foo` declarations in the same file.
+                    storageName = allocateStorageName(defName, '__type');
+                } else {
+                    warnings.push(`${path}: ${defName} is defined more than once; kept the last definition.`);
+                    for (let i = definitions.length - 1; i >= 0; i--) {
+                        if (definitions[i].name === defName && !definitions[i].isTypeOnly) {
+                            usedStorageNames.delete(definitions[i].storageName);
+                            definitions.splice(i, 1);
+                        }
+                    }
+                    usedStorageNames.add(defName);
+                }
+            } else {
+                usedStorageNames.add(storageName);
             }
+
+            if (splitClasses && ts.isClassDeclaration(stmt) && stmt.name) {
+                const split = splitTsClassNode(stmt, stmt.getStart(sf), defName, source, sf, path, warnings);
+                if (split) {
+                    definitions.push({
+                        name: defName,
+                        storageName,
+                        code: split.frameCode,
+                        kind: 'class',
+                        isTypeOnly: false,
+                        exported: isExportedStatement(stmt),
+                        defaultExport: isDefaultExportStatement(stmt),
+                        methods: split.methods,
+                    });
+                    defined.add(defName);
+                    continue;
+                }
+            }
+
             definitions.push({
                 name: defName,
+                storageName,
                 code: fullText,
+                kind: defInfo.kind,
+                isTypeOnly: defInfo.isTypeOnly,
                 exported: isExportedStatement(stmt),
                 defaultExport: isDefaultExportStatement(stmt),
             });
@@ -199,7 +370,9 @@ function resolveRelativeImport(fromPath: string, specifier: string): string | nu
 export function portTsProject(
     files: ReadonlyMap<string, string> | Record<string, string>,
     language: 'typescript' | 'javascript' | string = 'typescript',
+    options?: { splitClasses?: boolean },
 ): { nodes: Map<string, SlateNode>; report: PortReport } {
+    const splitClasses = options?.splitClasses !== false;
     const canonicalLang: CanonicalLanguage = normalizeLanguage(language);
     const defaultLang: 'typescript' | 'javascript' =
         canonicalLang === 'javascript' ? 'javascript' : 'typescript';
@@ -216,7 +389,7 @@ export function portTsProject(
             warnings.push(`${path}: could not be parsed; not ported.`);
             continue;
         }
-        scans.push(scanTsModule(path, source, ext, defaultLang, warnings));
+        scans.push(scanTsModule(path, source, ext, defaultLang, warnings, splitClasses));
     }
 
     const byFolder = new Map<string, TsModuleScan>();
@@ -257,20 +430,26 @@ export function portTsProject(
                 warnings.push(`${scan.path}: aliased import "${item.line}" kept as is.`);
                 kept.push(item);
             } else if (item.name === 'default') {
-                const defaultDef = target.definitions.find(d => d.defaultExport && d.name === item.binding)
+                const candidates = target.definitions.filter(d => d.defaultExport && d.name === item.binding);
+                const defaultDef = (item.isTypeOnly
+                    ? candidates.find(d => d.isTypeOnly) ?? candidates[0]
+                    : candidates.find(d => !d.isTypeOnly) ?? candidates[0])
                     ?? (target.definitions.filter(d => d.defaultExport).length === 1
                         ? target.definitions.find(d => d.defaultExport)
                         : undefined);
                 if (defaultDef && defaultDef.name === item.binding) {
-                    provided.set(item.binding, join(targetFolder, defaultDef.name));
+                    provided.set(item.binding, join(targetFolder, defaultDef.storageName));
                 } else {
                     kept.push(item);
                 }
             } else {
                 const lookupName = item.name;
-                const matchedDef = target.definitions.find(d => d.name === lookupName);
+                const candidates = target.definitions.filter(d => d.name === lookupName);
+                const matchedDef = item.isTypeOnly
+                    ? (candidates.find(d => d.isTypeOnly) ?? candidates[0])
+                    : (candidates.find(d => !d.isTypeOnly) ?? candidates[0]);
                 if (matchedDef) {
-                    provided.set(item.binding, join(targetFolder, matchedDef.name));
+                    provided.set(item.binding, join(targetFolder, matchedDef.storageName));
                 } else if (preludeNames.get(targetFolder)?.has(lookupName)) {
                     provided.set(item.binding, join(targetFolder, PRELUDE));
                 } else {
@@ -280,31 +459,60 @@ export function portTsProject(
         }
 
         const ownPrelude = preludeNames.get(scan.folder)!;
-        const localDefs = new Set(scan.definitions.map(d => d.name));
+        const localValueNames = new Set(scan.definitions.filter(d => !d.isTypeOnly).map(d => d.name));
+        const localAllNames = new Set(scan.definitions.map(d => d.name));
+        const defsByName = new Map<string, TsDefinition[]>();
+        for (const d of scan.definitions) {
+            const list = defsByName.get(d.name) ?? [];
+            list.push(d);
+            defsByName.set(d.name, list);
+        }
 
         const makeNode = (
             name: string,
+            storageName: string,
             code: string,
             kind?: NodeKind,
             order?: number,
             exported?: boolean,
             defaultExport?: boolean,
+            classOwner?: string,
+            extraNamesSource?: string,
         ): SlateNode => {
-            const names = tsIdentifierNames(code, scan.path);
+            const namesSource = classOwner ? `class __H__ {\n${code}\n}` : code;
+            const names = tsIdentifierNames(namesSource, scan.path);
+            if (extraNamesSource) {
+                for (const id of tsIdentifierNames(extraNamesSource, scan.path)) names.add(id);
+            }
             const uses = new Set<string>();
             for (const [binding, targetNodeId] of provided) {
                 if (names.has(binding)) uses.add(targetNodeId);
             }
-            for (const other of localDefs) {
-                if (other !== name && names.has(other)) uses.add(join(scan.folder, other));
+            for (const [otherName, list] of defsByName) {
+                if (!names.has(otherName)) continue;
+                for (const other of list) {
+                    if (other.storageName === storageName) continue;
+                    // Do not add a self-edge from an owned method to its owning class (which is already linked by classOwner)
+                    if (classOwner && join(scan.folder, other.storageName) === classOwner) continue;
+                    uses.add(join(scan.folder, other.storageName));
+                }
             }
-            if (kind !== 'prelude' && [...ownPrelude].some(binding => names.has(binding) && !localDefs.has(binding))) {
+            if (kind !== 'prelude' && [...ownPrelude].some(binding => names.has(binding) && !localAllNames.has(binding))) {
                 uses.add(join(scan.folder, PRELUDE));
             }
+            const extra: Record<string, unknown> = classOwner
+                ? { extension: scan.extension }
+                : {
+                    modulePath: scan.path,
+                    extension: scan.extension,
+                    ...(exported !== undefined ? { exported } : {}),
+                    ...(defaultExport ? { defaultExport: true } : {}),
+                };
             return {
                 name,
                 language: scan.language,
                 kind,
+                ...(classOwner ? { classOwner } : {}),
                 order,
                 intent: '',
                 contract: '',
@@ -314,28 +522,42 @@ export function portTsProject(
                 imports: [...new Set(kept.filter(item => item.binding === null || names.has(item.binding)).map(item => item.line))],
                 uses: [...uses].sort(),
                 code: codeLines(code),
-                extra: {
-                    modulePath: scan.path,
-                    extension: scan.extension,
-                    ...(exported !== undefined ? { exported } : {}),
-                    ...(defaultExport ? { defaultExport: true } : {}),
-                },
+                extra,
             };
         };
 
         if (scan.prelude.trim()) {
-            nodes.set(join(scan.folder, PRELUDE), makeNode(PRELUDE, scan.prelude, 'prelude'));
+            nodes.set(join(scan.folder, PRELUDE), makeNode(PRELUDE, PRELUDE, scan.prelude, 'prelude'));
             preludes++;
         }
         scan.definitions.forEach((def, order) => {
-            const nodeId = join(scan.folder, def.name);
-            nodes.set(nodeId, makeNode(def.name, def.code, undefined, order, def.exported, def.defaultExport));
+            const nodeId = join(scan.folder, def.storageName);
+            const node = makeNode(def.name, def.storageName, def.code, def.kind, order, def.exported, def.defaultExport);
+            if (!def.isTypeOnly && localValueNames.has(def.name)) {
+                // Ensure declaration-merged type siblings are pulled in via `uses`
+                for (const mergedType of (defsByName.get(def.name) ?? []).filter(d => d.storageName !== def.storageName)) {
+                    const mergedId = join(scan.folder, mergedType.storageName);
+                    if (!node.uses.includes(mergedId)) {
+                        node.uses = [...node.uses, mergedId].sort();
+                    }
+                }
+            }
+            nodes.set(nodeId, node);
+            if (def.kind === 'class' && def.methods && def.methods.length > 0) {
+                def.methods.forEach((method, methodOrder) => {
+                    const methodId = join(nodeId, method.name);
+                    nodes.set(
+                        methodId,
+                        makeNode(method.name, `${def.storageName}/${method.name}`, method.code, undefined, methodOrder, undefined, undefined, nodeId),
+                    );
+                });
+            }
             if (ownPrelude.has(def.name)) {
                 warnings.push(`${nodeId}: the prelude also binds ${def.name}.`);
             }
         });
         if (scan.epilogue.trim()) {
-            nodes.set(join(scan.folder, EPILOGUE), makeNode(EPILOGUE, scan.epilogue, 'epilogue'));
+            nodes.set(join(scan.folder, EPILOGUE), makeNode(EPILOGUE, EPILOGUE, scan.epilogue, 'epilogue'));
             epilogues++;
         }
     }
@@ -344,7 +566,7 @@ export function portTsProject(
         nodes,
         report: {
             modules: scans.map(s => s.path),
-            nodes: nodes.size - preludes - epilogues,
+            nodes: [...nodes.values()].filter(n => n.kind !== 'prelude' && n.kind !== 'epilogue').length,
             preludes,
             epilogues,
             warnings,

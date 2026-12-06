@@ -3,9 +3,11 @@ import { tryNormalizeLanguage } from './language_types';
 import { findForbiddenSlateImports, findNestedPythonDefinitions, hoistLeadingPythonImports, mapNormalizedOffset, parseModule, parseNormalizedPython } from './python_adapter';
 import {
     containsJsxSyntax,
+    extractTsMethodModifiers,
     findForbiddenSlateTsImports,
     findNestedTsDefinitions,
     hoistLeadingTsImports,
+    parseTsMethodNode,
     parseTsModule,
 } from './ts_adapter';
 
@@ -245,24 +247,28 @@ function cleanLines(text: string): string[] {
  */
 export function normalizeNeighborSignature(unit: ParsedUnit | undefined, rawCode: string): string {
     if (unit?.signature && unit.signature.trim().length > 0) {
-        const sig = unit.signature.trim();
+        const sig = unit.signature.trim().replace(/\{\s*\}\s*$/, '').replace(/\{\s*$/, '').trimEnd();
         return sig.endsWith(':') ? sig.slice(0, -1).trimEnd() : sig;
     }
     const lines = cleanLines(rawCode);
-    const classIdx = lines.findIndex(line => /^\s*class\b/.test(line));
+    const classIdx = lines.findIndex(line => /^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\b/.test(line));
     if (unit?.kind === 'class' || classIdx >= 0) {
         if (classIdx >= 0) {
             const decorators: string[] = [];
             for (let i = classIdx - 1; i >= 0; i--) {
                 const trimmed = lines[i].trim();
-                if (!trimmed || trimmed.startsWith('#')) continue;
+                if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
                 if (trimmed.startsWith('@')) {
                     decorators.unshift(trimmed);
                 } else {
                     break;
                 }
             }
-            const header = lines[classIdx].trim().replace(/:\s*$/, '').trimEnd();
+            const header = lines[classIdx].trim()
+                .replace(/\{\s*\}\s*$/, '')
+                .replace(/\{\s*$/, '')
+                .replace(/:\s*$/, '')
+                .trimEnd();
             return [...decorators, header].join(' ');
         }
     }
@@ -270,7 +276,7 @@ export function normalizeNeighborSignature(unit: ParsedUnit | undefined, rawCode
         const trimmed = line.trim();
         return trimmed.length > 0 && !trimmed.startsWith('#') && !trimmed.startsWith('//');
     }) ?? lines[0] ?? '';
-    const trimmed = first.trim();
+    const trimmed = first.trim().replace(/\{\s*$/, '').trimEnd();
     return trimmed.endsWith(':') ? trimmed.slice(0, -1).trimEnd() : trimmed;
 }
 
@@ -279,28 +285,39 @@ function buildCompactedOwnerFrame(
     ownerClassName: string,
     relevanceText: string,
     maxBodyLines?: number,
+    langKind: ForgeLanguageKind = 'python',
 ): string {
     const lines = cleanLines(ownerSource);
-    const classIdx = lines.findIndex(line => /^\s*class\b/.test(line));
+    const isPy = langKind === 'python';
+    const fenceTag = isPy ? 'python' : langKind === 'javascript' ? 'js' : 'ts';
+    const commentPrefix = isPy ? '#' : '//';
+    const classIdx = lines.findIndex(line => /^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\b/.test(line));
     const headerEndIdx = classIdx >= 0 ? classIdx : 0;
     const headerLines = lines.slice(0, headerEndIdx + 1);
-    const bodyLines = lines.slice(headerEndIdx + 1).filter(line => line.trim().length > 0);
+    const rawBody = lines.slice(headerEndIdx + 1).filter(line => line.trim().length > 0);
+    const hasTrailingBrace = !isPy && rawBody.length > 0 && rawBody[rawBody.length - 1].trim() === '}';
+    const bodyLines = hasTrailingBrace ? rawBody.slice(0, -1) : rawBody;
     if (bodyLines.length === 0) {
-        return `### Owning class frame: ${ownerClassName}\n\`\`\`python\n${headerLines.join('\n')}\n\`\`\``;
+        const fullHeader = hasTrailingBrace ? [...headerLines, '}'] : headerLines;
+        return `### Owning class frame: ${ownerClassName}\n\`\`\`${fenceTag}\n${fullHeader.join('\n')}\n\`\`\``;
     }
 
     const referencedIds = new Set<string>();
-    for (const m of relevanceText.matchAll(/\bself\.([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+    const propRegex = isPy ? /\bself\.([A-Za-z_][A-Za-z0-9_]*)\b/g : /\bthis\.([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
+    for (const m of relevanceText.matchAll(propRegex)) {
         referencedIds.add(m[1]);
     }
-    for (const m of relevanceText.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+    for (const m of relevanceText.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\b/g)) {
         referencedIds.add(m[1]);
     }
 
     const relevantBody: string[] = [];
     const otherBody: string[] = [];
+    const fieldLineRe = isPy
+        ? /^\s*(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=)/
+        : /^\s*(?:(?:public|private|protected|readonly|static|declare|override)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*[?!]?\s*(?::|=|;)/;
     for (const line of bodyLines) {
-        const fieldMatch = line.match(/^\s*(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=)/);
+        const fieldMatch = line.match(fieldLineRe);
         if (fieldMatch && referencedIds.has(fieldMatch[1])) {
             relevantBody.push(line);
         } else {
@@ -321,9 +338,12 @@ function buildCompactedOwnerFrame(
     const omittedCount = bodyLines.length - kept.length;
     const compactedLines = [...headerLines, ...kept];
     if (omittedCount > 0) {
-        compactedLines.push(`    # ... (${omittedCount} frame line(s) omitted)`);
+        compactedLines.push(`    ${commentPrefix} ... (${omittedCount} frame line(s) omitted)`);
     }
-    return `### Owning class frame: ${ownerClassName}\n\`\`\`python\n${compactedLines.join('\n')}\n\`\`\``;
+    if (!isPy && (headerLines[headerLines.length - 1]?.includes('{') || hasTrailingBrace) && !headerLines[headerLines.length - 1]?.trim().endsWith('}')) {
+        compactedLines.push('}');
+    }
+    return `### Owning class frame: ${ownerClassName}\n\`\`\`${fenceTag}\n${compactedLines.join('\n')}\n\`\`\``;
 }
 
 function stubifyTargetSource(rawSource: string, unit: ParsedUnit, langKind: ForgeLanguageKind): string {
@@ -375,12 +395,14 @@ export function buildGenerationPacket(
     if (!['function', 'method'].includes(target.unit.kind)) {
         throw new PacketError('Generation currently supports top-level functions and methods.');
     }
+    const isTsCtorOrSetter = langKind !== 'python'
+        && (target.unit.name === 'constructor' || /\bset\s+[A-Za-z_$]/.test(target.unit.signature ?? ''));
     if (langKind === 'python') {
         if (!target.unit.returnAnnotation || target.unit.parameters == null) {
             throw new PacketError('Generation requires a typed parameter list and return annotation.');
         }
     } else if (langKind === 'typescript') {
-        if (!target.unit.returnAnnotation || target.unit.parameters == null) {
+        if ((!target.unit.returnAnnotation && !isTsCtorOrSetter) || target.unit.parameters == null) {
             throw new PacketError('Generation requires a typed parameter list and return annotation.');
         }
     } else if (target.unit.parameters == null) {
@@ -416,15 +438,18 @@ export function buildGenerationPacket(
             .sort((left, right) => {
                 const lName = left.units[0]?.name ?? '';
                 const rName = right.units[0]?.name ?? '';
-                if (lName === '__init__' && rName !== '__init__') return -1;
-                if (rName === '__init__' && lName !== '__init__') return 1;
+                const lCtor = lName === '__init__' || lName === 'constructor';
+                const rCtor = rName === '__init__' || rName === 'constructor';
+                if (lCtor && !rCtor) return -1;
+                if (rCtor && !lCtor) return 1;
                 return left.id.localeCompare(right.id);
             })
         : [];
     const siblingSignatures = siblingDocs
         .map(doc => {
             const siblingUnit = doc.units.find(u => u.parentId === null);
-            return siblingUnit?.signature ?? (siblingUnit ? `def ${siblingUnit.name}(...)` : null);
+            if (!siblingUnit) return null;
+            return siblingUnit.signature ?? (langKind === 'python' ? `def ${siblingUnit.name}(...)` : `${siblingUnit.name}(...)`);
         })
         .filter((sig): sig is string => Boolean(sig));
     const occurrenceNeighbors = options?.occurrence
@@ -498,8 +523,9 @@ export function buildGenerationPacket(
         const casesFormatted = cases && cases.length > 0 ? formatCases(cases) : '';
         const feedbackFormatted = retryFeedback ? `### Bounded Retry Feedback (revised code must fix these issues):\n${retryFeedback}` : '';
         const ownerClassName = ownerUnit?.name ?? (ownerId ? ownerId.split('/').pop() : undefined);
+        const ownerFence = langKind === 'python' ? 'python' : langKind === 'javascript' ? 'js' : 'ts';
         const ownerFrameSection = ownerDoc && ownerSource
-            ? `### Owning class frame: ${ownerClassName ?? ownerDoc.id}\n\`\`\`python\n${cleanLines(ownerSource).join('\n')}\n\`\`\``
+            ? `### Owning class frame: ${ownerClassName ?? ownerDoc.id}\n\`\`\`${ownerFence}\n${cleanLines(ownerSource).join('\n')}\n\`\`\``
             : '';
 
         let effectiveOwnerFrameSection = ownerFrameSection;
@@ -571,10 +597,15 @@ export function buildGenerationPacket(
                     const langDisplay = langKind === 'typescript' ? 'TypeScript' : 'JavaScript';
                     const typeRule = langKind === 'typescript' ? ' type annotations' : '';
                     const strictRule = langKind === 'typescript' ? ', strictly typed,' : '';
-                    const retExample = langKind === 'typescript' ? ': ...' : '';
+                    const retExample = langKind === 'typescript' && !isTsCtorOrSetter ? ': ...' : '';
+                    const implExampleLine = ownerClassName
+                        ? `${target.unit.name}(...)${retExample} {`
+                        : `export function ${target.unit.name}(...)${retExample} {`;
                     return [
                         `You are a constrained local component forge engine. Follow JPL-60 rules strictly.`,
-                        `Implement exactly the ${langDisplay} function below and forge its corresponding standalone unit check.`,
+                        ownerClassName
+                            ? `Implement exactly the ${langDisplay} method below for class ${ownerClassName} and forge its corresponding standalone unit check.`
+                            : `Implement exactly the ${langDisplay} function below and forge its corresponding standalone unit check.`,
                         `Intent: ${intent}`,
                         contract ? `Contract: ${contract}` : '',
                         targetImports.length > 0 ? `Pre-declared imports (already at module top): ${targetImports.join('; ')}` : '',
@@ -582,11 +613,22 @@ export function buildGenerationPacket(
                         feedbackFormatted,
                         [
                             `Rules:`,
-                            `- Preserve export modifiers, function name, signature, and parameter/return${typeRule}.`,
+                            ownerClassName
+                                ? `- Preserve method modifiers (static/async/private/protected/public), name, signature, and parameter${isTsCtorOrSetter ? `${typeRule} (constructors have no return annotation)` : `/return${typeRule}`}.`
+                                : `- Preserve export modifiers, function name, signature, and parameter/return${typeRule}.`,
+                            ownerClassName
+                                ? `- Output ONLY the unindented method definition (do NOT wrap it inside \`class ${ownerClassName} {\` or add \`export\`).`
+                                : '',
                             `- The implementation MUST be <=60 lines${strictRule} with bounded control flow (JPL-60).`,
-                            `- Only call dependencies provided in Reference neighbor signatures or standard ${langDisplay} built-ins; NEVER import from slate.* or redefine listed dependencies locally.`,
-                            `- The unit check MUST use test('${target.unit.name}', () => { ... }) with expect(...) assertions (no imports needed).`,
-                        ].join('\n'),
+                            ownerClassName
+                                ? `- Class ${ownerClassName} and listed dependencies are already in scope/imported; NEVER import from slate.* or redefine listed dependencies locally.`
+                                : `- Only call dependencies provided in Reference neighbor signatures or standard ${langDisplay} built-ins; NEVER import from slate.* or redefine listed dependencies locally.`,
+                            ownerClassName
+                                ? `- The unit check MUST use test('${target.unit.name}', () => { ... }) constructing or calling ${ownerClassName} with expect(...) assertions (no imports needed).`
+                                : `- The unit check MUST use test('${target.unit.name}', () => { ... }) with expect(...) assertions (no imports needed).`,
+                        ].filter(Boolean).join('\n'),
+                        ownerFrameOverride,
+                        siblingSection,
                         neighborSection,
                         signatureOnlySection,
                         `### Target stub: ${target.unit.qualifiedName}\n\`\`\`${fenceTag}\n${promptTargetSource}\n\`\`\``,
@@ -594,7 +636,7 @@ export function buildGenerationPacket(
                             `Output format (use these exact section headers):`,
                             `### Implementation`,
                             `\`\`\`${fenceTag}`,
-                            `export function ${target.unit.name}(...)${retExample} {`,
+                            implExampleLine,
                             `    ...`,
                             `}`,
                             `\`\`\``,
@@ -624,7 +666,7 @@ export function buildGenerationPacket(
             const label = ownerClassName ?? ownerDoc.id;
             const limits: Array<number | undefined> = [undefined, 8, 4, 2, 1, 0];
             for (const limit of limits) {
-                const candidateFrame = buildCompactedOwnerFrame(ownerSource, label, relevanceText, limit);
+                const candidateFrame = buildCompactedOwnerFrame(ownerSource, label, relevanceText, limit, langKind);
                 const candidatePrompt = formatForgePrompt([], [], includeSiblingsInPrompt, candidateFrame);
                 const candidateTokens = Math.ceil(candidatePrompt.length / 4);
                 effectiveOwnerFrameSection = candidateFrame;
@@ -1010,6 +1052,7 @@ function validateTsOrJsForgeCandidate(
     langKind: 'typescript' | 'javascript',
 ): CandidateValidationResult {
     const diagnostics: string[] = [];
+    const isMethod = targetUnit.kind === 'method' || Boolean(targetUnit.annotation?.classOwner);
     const prelimNeedsJsx = Boolean(
         targetUnit.returnAnnotation?.includes('JSX')
         || containsJsxSyntax(candidate.implementation),
@@ -1035,7 +1078,9 @@ function validateTsOrJsForgeCandidate(
     );
     const implExt = langKind === 'javascript' ? (needsJsx ? '.jsx' : '.js') : (needsJsx ? '.tsx' : '.ts');
     const implText = cleanImpl.endsWith('\n') ? cleanImpl : `${cleanImpl}\n`;
-    const parsedImpl = parseTsModule(implText, `<candidate>${implExt}`, targetUnit.name);
+    const parsedImpl = isMethod
+        ? parseTsMethodNode(implText, `<candidate>${implExt}`, targetUnit.name)
+        : parseTsModule(implText, `<candidate>${implExt}`, targetUnit.name);
     const langDisplay = langKind === 'typescript' ? 'TypeScript' : 'JavaScript';
     if (!parsedImpl.valid) {
         diagnostics.push(`Candidate implementation is not valid ${langDisplay}.`);
@@ -1044,7 +1089,7 @@ function validateTsOrJsForgeCandidate(
     const declaredDepNames = declaredDependencyNames(targetUnit);
     if (declaredDepNames.size > 0 && parsedImpl.valid) {
         const redefined = Array.from(new Set(
-            findNestedTsDefinitions(implText, `<candidate>${implExt}`).filter(name => declaredDepNames.has(name)),
+            findNestedTsDefinitions(implText, `<candidate>${implExt}`, { asClassMember: isMethod }).filter(name => declaredDepNames.has(name)),
         ));
         if (redefined.length > 0) {
             diagnostics.push(
@@ -1072,10 +1117,31 @@ function validateTsOrJsForgeCandidate(
         if (Boolean(generatedUnit.async) !== Boolean(targetUnit.async)) {
             diagnostics.push(`Candidate async modifier (${Boolean(generatedUnit.async)}) does not match target (${Boolean(targetUnit.async)}).`);
         }
-        const expectedExport = tsExportKind(targetUnit.signature);
-        const actualExport = tsExportKind(generatedUnit.signature);
-        if (expectedExport !== actualExport) {
-            diagnostics.push(`Candidate export modifier "${actualExport}" does not match target "${expectedExport}".`);
+        if (isMethod) {
+            const actualMods = extractTsMethodModifiers(implText, `<candidate>${implExt}`);
+            const expectedMods = targetUnit.signature
+                ? extractTsMethodModifiers(`${targetUnit.signature} {}`, `<target>${implExt}`)
+                : null;
+            if (expectedMods?.valid && actualMods.valid) {
+                if (langKind === 'typescript' && actualMods.accessibility !== expectedMods.accessibility) {
+                    diagnostics.push(`Candidate visibility "${actualMods.accessibility ?? 'default'}" does not match target "${expectedMods.accessibility ?? 'default'}".`);
+                }
+                if (actualMods.isStatic !== expectedMods.isStatic) {
+                    diagnostics.push(`Candidate static modifier (${actualMods.isStatic}) does not match target (${expectedMods.isStatic}).`);
+                }
+                if (actualMods.isOverride !== expectedMods.isOverride) {
+                    diagnostics.push(`Candidate override modifier (${actualMods.isOverride}) does not match target (${expectedMods.isOverride}).`);
+                }
+                if (actualMods.accessor !== expectedMods.accessor) {
+                    diagnostics.push(`Candidate accessor kind "${actualMods.accessor ?? 'method'}" does not match target "${expectedMods.accessor ?? 'method'}".`);
+                }
+            }
+        } else {
+            const expectedExport = tsExportKind(targetUnit.signature);
+            const actualExport = tsExportKind(generatedUnit.signature);
+            if (expectedExport !== actualExport) {
+                diagnostics.push(`Candidate export modifier "${actualExport}" does not match target "${expectedExport}".`);
+            }
         }
         const targetParams = (targetUnit.params ?? []).filter(p => p.name !== 'self' && p.name !== 'this');
         const generatedParams = (generatedUnit.params ?? []).filter(p => p.name !== 'self' && p.name !== 'this');
@@ -1100,7 +1166,9 @@ function validateTsOrJsForgeCandidate(
             }
         }
         if (langKind === 'typescript') {
-            const expectedRet = (targetUnit.returnAnnotation ?? '').trim();
+            const actualMods = isMethod ? extractTsMethodModifiers(implText, `<candidate>${implExt}`) : null;
+            const isCtorOrSetter = targetUnit.name === 'constructor' || actualMods?.accessor === 'set';
+            const expectedRet = isCtorOrSetter ? '' : (targetUnit.returnAnnotation ?? '').trim();
             const actualRet = (generatedUnit.returnAnnotation ?? '').trim();
             const explicitRetRe = /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\b[^(]*\([^)]*\)|const\s+[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*(?:async\s*)?\([^)]*\))\s*:\s*JSX\.Element\b/;
             const inferredJsxFromUntypedComponent = expectedRet === '' && actualRet === 'JSX.Element' && needsJsx && !explicitRetRe.test(cleanImpl);

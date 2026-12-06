@@ -342,12 +342,12 @@ export function callables(snapshot: HarnessSnapshot): Map<string, { signature: C
     for (const document of snapshot.documents) {
         if (!document.classOwner) continue;
         const top = document.units.find(unit => unit.parentId === null);
-        if (top && top.name === '__init__') {
+        if (top && (top.name === '__init__' || top.name === 'constructor')) {
             ownedInitByOwner.set(document.classOwner, top);
         }
     }
     for (const document of snapshot.documents) {
-        if (document.nodeKind === 'prelude' || document.nodeKind === 'epilogue') continue;
+        if (document.nodeKind === 'prelude' || document.nodeKind === 'epilogue' || document.nodeKind === 'type') continue;
         const top = document.units.find(unit => unit.parentId === null);
         if (!top) continue;
         if (document.nodeKind === 'class' || top.kind === 'class') {
@@ -406,8 +406,12 @@ function buildDefinitionNodes(snapshot: HarnessSnapshot, nodes: Node<SlateNodeDa
         list.sort((left, right) => {
             const lName = left.units[0]?.name ?? '';
             const rName = right.units[0]?.name ?? '';
-            if (lName === '__init__' && rName !== '__init__') return -1;
-            if (rName === '__init__' && lName !== '__init__') return 1;
+            if (lName === '__init__' || lName === 'constructor') {
+                if (rName !== '__init__' && rName !== 'constructor') return -1;
+            }
+            if (rName === '__init__' || rName === 'constructor') {
+                if (lName !== '__init__' && lName !== 'constructor') return 1;
+            }
             return nodeIdOf(left.path).localeCompare(nodeIdOf(right.path));
         });
     }

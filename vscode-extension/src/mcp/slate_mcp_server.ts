@@ -16,7 +16,7 @@ import {
     assertSafeNodeId, classFrameFromHeader, codeLines, CONFIG_PATH, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, NODES_DIR,
     nodeFromSignature, nodeIdForPath, parseConfig, parseLayout, parseNode,
     pathForNodeId, serializeConfig, serializeLayout, serializeNode,
-    tsNodeFromSignature, validateNodeStub, validateStubBody, validateTsStubBody,
+    tsNodeFromSignature, tsTypeNodeFromDeclaration, validateNodeStub, validateStubBody, validateTsStubBody,
     type SlateConfig, type SlateLayout, type SlateLlmConfig, type SlateLlmProvider,
     type SlateNode, type StubValidationResult
 } from '../slate_folder';
@@ -216,6 +216,19 @@ export const MCP_TOOLS = [
                     enum: ['python', 'typescript', 'javascript', 'prose'],
                     description: 'Optional target language (defaults to slate.json project language).',
                 },
+                kind: {
+                    type: 'string',
+                    enum: ['type'],
+                    description: 'Optional node kind ("type" for TypeScript interface or type alias declarations).',
+                },
+                exported: {
+                    type: 'boolean',
+                    description: 'Optional export flag for TypeScript/JavaScript declarations.',
+                },
+                defaultExport: {
+                    type: 'boolean',
+                    description: 'Optional default export flag for TypeScript/JavaScript declarations.',
+                },
                 extension: {
                     type: 'string',
                     description: 'Optional TypeScript/JavaScript source extension (e.g. ".ts", ".tsx", ".js", ".jsx").',
@@ -294,6 +307,9 @@ export const MCP_TOOLS = [
                             signature: { type: 'string' },
                             intent: { type: 'string' },
                             language: { type: 'string', enum: ['python', 'typescript', 'javascript', 'prose'] },
+                            kind: { type: 'string', enum: ['type'] },
+                            exported: { type: 'boolean' },
+                            defaultExport: { type: 'boolean' },
                             extension: { type: 'string' },
                             modulePath: { type: 'string' },
                             contract: { type: 'string' },
@@ -348,11 +364,32 @@ export const MCP_TOOLS = [
                 },
                 signature: {
                     type: 'string',
-                    description: 'Class header (e.g. "class ConvBlock(nn.Module)").',
+                    description: 'Class header (e.g. "class ConvBlock(nn.Module)" or "export class Graph").',
                 },
                 intent: {
                     type: 'string',
                     description: 'High-level intent describing the class responsibility.',
+                },
+                language: {
+                    type: 'string',
+                    enum: ['python', 'typescript', 'javascript'],
+                    description: 'Optional class language (defaults to slate.json project language).',
+                },
+                modulePath: {
+                    type: 'string',
+                    description: 'Optional TypeScript/JavaScript module output path (e.g. "graph.ts").',
+                },
+                extension: {
+                    type: 'string',
+                    description: 'Optional TypeScript/JavaScript source extension (e.g. ".ts", ".tsx", ".js", ".jsx").',
+                },
+                exported: {
+                    type: 'boolean',
+                    description: 'Optional export flag for TypeScript/JavaScript class frames.',
+                },
+                defaultExport: {
+                    type: 'boolean',
+                    description: 'Optional default export flag for TypeScript/JavaScript class frames.',
                 },
                 contract: {
                     type: 'string',
@@ -1337,6 +1374,9 @@ export class SlateMcpServer {
         signature?: string;
         intent?: string;
         language?: string;
+        kind?: string;
+        exported?: boolean;
+        defaultExport?: boolean;
         extension?: string;
         modulePath?: string;
         contract?: string;
@@ -1353,6 +1393,9 @@ export class SlateMcpServer {
             signature: string;
             intent: string;
             language?: string;
+            kind?: string;
+            exported?: boolean;
+            defaultExport?: boolean;
             extension?: string;
             modulePath?: string;
             contract?: string;
@@ -1372,6 +1415,9 @@ export class SlateMcpServer {
                 signature: args.signature,
                 intent: args.intent,
                 language: args.language,
+                kind: args.kind,
+                exported: args.exported,
+                defaultExport: args.defaultExport,
                 extension: args.extension,
                 modulePath: args.modulePath,
                 contract: args.contract,
@@ -1415,10 +1461,21 @@ export class SlateMcpServer {
                     throw new Error(`Owner "${ownerId}" for stub "${nodeId}" does not exist or is not a class frame (define it first with slate_define_class).`);
                 }
             }
-            const rawItemLang = item.language ?? args.language ?? existingNode?.language;
+            const rawItemLang = item.language ?? args.language ?? existingNode?.language ?? ownerNode?.language;
             const itemLanguage = rawItemLang ? tryNormalizeLanguage(rawItemLang) : projectLanguage;
             if (!itemLanguage || !['python', 'typescript', 'javascript', 'prose'].includes(itemLanguage)) {
                 throw new Error(`Unsupported stub language "${rawItemLang}"; expected python, typescript, javascript, or prose.`);
+            }
+
+            const signature = item.signature.trim();
+            const requestedKind = item.kind ?? args.kind;
+            if (requestedKind !== undefined && requestedKind !== 'type') {
+                throw new Error(`Unsupported stub kind "${requestedKind}"; only "type" (interface/type alias) is permitted in slate_define_stub.`);
+            }
+            const isTsTypeDecl = (itemLanguage === 'typescript' || itemLanguage === 'javascript')
+                && (requestedKind === 'type' || /^(?:export\s+(?:default\s+)?)?(?:interface|type)\s+[A-Za-z_$]/.test(signature));
+            if (isTsTypeDecl && ownerId !== undefined) {
+                throw new Error(`Type/interface node "${nodeId}" cannot specify classOwner.`);
             }
 
             if (existingNode) {
@@ -1426,18 +1483,19 @@ export class SlateMcpServer {
                     throw new Error(`Node "${nodeId}" is locked and cannot be modified.`);
                 }
                 const existingLang = tryNormalizeLanguage(existingNode.language ?? itemLanguage) ?? projectLanguage;
-                const existingValidation = existingLang === 'prose'
-                    ? { valid: !parseProseNode(existingNode, nodeId).bodyText, reason: 'Prose template already has a body.' }
-                    : validateNodeStub(existingNode, existingLang);
-                if (!existingValidation.valid) {
-                    throw new Error(
-                        `Node "${nodeId}" already has an active implementation and cannot be overwritten with a stub. ` +
-                        `Frontier Architect only authors stubs for unimplemented nodes. Existing implementation: ${existingValidation.reason}`
-                    );
+                if (!(existingNode.kind === 'type' && isTsTypeDecl)) {
+                    const existingValidation = existingLang === 'prose'
+                        ? { valid: !parseProseNode(existingNode, nodeId).bodyText, reason: 'Prose template already has a body.' }
+                        : validateNodeStub(existingNode, existingLang);
+                    if (!existingValidation.valid) {
+                        throw new Error(
+                            `Node "${nodeId}" already has an active implementation and cannot be overwritten with a stub. ` +
+                            `Frontier Architect only authors stubs for unimplemented nodes. Existing implementation: ${existingValidation.reason}`
+                        );
+                    }
                 }
             }
 
-            const signature = item.signature.trim();
             const intent = item.intent.trim();
             const contract = item.contract !== undefined ? item.contract.trim() : (existingNode?.contract ?? '');
             const context = item.context !== undefined ? item.context : (existingNode?.context ?? []);
@@ -1452,6 +1510,7 @@ export class SlateMcpServer {
 
             let initialNode: SlateNode;
             let code: string[];
+            let nodeKindOut = existingNode?.kind;
             let extra: Record<string, unknown> = { ...(existingNode?.extra ?? {}) };
 
             if (itemLanguage === 'prose') {
@@ -1467,7 +1526,9 @@ export class SlateMcpServer {
                 const modPath = (item.modulePath ?? args.modulePath)?.trim();
                 const existingExt = typeof existingNode?.extra?.extension === 'string'
                     ? existingNode.extra.extension.trim()
-                    : '';
+                    : typeof ownerNode?.extra?.extension === 'string'
+                        ? ownerNode.extra.extension.trim()
+                        : '';
                 const explicitExt = (item.extension ?? args.extension)?.trim() || existingExt;
                 const ext = explicitExt
                     || (modPath?.endsWith('.tsx') ? '.tsx'
@@ -1476,31 +1537,64 @@ export class SlateMcpServer {
                         : modPath?.endsWith('.ts') ? '.ts'
                         : itemLanguage === 'javascript' ? '.js'
                         : signature.includes('JSX') ? '.tsx' : '.ts');
-                initialNode = tsNodeFromSignature(signature, intent, itemLanguage, ext);
-                if (initialNode.name !== name && name.split('/').pop() !== initialNode.name) {
-                    throw new Error(`Signature function name "${initialNode.name}" does not match provided name "${name}".`);
-                }
-                const rawBody = (item.body ?? '').trim();
-                const stubBody = rawBody || 'throw new Error("Not implemented");';
-                const validation = validateTsStubBody(signature, stubBody, ext);
-                if (!validation.valid) {
-                    throw new Error(validation.reason);
-                }
-                if (!rawBody) {
+                const exportedOpt = item.exported ?? args.exported;
+                const defaultExportOpt = item.defaultExport ?? args.defaultExport;
+
+                if (isTsTypeDecl) {
+                    if (itemLanguage === 'javascript') {
+                        throw new Error(`Type/interface declaration "${nodeId}" requires language "typescript".`);
+                    }
+                    if (item.body?.trim()) {
+                        throw new Error(`Type/interface declaration "${nodeId}" must pass the full declaration in "signature" without a separate "body".`);
+                    }
+                    initialNode = tsTypeNodeFromDeclaration(signature, intent, ext, {
+                        modulePath: modPath,
+                        exported: exportedOpt,
+                        defaultExport: defaultExportOpt,
+                    });
+                    const leafName = name.split('/').pop() ?? name;
+                    const isMergedTypeLeaf = leafName.startsWith(initialNode.name)
+                        && /^__type(?:_\d+)?$/.test(leafName.slice(initialNode.name.length));
+                    if (leafName !== initialNode.name && !isMergedTypeLeaf) {
+                        throw new Error(`Type declaration name "${initialNode.name}" does not match provided name "${name}".`);
+                    }
+                    nodeKindOut = 'type';
                     code = initialNode.code;
+                    extra = {
+                        ...extra,
+                        ...initialNode.extra,
+                    };
                 } else {
-                    const cleanSig = signature.replace(/\r\n?/g, '\n').trim().replace(/[;{]\s*$/, '').trim();
-                    const normBody = stubBody.replace(/\r\n?/g, '\n');
-                    const block = normBody.startsWith('{') && normBody.endsWith('}')
-                        ? normBody
-                        : `{\n${normBody.split('\n').map(l => `    ${l}`).join('\n')}\n}`;
-                    code = codeLines(`${cleanSig} ${block}`);
+                    initialNode = tsNodeFromSignature(signature, intent, itemLanguage, ext, {
+                        classOwner: ownerId,
+                    });
+                    if (initialNode.name !== name && name.split('/').pop() !== initialNode.name) {
+                        throw new Error(`Signature function name "${initialNode.name}" does not match provided name "${name}".`);
+                    }
+                    const rawBody = (item.body ?? '').trim();
+                    const stubBody = rawBody || 'throw new Error("Not implemented");';
+                    const validation = validateTsStubBody(signature, stubBody, ext, { isMethod: Boolean(ownerId) });
+                    if (!validation.valid) {
+                        throw new Error(validation.reason);
+                    }
+                    if (!rawBody) {
+                        code = initialNode.code;
+                    } else {
+                        const cleanSig = signature.replace(/\r\n?/g, '\n').trim().replace(/[;{]\s*$/, '').trim();
+                        const normBody = stubBody.replace(/\r\n?/g, '\n');
+                        const block = normBody.startsWith('{') && normBody.endsWith('}')
+                            ? normBody
+                            : `{\n${normBody.split('\n').map(l => `    ${l}`).join('\n')}\n}`;
+                        code = codeLines(`${cleanSig} ${block}`);
+                    }
+                    extra = {
+                        ...extra,
+                        extension: ext,
+                        ...(!ownerId && modPath ? { modulePath: modPath.replace(/\\/g, '/').replace(/^\.\//, '') } : {}),
+                        ...(!ownerId && exportedOpt !== undefined ? { exported: exportedOpt } : {}),
+                        ...(!ownerId && defaultExportOpt !== undefined ? { defaultExport: defaultExportOpt } : {}),
+                    };
                 }
-                extra = {
-                    ...extra,
-                    extension: ext,
-                    ...(modPath ? { modulePath: modPath.replace(/\\/g, '/').replace(/^\.\//, '') } : {}),
-                };
             } else {
                 const stubBody = (item.body ?? 'raise NotImplementedError').replace(/\r\n?/g, '\n').trim();
                 initialNode = nodeFromSignature(signature, intent);
@@ -1532,7 +1626,7 @@ export class SlateMcpServer {
             const node: SlateNode = {
                 name: initialNode.name,
                 ...(itemLanguage !== 'python' ? { language: itemLanguage } : {}),
-                ...(existingNode?.kind !== undefined ? { kind: existingNode.kind } : {}),
+                ...(nodeKindOut !== undefined ? { kind: nodeKindOut } : {}),
                 ...(ownerId !== undefined ? { classOwner: ownerId } : {}),
                 intent,
                 contract,
@@ -1589,6 +1683,11 @@ export class SlateMcpServer {
         name?: string;
         signature?: string;
         intent?: string;
+        language?: string;
+        modulePath?: string;
+        extension?: string;
+        exported?: boolean;
+        defaultExport?: boolean;
         contract?: string;
         decorators?: unknown;
         fields?: unknown;
@@ -1609,6 +1708,14 @@ export class SlateMcpServer {
         if (existingNode && existingNode.kind !== 'class') {
             throw new Error(`Node "${nodeId}" already exists and is not a class frame.`);
         }
+        const configText = await this.readTextIfExists(CONFIG_PATH);
+        const rawProjectLang = configText ? parseConfig(configText).language : 'python';
+        const projectLanguage = tryNormalizeLanguage(rawProjectLang) ?? 'python';
+        const rawLang = args.language ?? existingNode?.language;
+        const itemLanguage = rawLang ? tryNormalizeLanguage(rawLang) : projectLanguage;
+        if (!itemLanguage || !['python', 'typescript', 'javascript'].includes(itemLanguage)) {
+            throw new Error(`Unsupported class language "${rawLang}"; expected python, typescript, or javascript.`);
+        }
         const decorators = args.decorators !== undefined
             ? (Array.isArray(args.decorators) && args.decorators.every(d => typeof d === 'string')
                 ? args.decorators
@@ -1625,13 +1732,20 @@ export class SlateMcpServer {
             fields,
             decorators,
             args.contract ?? existingNode?.contract ?? '',
+            {
+                language: itemLanguage,
+                exported: args.exported,
+                defaultExport: args.defaultExport,
+                extension: args.extension ?? (typeof existingNode?.extra?.extension === 'string' ? existingNode.extra.extension : undefined),
+                modulePath: args.modulePath ?? (typeof existingNode?.extra?.modulePath === 'string' ? existingNode.extra.modulePath : undefined),
+            },
         );
         const leafName = nodeId.split('/').pop() ?? nodeId;
         if (frame.name !== leafName) {
             throw new Error(`Class signature name "${frame.name}" does not match provided node name "${nodeId}".`);
         }
         const imports = args.imports !== undefined
-            ? this.normalizeStubImports(args.imports, 'python', nodeId)
+            ? this.normalizeStubImports(args.imports, itemLanguage, nodeId)
             : (existingNode?.imports ?? []);
         const context = args.context !== undefined
             ? (Array.isArray(args.context) && args.context.every(c => typeof c === 'string')
@@ -1641,6 +1755,7 @@ export class SlateMcpServer {
 
         const node: SlateNode = {
             ...frame,
+            ...(itemLanguage !== 'python' ? { language: itemLanguage } : {}),
             context,
             examples: existingNode?.examples ?? [],
             describedBy: existingNode?.describedBy ?? 'human',
@@ -1648,7 +1763,7 @@ export class SlateMcpServer {
             ...(existingNode?.order !== undefined ? { order: existingNode.order } : {}),
             imports,
             uses: existingNode?.uses ?? [],
-            extra: { ...(existingNode?.extra ?? {}) },
+            extra: { ...(existingNode?.extra ?? {}), ...(frame.extra ?? {}) },
         };
 
         await this.writeJsonFile(nodeRelPath, serializeNode(node));
@@ -1660,10 +1775,11 @@ export class SlateMcpServer {
         }
         if (this.bridge?.onStubDefined) await this.bridge.onStubDefined(nodeId);
 
-        const meta = extractClassFrameMetadata(node.code);
+        const meta = extractClassFrameMetadata(node.code, itemLanguage);
         return {
             ok: true,
             nodeId,
+            language: itemLanguage,
             kind: 'class',
             bases: meta.bases,
             decorators: meta.decorators,

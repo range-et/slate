@@ -136,7 +136,7 @@ describe('TypeScript & JavaScript Adapter (ts_adapter.ts)', () => {
             ['nested_function', 'fetchScore.normalize', 'provisional'],
             ['function', 'computeBonus', 'provisional'],
             ['class', 'ScoreService', 'provisional'],
-            ['method', 'ScoreService.__init__', 'provisional'],
+            ['method', 'ScoreService.constructor', 'provisional'],
             ['method', 'ScoreService.format', 'provisional'],
         ]);
 

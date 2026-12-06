@@ -28,8 +28,8 @@ export const EMBEDDED_NODE_SCHEMA = {
         },
         kind: {
             type: 'string',
-            enum: ['prelude', 'epilogue', 'class'],
-            description: 'Special node kind: module state (`prelude`/`epilogue`) or class frame container (`class`)',
+            enum: ['prelude', 'epilogue', 'class', 'type'],
+            description: 'Special node kind: module state (`prelude`/`epilogue`), class frame container (`class`), or TypeScript interface/type declaration (`type`)',
         },
         classOwner: {
             type: 'string',
@@ -165,7 +165,7 @@ export const EMBEDDED_NODE_SCHEMA = {
         },
         code: {
             type: 'array',
-            description: 'Python source lines bounded by JPL-60 (<=60 lines per atomic function/method node; class frames and module state are exempt)',
+            description: 'Python source lines bounded by JPL-60 (<=60 lines per atomic function/method node; class frames, type declarations, and module state are exempt)',
             items: {
                 type: 'string',
             },
@@ -174,7 +174,7 @@ export const EMBEDDED_NODE_SCHEMA = {
     if: {
         properties: {
             kind: {
-                enum: ['class', 'prelude', 'epilogue'],
+                enum: ['class', 'prelude', 'epilogue', 'type'],
             },
         },
         required: ['kind'],
