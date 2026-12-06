@@ -1332,10 +1332,7 @@ function tsClassConstructorSignature(
         const parsed = parseTsMethodNode(`${ctorNode.code.join('\n')}\n`, `<sig>${ext}`).units;
         const ctorUnit = parsed.find(item => item.parentId === null && item.kind === 'method');
         if (ctorUnit) {
-            const rawParams = ctorUnit.params ?? [];
-            const params = rawParams[0]?.name === 'self' || rawParams[0]?.name === 'cls'
-                ? rawParams.slice(1)
-                : rawParams;
+            const params = (ctorUnit.params ?? []).filter(p => p.name !== 'this');
             return { name: classNode.name, params, returns: classNode.name };
         }
     }
@@ -1495,19 +1492,22 @@ export function compileTypeScript(
             ? ownerNode.extra.modulePath.trim()
             : (ownerFolder ? `${ownerFolder}${ownerExt}` : `${rootModule}${ownerExt}`);
 
-        const seenNames = new Map<string, { id: string; accessor: 'get' | 'set' | null }>();
+        const seenSlots = new Map<string, { method?: string; get?: string; set?: string }>();
         for (const [methodId, methodNode] of methodList) {
             const mods = extractTsMethodModifiers(`${methodNode.code.join('\n')}\n`, `${methodId}${ownerExt}`);
-            const prev = seenNames.get(methodNode.name);
-            const isAccessorPair = Boolean(
-                prev
-                && ((prev.accessor === 'get' && mods.accessor === 'set')
-                    || (prev.accessor === 'set' && mods.accessor === 'get')),
-            );
-            if (prev && !isAccessorPair) {
-                error(`${ownerFile}: duplicate method "${methodNode.name}" on class ${ownerNode.name} (${prev.id} vs ${methodId}).`);
-            } else if (!prev) {
-                seenNames.set(methodNode.name, { id: methodId, accessor: mods.accessor });
+            const slot = seenSlots.get(methodNode.name) ?? {};
+            const conflictId = mods.accessor === 'get'
+                ? (slot.get ?? slot.method)
+                : mods.accessor === 'set'
+                    ? (slot.set ?? slot.method)
+                    : (slot.method ?? slot.get ?? slot.set);
+            if (conflictId) {
+                error(`${ownerFile}: duplicate method "${methodNode.name}" on class ${ownerNode.name} (${conflictId} vs ${methodId}).`);
+            } else {
+                if (mods.accessor === 'get') slot.get = methodId;
+                else if (mods.accessor === 'set') slot.set = methodId;
+                else slot.method = methodId;
+                seenSlots.set(methodNode.name, slot);
             }
         }
     }

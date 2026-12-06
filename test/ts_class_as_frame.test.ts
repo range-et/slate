@@ -12,7 +12,9 @@ import {
     verifyProjectCi,
 } from '../vscode-extension/src/ci_verifier';
 import { compileTypeScript, tsFreeIdentifierNames } from '../vscode-extension/src/compile/ts';
+import { unitSignature } from '../vscode-extension/src/flow';
 import { buildForgePacket, validateForgeCandidate } from '../vscode-extension/src/generation';
+import { callables } from '../src/harness/graph';
 import { credentialPairingKey } from '../vscode-extension/src/llama_transport';
 import { SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
 import { portTsProject } from '../vscode-extension/src/port/ts_importer';
@@ -21,6 +23,7 @@ import {
     classFrameFromHeader,
     extractClassFrameMetadata,
     indexNode,
+    isValidTsAccessorLeafId,
     serializeNode,
     tsNodeFromSignature,
     tsTypeNodeFromDeclaration,
@@ -1103,5 +1106,395 @@ describe('TypeScript Class-as-Frame, Type Nodes, Declaration Merging & ESM Verif
                 await fakeServer.close();
             }
         }, 30_000);
+    });
+
+    describe('PR #69 Greptile review regressions (#1-#9)', () => {
+        it('#1-#3: preserves shared-line fields, keeps arrow-field classes monolithic, and reserves declared __type names in portTsProject', () => {
+            // #1: Field and method sharing the same line (`x = 1; f(): number { ... }`)
+            const sharedLineSrc = [
+                'export class SharedLineClass {',
+                '    x: number = 1; f(): number { return this.x; }',
+                '}',
+            ].join('\n');
+            const sharedPorted = portTsProject({ 'shared.ts': sharedLineSrc }, 'typescript', { splitClasses: true });
+            expect(sharedPorted.report.warnings).toEqual([]);
+            const sharedFrame = sharedPorted.nodes.get('shared/SharedLineClass')!;
+            const sharedMethod = sharedPorted.nodes.get('shared/SharedLineClass/f')!;
+            expect(sharedFrame.code.join('\n')).toContain('x: number = 1;');
+            expect(sharedMethod.code.join('\n')).toBe('f(): number { return this.x; }');
+            const sharedCompiled = compileTypeScript(sharedPorted.nodes, { slate: 3, name: 'shared', language: 'typescript' });
+            expect(sharedCompiled.diagnostics).toEqual([]);
+            expect(parseTsModule(sharedCompiled.files.get('shared.ts')!, 'shared.ts').valid).toBe(true);
+
+            // #2: Arrow-function / function-expression property keeps class monolithic instead of emitting invalid kind: 'class' frame
+            const arrowFieldSrc = [
+                'export class ArrowHandler {',
+                '    handler = (): number => 1;',
+                '}',
+            ].join('\n');
+            const arrowPorted = portTsProject({ 'arrow.ts': arrowFieldSrc }, 'typescript', { splitClasses: true });
+            expect(arrowPorted.report.warnings.some(w => w.includes('function-valued property "handler"'))).toBe(true);
+            const arrowNode = arrowPorted.nodes.get('arrow/ArrowHandler')!;
+            expect(arrowNode.kind).toBeUndefined();
+
+            // #3: Real function named Foo__type declared later in file must not be overwritten by merged interface Foo
+            const collideSrc = [
+                'export interface Foo {',
+                '    x: number;',
+                '}',
+                'export class Foo {',
+                '    x: number = 1;',
+                '}',
+                'export function Foo__type(): number {',
+                '    return 1;',
+                '}',
+            ].join('\n');
+            const collidePorted = portTsProject({ 'collide.ts': collideSrc }, 'typescript', { splitClasses: true });
+            expect(collidePorted.nodes.has('collide/Foo')).toBe(true);
+            expect(collidePorted.nodes.has('collide/Foo__type')).toBe(true);
+            expect(collidePorted.nodes.has('collide/Foo__type_2')).toBe(true);
+            expect(collidePorted.nodes.get('collide/Foo__type')!.code.join('\n')).toContain('function Foo__type');
+            expect(collidePorted.nodes.get('collide/Foo__type_2')!.kind).toBe('type');
+            expect(collidePorted.nodes.get('collide/Foo__type_2')!.code.join('\n')).toContain('interface Foo');
+        });
+
+        it('#4 & #8: allows accessor __get/__set leaf IDs in indexNode and slate_define_stub while rejecting repeated accessors on compile', async () => {
+            expect(isValidTsAccessorLeafId('factor__get', 'factor', 'get')).toBe(true);
+            expect(isValidTsAccessorLeafId('factor__set', 'factor', 'set')).toBe(true);
+            expect(isValidTsAccessorLeafId('factor__set', 'factor', 'get')).toBe(false);
+            expect(isValidTsAccessorLeafId('factor__set', 'factor', null)).toBe(false);
+
+            const setterNode = makeTsNode({
+                name: 'factor',
+                classOwner: 'ui/Box',
+                code: ['set factor(next: number) {', '    this._factor = next;', '}'],
+            });
+            const setterIdx = indexNode('slate/nodes/ui/Box/factor__set.json', serializeNode(setterNode), 'typescript', 3);
+            expect(setterIdx.document.diagnostics).toEqual([]);
+            expect(setterIdx.document.units[0]?.id).toBe('ui/Box/factor__set');
+
+            const mismatchedIdx = indexNode('slate/nodes/ui/Box/factor__get.json', serializeNode(setterNode), 'typescript', 3);
+            expect(mismatchedIdx.document.diagnostics.some(d => d.code === 'node-name-mismatch')).toBe(true);
+
+            const root = await makeTempDir('slate-accessor-mcp-');
+            await fs.mkdir(path.join(root, 'slate', 'nodes'), { recursive: true });
+            await fs.mkdir(path.join(root, 'slate', 'flows'), { recursive: true });
+            await fs.writeFile(
+                path.join(root, 'slate', 'slate.json'),
+                JSON.stringify({ slate: 3, name: 'acc_demo', language: 'typescript' }, null, 2),
+                'utf8',
+            );
+            const server = new SlateMcpServer(root, undefined, { isTrusted: true });
+            try {
+                const clsRes = await server.callTool('slate_define_class', {
+                    name: 'ui/Box',
+                    language: 'typescript',
+                    exported: true,
+                    signature: 'class Box',
+                    intent: 'Box value holder',
+                    contract: 'Holds numeric factor',
+                    fields: ['private _factor: number = 1;'],
+                });
+                expect(clsRes.isError, JSON.stringify(clsRes)).toBe(false);
+
+                const pairRes = await server.callTool('slate_define_stub', {
+                    stubs: [
+                        {
+                            name: 'ui/Box/factor',
+                            language: 'typescript',
+                            classOwner: 'ui/Box',
+                            signature: 'get factor(): number',
+                            intent: 'Read factor',
+                            contract: 'Returns factor',
+                        },
+                        {
+                            name: 'ui/Box/factor__set',
+                            language: 'typescript',
+                            classOwner: 'ui/Box',
+                            signature: 'set factor(next: number)',
+                            intent: 'Write factor',
+                            contract: 'Sets factor',
+                        },
+                    ],
+                });
+                expect(pairRes.isError, JSON.stringify(pairRes)).toBe(false);
+
+                // Mismatched leaf suffix for regular method must still fail
+                const badLeafRes = await server.callTool('slate_define_stub', {
+                    name: 'ui/Box/scale__set',
+                    language: 'typescript',
+                    classOwner: 'ui/Box',
+                    signature: 'public scale(v: number): number',
+                    intent: 'Bad leaf name',
+                    contract: 'Should fail',
+                });
+                expect(badLeafRes.isError).toBe(true);
+            } finally {
+                server.close();
+            }
+
+            // #8: Duplicate setter alongside valid getter must trigger compile error
+            const dupSetterNodes = new Map<string, SlateNode>([
+                [
+                    'ui/Box',
+                    makeTsNode({
+                        name: 'Box',
+                        kind: 'class',
+                        code: ['export class Box {', '    private _factor: number = 1;', '}'],
+                    }),
+                ],
+                [
+                    'ui/Box/factor',
+                    makeTsNode({
+                        name: 'factor',
+                        classOwner: 'ui/Box',
+                        code: ['get factor(): number {', '    return this._factor;', '}'],
+                    }),
+                ],
+                [
+                    'ui/Box/factor__set',
+                    makeTsNode({
+                        name: 'factor',
+                        classOwner: 'ui/Box',
+                        code: ['set factor(next: number) {', '    this._factor = next;', '}'],
+                    }),
+                ],
+                [
+                    'ui/Box/factor__set_dup',
+                    makeTsNode({
+                        name: 'factor',
+                        classOwner: 'ui/Box',
+                        code: ['set factor(next: number) {', '    this._factor = next * 2;', '}'],
+                    }),
+                ],
+            ]);
+            const dupCompile = compileTypeScript(dupSetterNodes, { slate: 3, name: 'acc_dup', language: 'typescript' });
+            expect(dupCompile.diagnostics.some(d => d.severity === 'error' && d.message.includes('duplicate method "factor"'))).toBe(true);
+        });
+
+        it('#5: runs structured cases on owned TS get and set accessors without calling them as functions', async () => {
+            const ws = await makeTempDir('slate-accessor-cases-');
+            const boxFrame = makeTsNode({
+                name: 'Box',
+                kind: 'class',
+                code: ['export class Box {', '    private _factor: number;', '    static _global: number = 10;', '}'],
+            });
+            const ctorNode = makeTsNode({
+                name: 'constructor',
+                classOwner: 'Box',
+                code: ['constructor(initial: number) {', '    this._factor = initial;', '}'],
+            });
+            const getterNode = makeTsNode({
+                name: 'factor',
+                classOwner: 'Box',
+                code: ['get factor(): number {', '    return this._factor;', '}'],
+                cases: [{ name: 'read', init: [7], expected: 7 }],
+            });
+            const setterNode = makeTsNode({
+                name: 'factor',
+                classOwner: 'Box',
+                code: [
+                    'set factor(next: number) {',
+                    '    if (next < 0) throw new Error("negative factor");',
+                    '    this._factor = next;',
+                    '}',
+                ],
+                cases: [
+                    { name: 'assign_ok', init: [1], inputs: { next: 9 }, expected: 9 },
+                    { name: 'assign_err', init: [1], inputs: { next: -2 }, expectedError: 'negative factor' },
+                ],
+            });
+            const staticGetterNode = makeTsNode({
+                name: 'globalFactor',
+                classOwner: 'Box',
+                code: ['static get globalFactor(): number {', '    return Box._global;', '}'],
+                cases: [{ name: 'static_read', expected: 10 }],
+            });
+
+            const allNodes = new Map<string, SlateNode>([
+                ['Box', boxFrame],
+                ['Box/constructor', ctorNode],
+                ['Box/factor', getterNode],
+                ['Box/factor__set', setterNode],
+                ['Box/globalFactor', staticGetterNode],
+            ]);
+
+            for (const [id, targetNode] of [
+                ['Box/factor', getterNode],
+                ['Box/factor__set', setterNode],
+                ['Box/globalFactor', staticGetterNode],
+            ] as const) {
+                const deps = collectExpandedDependencies(id, targetNode, allNodes).dependencies;
+                const res = await runNodeVerification({
+                    nodeId: id,
+                    node: targetNode,
+                    dependencies: deps,
+                    language: 'typescript',
+                    isTrusted: true,
+                    workspaceRoot: ws,
+                    runPydantic: false,
+                    runPytest: false,
+                    runMutmut: false,
+                });
+                expect(res.state, `${id}: ${res.traceback ?? res.diagnostics?.join('\n')}`).toBe('passed');
+            }
+        }, 20_000);
+
+        it('#6: preserves TS constructor parameters named self or cls across compileTypeScript, flow.unitSignature, and graph.callables', () => {
+            const clsNode = makeTsNode({
+                name: 'Pair',
+                kind: 'class',
+                code: ['export class Pair {', '    label: string;', '    count: number;', '}'],
+            });
+            const ctorNode = makeTsNode({
+                name: 'constructor',
+                classOwner: 'Pair',
+                code: ['constructor(self: string, count: number) {', '    this.label = self;', '    this.count = count;', '}'],
+            });
+            const mainFlow = {
+                name: 'main',
+                inputs: [
+                    { name: 'self', annotation: 'string' },
+                    { name: 'count', annotation: 'number' },
+                ],
+                outputs: [{ name: 'out', annotation: 'Pair' }],
+                instances: [{ id: 'p', node: 'Pair' }],
+                wires: [
+                    { from: 'input:self', to: 'p.in:self' },
+                    { from: 'input:count', to: 'p.in:count' },
+                    { from: 'p.out', to: 'output:out' },
+                ],
+                extra: {},
+            };
+            const compiled = compileTypeScript(
+                new Map<string, SlateNode>([
+                    ['Pair', clsNode],
+                    ['Pair/constructor', ctorNode],
+                ]),
+                { slate: 3, name: 'ctor_self', language: 'typescript' },
+                new Map([['main', mainFlow]]),
+            );
+            expect(compiled.diagnostics).toEqual([]);
+            const mainTs = compiled.files.get('ctor_self.ts')!;
+            expect(mainTs).toContain('new Pair(self, count)');
+
+            const monoUnits = parseTsModule(
+                'export class Mono { constructor(self: string, count: number) { void self; void count; } }',
+                'mono.ts',
+            ).units;
+            const monoClass = monoUnits.find(u => u.parentId === null && u.name === 'Mono')!;
+            expect(unitSignature(monoClass, monoUnits).params.map(p => p.name)).toEqual(['self', 'count']);
+
+            const idxClass = indexNode('slate/nodes/Pair.json', serializeNode(clsNode), 'typescript', 3).document;
+            const idxCtor = indexNode('slate/nodes/Pair/constructor.json', serializeNode(ctorNode), 'typescript', 3).document;
+            const cbs = callables({
+                revision: 1,
+                projectName: 'ctor_self',
+                documents: [idxClass, idxCtor],
+            });
+            expect(cbs.get('Pair')?.signature.params.map(p => p.name)).toEqual(['self', 'count']);
+        });
+
+        it('#7 & #9: detects ESM re-exports (`export ... from`) and rewrites mock-to-mock imports under both CJS and ESM', async () => {
+            // #7: export { Vector3 } from 'esm-only-pkg' inside workspace barrel must trigger ESM .mjs execution
+            const esmWs = await makeTempDir('slate-esm-reexport-');
+            const pkgDir = path.join(esmWs, 'node_modules', 'esm-only-vec');
+            await fs.mkdir(pkgDir, { recursive: true });
+            await fs.writeFile(
+                path.join(pkgDir, 'package.json'),
+                JSON.stringify({
+                    name: 'esm-only-vec',
+                    version: '1.0.0',
+                    type: 'module',
+                    exports: { '.': { types: './index.d.ts', import: './index.js' } },
+                }),
+                'utf8',
+            );
+            await fs.writeFile(
+                path.join(pkgDir, 'index.d.ts'),
+                'export declare function vecLenSq(x: number, y: number): number;\n',
+                'utf8',
+            );
+            await fs.writeFile(
+                path.join(pkgDir, 'index.js'),
+                'export function vecLenSq(x, y) { return x * x + y * y; }\n',
+                'utf8',
+            );
+            await fs.mkdir(path.join(esmWs, 'src'), { recursive: true });
+            await fs.writeFile(
+                path.join(esmWs, 'src', 'barrel.ts'),
+                "export { vecLenSq } from 'esm-only-vec';\n",
+                'utf8',
+            );
+
+            const consumer = makeTsNode({
+                name: 'useBarrelEsm',
+                imports: ["import { vecLenSq } from './barrel';"],
+                code: ['export function useBarrelEsm(x: number, y: number): number {', '    return vecLenSq(x, y);', '}'],
+                cases: [{ name: 'barrel_esm', inputs: { x: 3, y: 4 }, expected: 25 }],
+            });
+            const reexportRes = await runNodeVerification({
+                nodeId: 'useBarrelEsm',
+                node: consumer,
+                allNodes: new Map([['useBarrelEsm', consumer]]),
+                language: 'typescript',
+                isTrusted: true,
+                workspaceRoot: esmWs,
+                runPydantic: false,
+                runPytest: false,
+                runMutmut: false,
+            });
+            expect(reexportRes.state, reexportRes.traceback).toBe('passed');
+
+            // #9: Mock-to-mock imports under CJS and ESM modes
+            const mockNode = makeTsNode({
+                name: 'renderScene',
+                imports: ["import { render } from 'virtual-renderer';"],
+                code: ['export function renderScene(tag: string): string {', '    return render(tag);', '}'],
+                cases: [{ name: 'mock_chain', inputs: { tag: 'pgl' }, expected: 'rendered:scene:pgl' }],
+            });
+            const cjsMockRes = await runNodeVerification({
+                nodeId: 'renderScene',
+                node: mockNode,
+                allNodes: new Map([['renderScene', mockNode]]),
+                language: 'typescript',
+                isTrusted: true,
+                workspaceRoot: esmWs,
+                runPydantic: false,
+                runPytest: false,
+                runMutmut: false,
+                moduleMocks: {
+                    'virtual-renderer': "import { makeScene } from 'virtual-scene'; export function render(tag: string): string { return `rendered:${makeScene(tag)}`; }",
+                    'virtual-scene': 'export function makeScene(tag: string): string { return `scene:${tag}`; }',
+                },
+            });
+            expect(cjsMockRes.state, cjsMockRes.traceback).toBe('passed');
+
+            const esmMockNode = makeTsNode({
+                name: 'renderEsmScene',
+                imports: [
+                    "import { render } from 'virtual-renderer';",
+                    "import { vecLenSq } from 'esm-only-vec';",
+                ],
+                code: ['export function renderEsmScene(tag: string, x: number): string {', '    return `${render(tag)}:${vecLenSq(x, 0)}`;', '}'],
+                cases: [{ name: 'esm_mock_chain', inputs: { tag: 'pgl', x: 5 }, expected: 'rendered:scene:pgl:25' }],
+            });
+            const esmMockRes = await runNodeVerification({
+                nodeId: 'renderEsmScene',
+                node: esmMockNode,
+                allNodes: new Map([['renderEsmScene', esmMockNode]]),
+                language: 'typescript',
+                isTrusted: true,
+                workspaceRoot: esmWs,
+                runPydantic: false,
+                runPytest: false,
+                runMutmut: false,
+                moduleMocks: {
+                    'virtual-renderer': "import { makeScene } from 'virtual-scene'; export function render(tag: string): string { return `rendered:${makeScene(tag)}`; }",
+                    'virtual-scene': 'export function makeScene(tag: string): string { return `scene:${tag}`; }',
+                },
+            });
+            expect(esmMockRes.state, esmMockRes.traceback).toBe('passed');
+        }, 20_000);
     });
 });

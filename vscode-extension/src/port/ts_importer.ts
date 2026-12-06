@@ -3,6 +3,7 @@ import * as ts from 'typescript';
 import { codeLines, normalizeLanguage, type CanonicalLanguage } from '../language_types';
 import { EPILOGUE, PRELUDE, type PortReport } from './python_importer';
 import type { NodeKind, SlateNode } from '../slate_folder';
+import { extractClassFrameMetadata } from '../slate_folder';
 import {
     parseTsModule,
     scriptKindForPath,
@@ -92,6 +93,20 @@ function splitTsClassNode(
         return null;
     }
 
+    for (const member of stmt.members) {
+        if (ts.isPropertyDeclaration(member) && member.initializer) {
+            let init: ts.Expression = member.initializer;
+            while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) {
+                init = init.expression;
+            }
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+                const propName = member.name.getText(sf).trim();
+                warnings.push(`${filePath}: class ${className} kept monolithic (contains function-valued property "${propName}").`);
+                return null;
+            }
+        }
+    }
+
     const rawMethods: Array<{ name: string; from: number; memberStart: number; to: number }> = [];
     for (const member of stmt.members) {
         if (
@@ -129,13 +144,28 @@ function splitTsClassNode(
     }
 
     const methods: TsSplitMethod[] = rawMethods.map(m => {
-        const lineStart = source.lastIndexOf('\n', m.memberStart - 1) + 1;
-        const baseIndent = source.slice(lineStart, m.memberStart).match(/^[ \t]*/)?.[0].length ?? 0;
-        const fromAtLineStart = source.lastIndexOf('\n', m.from - 1) + 1;
-        const rawSlice = source.slice(fromAtLineStart, m.to);
+        const fromLineStart = source.lastIndexOf('\n', m.from - 1) + 1;
+        const memberLineStart = source.lastIndexOf('\n', m.memberStart - 1) + 1;
+        const prefixOnFromLine = source.slice(fromLineStart, m.from);
+        const hasLeadingCode = !/^[ \t]*$/.test(prefixOnFromLine);
+        const memberIndent = source.slice(memberLineStart, m.memberStart).match(/^[ \t]*/)?.[0].length ?? 0;
+
+        if (!hasLeadingCode) {
+            const rawSlice = source.slice(fromLineStart, m.to);
+            return {
+                name: m.name,
+                code: dedentTsBlock(rawSlice, memberIndent).trimEnd(),
+            };
+        }
+
+        const rawSlice = source.slice(m.from, m.to);
+        const nlIdx = rawSlice.indexOf('\n');
+        const normalizedCode = nlIdx < 0
+            ? rawSlice.trimStart().trimEnd()
+            : `${rawSlice.slice(0, nlIdx).trimStart()}\n${dedentTsBlock(rawSlice.slice(nlIdx + 1), memberIndent)}`.trimEnd();
         return {
             name: m.name,
-            code: dedentTsBlock(rawSlice, baseIndent).trimEnd(),
+            code: normalizedCode,
         };
     });
 
@@ -143,18 +173,28 @@ function splitTsClassNode(
     let cursor = classFrom;
     const stmtEnd = stmt.getEnd();
     for (const m of rawMethods) {
-        const cutFrom = source.lastIndexOf('\n', m.from - 1) + 1;
+        const fromLineStart = source.lastIndexOf('\n', m.from - 1) + 1;
+        const prefixOnFromLine = source.slice(fromLineStart, m.from);
+        const hasLeadingCode = !/^[ \t]*$/.test(prefixOnFromLine);
+        const cutFrom = hasLeadingCode ? m.from : fromLineStart;
         segments.push(source.slice(cursor, Math.max(cursor, cutFrom)));
         cursor = m.to;
         if (cursor < stmtEnd && source[cursor] === ';') cursor++;
         while (cursor < stmtEnd && (source[cursor] === ' ' || source[cursor] === '\t')) cursor++;
-        if (cursor < stmtEnd && source[cursor] === '\r') cursor++;
-        if (cursor < stmtEnd && source[cursor] === '\n') cursor++;
+        if (!hasLeadingCode) {
+            if (cursor < stmtEnd && source[cursor] === '\r') cursor++;
+            if (cursor < stmtEnd && source[cursor] === '\n') cursor++;
+        }
     }
     segments.push(source.slice(cursor, stmtEnd));
-    let frameCode = segments.join('').replace(/\r\n?/g, '\n').replace(/\n[ \t]*\n\}/g, '\n}').trimEnd();
+    let frameCode = segments.join('').replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]*\n\}/g, '\n}').trimEnd();
     // Collapse `class Foo {\n}` cleanly
     frameCode = frameCode.replace(/\{\n[ \t]*\}$/, '{}');
+    const frameLang = filePath.endsWith('.js') || filePath.endsWith('.jsx') ? 'javascript' : 'typescript';
+    if (extractClassFrameMetadata(frameCode, frameLang).hasMethods) {
+        warnings.push(`${filePath}: class ${className} kept monolithic (frame contains method-like members).`);
+        return null;
+    }
     const checkSf = ts.createSourceFile(filePath, `${frameCode}\n`, ts.ScriptTarget.Latest, true, scriptKindForPath(filePath, frameCode));
     const parseDiags = (checkSf as unknown as { parseDiagnostics?: readonly unknown[] }).parseDiagnostics ?? [];
     if (parseDiags.length > 0) {
@@ -224,15 +264,23 @@ function scanTsModule(
     const defined = new Set<string>();
     let bucket: 'prelude' | 'epilogue' = 'prelude';
 
+    const reservedDeclNames = new Set<string>();
+    for (const stmt of sf.statements) {
+        const info = topLevelDefinitionInfo(stmt, sf);
+        if (info && info.name !== PRELUDE && info.name !== EPILOGUE) {
+            reservedDeclNames.add(info.name);
+        }
+    }
+
     const usedStorageNames = new Set<string>();
     const allocateStorageName = (baseName: string, suffix: string): string => {
         let candidate = `${baseName}${suffix}`;
-        if (!usedStorageNames.has(candidate)) {
+        if (!usedStorageNames.has(candidate) && !reservedDeclNames.has(candidate)) {
             usedStorageNames.add(candidate);
             return candidate;
         }
         let n = 2;
-        while (usedStorageNames.has(`${baseName}${suffix}_${n}`)) n++;
+        while (usedStorageNames.has(`${baseName}${suffix}_${n}`) || reservedDeclNames.has(`${baseName}${suffix}_${n}`)) n++;
         candidate = `${baseName}${suffix}_${n}`;
         usedStorageNames.add(candidate);
         return candidate;

@@ -356,7 +356,9 @@ export function callables(snapshot: HarnessSnapshot): Map<string, { signature: C
             const sig = ownedInit
                 ? {
                     name: top.name,
-                    params: (ownedInit.params ?? []).filter((p, idx) => !(idx === 0 && (p.name === 'self' || p.name === 'cls'))),
+                    params: ownedInit.name === '__init__'
+                        ? (ownedInit.params ?? []).filter((p, idx) => !(idx === 0 && (p.name === 'self' || p.name === 'cls')))
+                        : (ownedInit.params ?? []).filter(p => p.name !== 'this'),
                     returns: top.name,
                 }
                 : unitSignature(top, document.units);

@@ -13,7 +13,7 @@ import {
     parseEndpoint, pathForFlowId, removeInstances, serializeFlow, parseFlow
 } from '../flow';
 import {
-    assertSafeNodeId, classFrameFromHeader, codeLines, CONFIG_PATH, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, NODES_DIR,
+    assertSafeNodeId, classFrameFromHeader, codeLines, CONFIG_PATH, emptyLayout, extractClassFrameMetadata, indexNode, isValidTsAccessorLeafId, LAYOUT_PATH, NODES_DIR,
     nodeFromSignature, nodeIdForPath, parseConfig, parseLayout, parseNode,
     pathForNodeId, serializeConfig, serializeLayout, serializeNode,
     tsNodeFromSignature, tsTypeNodeFromDeclaration, validateNodeStub, validateStubBody, validateTsStubBody,
@@ -28,7 +28,7 @@ import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../live
 import { assertPathInsideRealDir, assertSafeCompileOutDir, caseCollisionKey } from '../path_safety';
 import { parseProseNode, proseStub } from '../prose_adapter';
 import { identifierNames, isForbiddenSlateModule, parseModule, splitImport } from '../python_adapter';
-import { splitTsImport, tsIdentifierNames } from '../ts_adapter';
+import { extractTsMethodModifiers, splitTsImport, tsIdentifierNames } from '../ts_adapter';
 import { buildUsageIndex } from '../usage_index';
 
 export { validateStubBody, type StubValidationResult };
@@ -1568,7 +1568,10 @@ export class SlateMcpServer {
                     initialNode = tsNodeFromSignature(signature, intent, itemLanguage, ext, {
                         classOwner: ownerId,
                     });
-                    if (initialNode.name !== name && name.split('/').pop() !== initialNode.name) {
+                    const leafName = name.split('/').pop() ?? name;
+                    const methodMods = ownerId ? extractTsMethodModifiers(initialNode.code.join('\n'), `<stub>${ext}`) : null;
+                    const isAccessorLeaf = Boolean(ownerId && methodMods && isValidTsAccessorLeafId(leafName, initialNode.name, methodMods.accessor));
+                    if (initialNode.name !== name && leafName !== initialNode.name && !isAccessorLeaf) {
                         throw new Error(`Signature function name "${initialNode.name}" does not match provided name "${name}".`);
                     }
                     const rawBody = (item.body ?? '').trim();

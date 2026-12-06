@@ -608,13 +608,20 @@ export function parseTsMethodNode(
 
     const nodeName = nodeId?.split('/').pop();
     const directMethods = detailed.units.filter(u => u.parentId === holderUnit.id && u.kind === 'method');
+    const singleImplMember = implementedMembers[0];
+    const memberAccessor = ts.isGetAccessorDeclaration(singleImplMember)
+        ? 'get'
+        : ts.isSetAccessorDeclaration(singleImplMember)
+            ? 'set'
+            : null;
     const remappedIds = new Map<string, string>();
     const promotedUnits: ParsedUnit[] = [];
 
     for (const unit of detailed.units) {
         if (unit.id === holderUnit.id) continue;
         if (unit.parentId === holderUnit.id && unit.kind === 'method') {
-            const isNode = nodeName !== undefined && unit.name === nodeName && directMethods.length === 1;
+            const accessorLeafMatch = memberAccessor !== null && nodeName === `${unit.name}__${memberAccessor}`;
+            const isNode = nodeName !== undefined && (unit.name === nodeName || accessorLeafMatch) && directMethods.length === 1;
             const nextId = isNode ? nodeId! : stableTsId(documentPath, 'method', unit.name);
             remappedIds.set(unit.id, nextId);
             promotedUnits.push({

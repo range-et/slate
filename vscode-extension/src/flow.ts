@@ -268,9 +268,9 @@ export function unitSignature(unit: ParsedUnit, units: ParsedUnit[]): CallableSi
             candidate => candidate.parentId === unit.id && (candidate.name === '__init__' || candidate.name === 'constructor'),
         );
         const rawParams = init?.params ?? [];
-        const params = rawParams[0]?.name === 'self' || rawParams[0]?.name === 'cls'
+        const params = init?.name === '__init__' && (rawParams[0]?.name === 'self' || rawParams[0]?.name === 'cls')
             ? rawParams.slice(1)
-            : rawParams;
+            : rawParams.filter(p => p.name !== 'this');
         return { name: unit.name, params, returns: unit.name };
     }
     return { name: unit.name, params: unit.params ?? [], returns: unit.returnAnnotation ?? null };

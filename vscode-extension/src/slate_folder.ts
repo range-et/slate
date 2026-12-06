@@ -17,10 +17,21 @@ import { parseProseModule } from './prose_adapter';
 import {
     checkTsNodeCode,
     classifyTsDeclaration,
+    extractTsMethodModifiers,
     parseTsMethodNode,
     parseTsModule,
     scriptKindForPath,
 } from './ts_adapter';
+
+/** True when a TS/JS owned-method node's leaf file ID matches `<name>__get` or `<name>__set` for that accessor kind. */
+export function isValidTsAccessorLeafId(
+    leafId: string,
+    memberName: string,
+    accessor: 'get' | 'set' | null,
+): boolean {
+    return (accessor === 'get' && leafId === `${memberName}__get`)
+        || (accessor === 'set' && leafId === `${memberName}__set`);
+}
 
 export {
     codeLines,
@@ -628,7 +639,14 @@ export function indexNode(
         const isMergedTypeId = isTypeNode
             && leafId.startsWith(node.name)
             && /^__type(?:_\d+)?$/.test(leafId.slice(node.name.length));
-        if (leafId !== node.name && !isOverloadId && !isMergedTypeId) {
+        const isAccessorId = Boolean(node.classOwner)
+            && (canonical === 'typescript' || canonical === 'javascript')
+            && isValidTsAccessorLeafId(
+                leafId,
+                node.name,
+                extractTsMethodModifiers(code, `${nodeId}${canonical === 'javascript' ? '.js' : '.ts'}`).accessor,
+            );
+        if (leafId !== node.name && !isOverloadId && !isMergedTypeId && !isAccessorId) {
             diagnostics.push({ code: 'node-name-mismatch', message: `File name must match name "${node.name}".`, range: ZERO_RANGE });
         }
         if (options?.checkJpl60) {

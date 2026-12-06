@@ -670,7 +670,8 @@ export function formatCasesAsTs(
     const methodMods = isMethod ? extractTsMethodModifiers(codeText(node), `<cases>${extHint}`) : null;
     const isConstructor = options?.isConstructor ?? (Boolean(isMethod) && (node.name === 'constructor' || methodMods?.isConstructor === true));
     const isStaticMethod = options?.isStaticMethod ?? Boolean(methodMods?.isStatic);
-    const paramNames = (targetUnit?.params ?? []).filter(p => p.name !== 'this' && p.name !== 'self').map(p => p.name);
+    const accessorKind = isMethod ? (methodMods?.accessor ?? null) : null;
+    const paramNames = (targetUnit?.params ?? []).filter(p => p.name !== 'this').map(p => p.name);
     const hasAwaitInCodeCase = cases.some(
         c => c && typeof c === 'object' && typeof (c as { code?: unknown }).code === 'string' && /\bawait\b/.test((c as { code: string }).code),
     );
@@ -750,11 +751,31 @@ export function formatCasesAsTs(
             }
         }
 
+        if (formattedArgs === null && accessorKind === 'get') {
+            formattedArgs = '';
+        }
+
         let callExpr: string | null = null;
         if (formattedArgs !== null) {
             if (options?.ownerClassName) {
                 if (isConstructor) {
                     callExpr = `new ${options.ownerClassName}(${formattedArgs})`;
+                } else if (accessorKind === 'get') {
+                    if (isStaticMethod) {
+                        callExpr = `${options.ownerClassName}.${node.name}`;
+                    } else {
+                        lines.push(`    const _inst_${index} = new ${options.ownerClassName}(${formatInitArgList(obj.init)});`);
+                        callExpr = `_inst_${index}.${node.name}`;
+                    }
+                } else if (accessorKind === 'set') {
+                    if (formattedArgs.trim().length > 0) {
+                        if (isStaticMethod) {
+                            callExpr = `(${options.ownerClassName}.${node.name} = ${formattedArgs})`;
+                        } else {
+                            lines.push(`    const _inst_${index} = new ${options.ownerClassName}(${formatInitArgList(obj.init)});`);
+                            callExpr = `(_inst_${index}.${node.name} = ${formattedArgs})`;
+                        }
+                    }
                 } else if (isStaticMethod) {
                     callExpr = `${options.ownerClassName}.${node.name}(${formattedArgs})`;
                 } else {
@@ -3082,6 +3103,8 @@ function collectExternalSpecifiers(sources: ReadonlyArray<{ fileName: string; co
         const visit = (astNode: ts.Node): void => {
             if (ts.isImportDeclaration(astNode) && ts.isStringLiteralLike(astNode.moduleSpecifier)) {
                 addSpec(astNode.moduleSpecifier.text);
+            } else if (ts.isExportDeclaration(astNode) && astNode.moduleSpecifier && ts.isStringLiteralLike(astNode.moduleSpecifier)) {
+                addSpec(astNode.moduleSpecifier.text);
             } else if (ts.isCallExpression(astNode) && astNode.arguments.length >= 1 && ts.isStringLiteralLike(astNode.arguments[0])) {
                 const isStaticRequire = ts.isIdentifier(astNode.expression) && astNode.expression.text === 'require' && astNode.arguments.length === 1;
                 const isDynamicImport = astNode.expression.kind === ts.SyntaxKind.ImportKeyword;
@@ -3950,6 +3973,7 @@ async function runTsNodeVerification(
         const mockModules: MockModuleSpec[] = [];
         const mockSpecToRootRel = new Map<string, string>();
         const mockSpecToNestedRel = new Map<string, string>();
+        const mockSpecToSiblingRel = new Map<string, string>();
         const mockEntries = Object.entries(rawMocks);
         if (mockEntries.length > 0) {
             const mocksDir = path.join(buildDir, '__mocks');
@@ -3962,7 +3986,15 @@ async function runTsNodeVerification(
                 mockModules.push({ specifier: spec, moduleBase, tsPath: mockTsPath, cjsPath: mockCjsPath, mjsPath: mockMjsPath, source: mockCode });
                 mockSpecToRootRel.set(spec, `./__mocks/${moduleBase}`);
                 mockSpecToNestedRel.set(spec, `../__mocks/${moduleBase}`);
+                mockSpecToSiblingRel.set(spec, `./${moduleBase}`);
             });
+            for (const mockMod of mockModules) {
+                mockMod.source = rewriteAnyModuleSpecifiers(
+                    mockMod.source,
+                    mockMod.tsPath,
+                    s => (s !== mockMod.specifier ? (mockSpecToSiblingRel.get(s) ?? null) : null),
+                );
+            }
             for (const depSpec of depModules) {
                 depSpec.source = rewriteAnyModuleSpecifiers(depSpec.source, depSpec.tsPath, s => mockSpecToRootRel.get(s) ?? null);
             }
@@ -4128,11 +4160,25 @@ async function runTsNodeVerification(
             return out;
         };
 
+        const rewriteMockRuntimeSpecs = (jsCode: string, fileLabel: string): string => {
+            if (needsEsm) {
+                return rewriteAnyModuleSpecifiers(jsCode, fileLabel, (spec) => {
+                    const mockMatch = spec.match(/^\.\/(mock_\d+)$/);
+                    if (mockMatch && mockModuleBases.has(mockMatch[1])) return `./${mockMatch[1]}.mjs`;
+                    return null;
+                });
+            }
+            return jsCode.replace(
+                /require\((['"])\.\/(mock_\d+)\1\)/g,
+                (full, quote: string, base: string) => (mockModuleBases.has(base) ? `require(${quote}./${base}.cjs${quote})` : full),
+            );
+        };
+
         if (mockTranspiled.length > 0) {
             fs.mkdirSync(path.join(buildDir, '__mocks'), { recursive: true });
             for (const item of mockTranspiled) {
                 const outPath = needsEsm ? item.mock.mjsPath : item.mock.cjsPath;
-                fs.writeFileSync(outPath, item.result.outputText, 'utf8');
+                fs.writeFileSync(outPath, rewriteMockRuntimeSpecs(item.result.outputText, item.mock.tsPath), 'utf8');
             }
         }
         if (wsExtTranspiled.length > 0) {
