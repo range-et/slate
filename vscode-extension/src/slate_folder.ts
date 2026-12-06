@@ -1290,8 +1290,32 @@ export function classFrameFromHeader(
         }
         const cls = stmts[0];
         const clsName = stmts[0].name.text;
+        for (const dec of (ts.canHaveDecorators(cls) ? ts.getDecorators(cls) ?? [] : [])) {
+            const decErr = validateTsClassDecorator(dec, sf);
+            if (decErr) throw new SlateFormatError(decErr);
+        }
+        for (const hc of cls.heritageClauses ?? []) {
+            if (hc.token === ts.SyntaxKind.ExtendsKeyword) {
+                for (const t of hc.types) {
+                    if (!isDottedTsIdentifierExpr(t.expression)) {
+                        throw new SlateFormatError(
+                            `Class frame extends clause must name a dotted identifier (refused "${t.expression.getText(sf)}").`,
+                        );
+                    }
+                }
+            }
+        }
         for (const member of cls.members) {
             if (ts.isPropertyDeclaration(member)) {
+                if (ts.isComputedPropertyName(member.name)) {
+                    throw new SlateFormatError(
+                        `Computed property names are refused in class frame fields (refused "${member.name.getText(sf)}").`,
+                    );
+                }
+                for (const dec of (ts.canHaveDecorators(member) ? ts.getDecorators(member) ?? [] : [])) {
+                    const decErr = validateTsClassDecorator(dec, sf);
+                    if (decErr) throw new SlateFormatError(decErr);
+                }
                 if (member.initializer) {
                     let init: ts.Expression = member.initializer;
                     while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) {
@@ -1300,6 +1324,11 @@ export function classFrameFromHeader(
                     if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
                         throw new SlateFormatError(
                             `Class frame body only allows typed fields/properties (refused function-valued property "${member.name.getText(sf)}"). Move methods into owned method nodes.`,
+                        );
+                    }
+                    if (!isPureTsLiteralExpr(init)) {
+                        throw new SlateFormatError(
+                            `Class frame field initializer for "${member.name.getText(sf)}" must be a pure literal value (refused: "${member.initializer.getText(sf)}").`,
                         );
                     }
                 }
@@ -1370,6 +1399,20 @@ export function classFrameFromHeader(
         : decOrClass?.name === 'ClassDefinition'
             ? decOrClass
             : null;
+    if (decOrClass?.name === 'DecoratedStatement') {
+        for (const dec of directNodeChildren(decOrClass).filter(c => c.name === 'Decorator')) {
+            const decErr = validatePythonStubDecorator(dec, normFull);
+            if (decErr) {
+                throw new SlateFormatError(decErr.reason ?? 'Invalid decorator in class frame.');
+            }
+        }
+    }
+    const argListNode = classNode ? directNodeChildren(classNode).find(c => c.name === 'ArgList') ?? null : null;
+    if (argListNode && hasSyntaxErrorOrForbiddenChild(argListNode, FORBIDDEN_PYTHON_TYPEDEF_NODES)) {
+        throw new SlateFormatError(
+            `Arbitrary expressions are refused in class frame base classes: "${normFull.slice(argListNode.from, argListNode.to).trim()}".`,
+        );
+    }
     const bodyNode = classNode ? directNodeChildren(classNode).find(c => c.name === 'Body') ?? null : null;
     if (!bodyNode) {
         throw new SlateFormatError('Class frame must have a valid body.');
@@ -1389,6 +1432,29 @@ export function classFrameFromHeader(
                 throw new SlateFormatError(
                     `Class frame body only allows docstrings, fields, or pass (refused expression "${full.slice(mapOffset(stmt.from), mapOffset(stmt.to)).trim()}").`,
                 );
+            }
+        } else if (stmt.name === 'AssignStatement') {
+            const kids = directNodeChildren(stmt).filter(c => c.name !== 'Comment');
+            for (const kid of kids) {
+                if (kid.name === 'TypeDef' && hasSyntaxErrorOrForbiddenChild(kid, FORBIDDEN_PYTHON_TYPEDEF_NODES)) {
+                    throw new SlateFormatError(
+                        `Arbitrary expressions are refused in class field type annotations: "${normFull.slice(kid.from, kid.to).trim()}".`,
+                    );
+                }
+                if (kid.name === 'UpdateOp') {
+                    throw new SlateFormatError(
+                        `Augmented assignment is refused in class frame fields: "${normFull.slice(stmt.from, stmt.to).trim()}".`,
+                    );
+                }
+            }
+            const assignIdx = kids.findIndex(k => k.name === 'AssignOp');
+            if (assignIdx >= 0) {
+                const rhsNodes = kids.slice(assignIdx + 1);
+                if (rhsNodes.length !== 1 || !isPurePythonLiteralNode(rhsNodes[0], normFull)) {
+                    throw new SlateFormatError(
+                        `Class frame field initializer must be a pure Python literal value (refused: "${normFull.slice(stmt.from, stmt.to).trim()}").`,
+                    );
+                }
             }
         }
     }
@@ -1814,6 +1880,33 @@ export function validateStubBody(signature: string, bodyText: string): StubValid
     const cleanLines = bodyText.replace(/\r\n?/g, '\n').split('\n');
     const indentedBody = cleanLines.map(l => l.startsWith('    ') ? l : `    ${l}`).join('\n');
     return validateStubSource(`${cleanSig}:\n${indentedBody}\n`, { expectedHeaderLength: cleanSig.length });
+}
+
+function isDottedTsIdentifierExpr(expr: ts.Expression): boolean {
+    let cur = expr;
+    while (ts.isPropertyAccessExpression(cur)) {
+        cur = cur.expression;
+    }
+    return ts.isIdentifier(cur);
+}
+
+function validateTsClassDecorator(dec: ts.Decorator, sf: ts.SourceFile): string | null {
+    const expr = dec.expression;
+    if (ts.isCallExpression(expr)) {
+        if (!isDottedTsIdentifierExpr(expr.expression)) {
+            return `Class frame decorator "${dec.getText(sf)}" must target a dotted identifier.`;
+        }
+        for (const arg of expr.arguments) {
+            if (ts.isSpreadElement(arg) || !isPureTsLiteralExpr(arg)) {
+                return `Class frame decorator arguments must be pure literal values (refused "${arg.getText(sf)}").`;
+            }
+        }
+        return null;
+    }
+    if (!isDottedTsIdentifierExpr(expr)) {
+        return `Class frame decorator "${dec.getText(sf)}" must be a dotted identifier with pure literal arguments.`;
+    }
+    return null;
 }
 
 function isPureTsLiteralExpr(expr: ts.Expression): boolean {

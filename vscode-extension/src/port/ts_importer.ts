@@ -177,7 +177,8 @@ function splitTsClassNode(
         const prefixOnFromLine = source.slice(fromLineStart, m.from);
         const hasLeadingCode = !/^[ \t]*$/.test(prefixOnFromLine);
         const cutFrom = hasLeadingCode ? m.from : fromLineStart;
-        segments.push(source.slice(cursor, Math.max(cursor, cutFrom)));
+        const rawSeg = source.slice(cursor, Math.max(cursor, cutFrom));
+        segments.push(hasLeadingCode ? rawSeg.replace(/[ \t]+$/, '') : rawSeg);
         cursor = m.to;
         if (cursor < stmtEnd && source[cursor] === ';') cursor++;
         while (cursor < stmtEnd && (source[cursor] === ' ' || source[cursor] === '\t')) cursor++;
@@ -187,7 +188,7 @@ function splitTsClassNode(
         }
     }
     segments.push(source.slice(cursor, stmtEnd));
-    let frameCode = segments.join('').replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]*\n\}/g, '\n}').trimEnd();
+    let frameCode = segments.join('').replace(/\r\n?/g, '\n').replace(/\n[ \t]*\n\}/g, '\n}').trimEnd();
     // Collapse `class Foo {\n}` cleanly
     frameCode = frameCode.replace(/\{\n[ \t]*\}$/, '{}');
     const frameLang = filePath.endsWith('.js') || filePath.endsWith('.jsx') ? 'javascript' : 'typescript';

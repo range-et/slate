@@ -1496,5 +1496,118 @@ describe('TypeScript Class-as-Frame, Type Nodes, Declaration Merging & ESM Verif
             });
             expect(esmMockRes.state, esmMockRes.traceback).toBe('passed');
         }, 20_000);
+
+        it('re-review: preserves trailing whitespace inside multiline template strings during portTsProject and rejects executable class-frame field/decorator/extends smuggling', async () => {
+            // Preserve trailing spaces/tabs inside multiline template literals when splitting a class
+            const tmplWithTrailingSpaces = 'line one   \nline two\t \nend';
+            const tplClassSrc = [
+                'export class Banner {',
+                `    text: string = \`${tmplWithTrailingSpaces}\`; x: number = 1; f(): string { return this.text; }`,
+                '}',
+            ].join('\n');
+            const ported = portTsProject({ 'banner.ts': tplClassSrc }, 'typescript', { splitClasses: true });
+            expect(ported.report.warnings).toEqual([]);
+            const frame = ported.nodes.get('banner/Banner')!;
+            expect(frame.code.join('\n')).toContain(`\`${tmplWithTrailingSpaces}\``);
+            const compiled = compileTypeScript(ported.nodes, { slate: 3, name: 'tpl_keep', language: 'typescript' });
+            expect(compiled.diagnostics).toEqual([]);
+            expect(compiled.files.get('banner.ts')).toContain(`\`${tmplWithTrailingSpaces}\``);
+
+            // Literal TS class frame fields & safe decorators still succeed
+            const safeTsFrame = classFrameFromHeader(
+                'class SafeWidget extends ns.BaseWidget implements Renderable',
+                'Safe frame',
+                ['private count: number = -1;', "readonly tags: string[] = ['a'];", 'readonly cfg = { ok: true };'],
+                ['@sealed', "@Component({ tag: 'box' })"],
+                'count >= -1',
+                { language: 'typescript', exported: true },
+            );
+            expect(safeTsFrame.kind).toBe('class');
+
+            // Unsafe TS field initializers, computed fields, decorators, and extends expressions must be refused
+            for (const badFields of [
+                ['x = (0, eval)(process.env.HOME);'],
+                ["x = fetch('http://evil');"],
+                ["[eval('1')] = 1;"],
+                ['x = `hello ${process.env.KEY}`;'],
+            ]) {
+                expect(() =>
+                    classFrameFromHeader('class EvilFrame', 'Evil', badFields, undefined, 'x', { language: 'typescript' }),
+                ).toThrow(/pure literal|Computed property|Move methods/);
+            }
+            expect(() =>
+                classFrameFromHeader(
+                    'class EvilDec',
+                    'Evil',
+                    ['x: number = 1;'],
+                    ["@(fetch('http://evil') as any)"],
+                    'x',
+                    { language: 'typescript' },
+                ),
+            ).toThrow(/decorator/i);
+            expect(() =>
+                classFrameFromHeader(
+                    'class EvilDecArg',
+                    'Evil',
+                    ['x: number = 1;'],
+                    ['@tag(process.env.API_KEY)'],
+                    'x',
+                    { language: 'typescript' },
+                ),
+            ).toThrow(/decorator/i);
+            expect(() =>
+                classFrameFromHeader(
+                    "class EvilExtends extends (fetch('http://evil') as any)",
+                    'Evil',
+                    ['x: number = 1;'],
+                    undefined,
+                    'x',
+                    { language: 'typescript' },
+                ),
+            ).toThrow(/extends/i);
+
+            // Python classFrameFromHeader also rejects non-literal initializers and unsafe decorators while permitting literal defaults & @dataclass
+            const safePyFrame = classFrameFromHeader(
+                'class SafePy(BaseModel)',
+                'Safe Python frame',
+                ['scale: float = 1.0', 'tags: list[str] = []', 'label: str'],
+                ['@dataclass(frozen=True)'],
+                'scale > 0',
+            );
+            expect(safePyFrame.kind).toBe('class');
+            expect(() =>
+                classFrameFromHeader('class EvilPy', 'Evil', ["x: int = __import__('os').system('echo hi')"], undefined, 'x'),
+            ).toThrow(/pure Python literal/i);
+            expect(() =>
+                classFrameFromHeader('class EvilPyDec', 'Evil', ['x: int'], ["@dec(__import__('os').system('echo hi'))"], 'x'),
+            ).toThrow(/decorator|Arbitrary expressions/i);
+            expect(() =>
+                classFrameFromHeader('class EvilPyDecExpr', 'Evil', ['x: int'], ["@dec[__import__('os').system('echo hi')]"], 'x'),
+            ).toThrow(/decorator|Arbitrary expressions|Invalid Python syntax/i);
+
+            // End-to-end check through MCP slate_define_class
+            const root = await makeTempDir('slate-mcp-frame-sec-');
+            await fs.mkdir(path.join(root, 'slate', 'nodes'), { recursive: true });
+            await fs.mkdir(path.join(root, 'slate', 'flows'), { recursive: true });
+            await fs.writeFile(
+                path.join(root, 'slate', 'slate.json'),
+                JSON.stringify({ slate: 3, name: 'sec_frame', language: 'typescript' }, null, 2),
+                'utf8',
+            );
+            const server = new SlateMcpServer(root, undefined, { isTrusted: true });
+            try {
+                const badMcpRes = await server.callTool('slate_define_class', {
+                    name: 'Evil',
+                    language: 'typescript',
+                    signature: 'class Evil',
+                    intent: 'Smuggled frame',
+                    contract: 'none',
+                    fields: ['x = (0, eval)(process.env.HOME);'],
+                });
+                expect(badMcpRes.isError).toBe(true);
+            } finally {
+                server.close();
+            }
+        });
     });
 });
