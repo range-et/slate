@@ -1605,6 +1605,15 @@ function validatePythonStubSignature(funcNode: SyntaxNode, source: string): Stub
     return null;
 }
 
+const FORBIDDEN_DECORATOR_IDENTIFIERS = new Set([
+    'eval', 'exec', 'execfile', '__import__', 'compile', 'open',
+    'Function', 'AsyncFunction', 'GeneratorFunction',
+    'fetch', 'XMLHttpRequest', 'WebSocket',
+    'setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask',
+    'require', 'process', 'globalThis', 'global', 'window', 'Reflect', 'Proxy',
+    'fs', 'child_process', 'os', 'subprocess', 'sys', 'shutil', 'ctypes', 'builtins', 'importlib', 'runpy', 'pty',
+]);
+
 function isDottedPythonName(node: SyntaxNode): boolean {
     if (node.type.isError) return false;
     if (node.name === 'VariableName') return true;
@@ -1613,6 +1622,20 @@ function isDottedPythonName(node: SyntaxNode): boolean {
         return kids.length === 3 && kids[1].name === '.' && kids[2].name === 'PropertyName' && isDottedPythonName(kids[0]);
     }
     return false;
+}
+
+function dottedPythonNameParts(node: SyntaxNode, source: string): string[] | null {
+    if (node.type.isError) return null;
+    if (node.name === 'VariableName') return [source.slice(node.from, node.to)];
+    if (node.name === 'MemberExpression') {
+        const kids = directNodeChildren(node).filter(c => c.name !== 'Comment');
+        if (kids.length === 3 && kids[1].name === '.' && kids[2].name === 'PropertyName') {
+            const left = dottedPythonNameParts(kids[0], source);
+            if (!left) return null;
+            return [...left, source.slice(kids[2].from, kids[2].to)];
+        }
+    }
+    return null;
 }
 
 function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubValidationResult | null {
@@ -1628,13 +1651,16 @@ function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubV
     // In @lezer/python, Decorator holds either flat [VariableName, ('.', VariableName|PropertyName)*, optional ArgList]
     // or an Expression/MemberExpression/CallExpression child.
     let argList: SyntaxNode | null = null;
+    let nameParts: string[] = [];
     if (kids[0].name === 'VariableName') {
+        nameParts.push(source.slice(kids[0].from, kids[0].to));
         let idx = 1;
         while (
             idx + 1 < kids.length
             && kids[idx].name === '.'
             && (kids[idx + 1].name === 'VariableName' || kids[idx + 1].name === 'PropertyName')
         ) {
+            nameParts.push(source.slice(kids[idx + 1].from, kids[idx + 1].to));
             idx += 2;
         }
         if (idx === kids.length - 1 && kids[idx].name === 'ArgList') {
@@ -1648,7 +1674,7 @@ function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubV
             };
         }
     } else if (kids.length === 1 && isDottedPythonName(kids[0])) {
-        return null;
+        nameParts = dottedPythonNameParts(kids[0], source) ?? [];
     } else if (kids.length === 1 && kids[0].name === 'CallExpression') {
         const callKids = directNodeChildren(kids[0]).filter(c => c.name !== 'Comment');
         if (callKids.length !== 2 || !isDottedPythonName(callKids[0]) || callKids[1].name !== 'ArgList') {
@@ -1657,11 +1683,20 @@ function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubV
                 reason: `Stub decorator callee must be a dotted identifier with literal arguments (refused: "${snippet}").`,
             };
         }
+        nameParts = dottedPythonNameParts(callKids[0], source) ?? [];
         argList = callKids[1];
     } else {
         return {
             valid: false,
             reason: `Arbitrary expressions are refused in stub decorators (refused: "${snippet}").`,
+        };
+    }
+
+    const forbiddenPart = nameParts.find(part => FORBIDDEN_DECORATOR_IDENTIFIERS.has(part));
+    if (forbiddenPart) {
+        return {
+            valid: false,
+            reason: `Forbidden builtin/runtime identifier "${forbiddenPart}" in decorator: "${snippet}".`,
         };
     }
 
@@ -1882,29 +1917,42 @@ export function validateStubBody(signature: string, bodyText: string): StubValid
     return validateStubSource(`${cleanSig}:\n${indentedBody}\n`, { expectedHeaderLength: cleanSig.length });
 }
 
-function isDottedTsIdentifierExpr(expr: ts.Expression): boolean {
+function tsDottedIdentifierParts(expr: ts.Expression): string[] | null {
+    const parts: string[] = [];
     let cur = expr;
     while (ts.isPropertyAccessExpression(cur)) {
+        parts.unshift(cur.name.text);
         cur = cur.expression;
     }
-    return ts.isIdentifier(cur);
+    if (!ts.isIdentifier(cur)) return null;
+    parts.unshift(cur.text);
+    return parts;
+}
+
+function isDottedTsIdentifierExpr(expr: ts.Expression): boolean {
+    return tsDottedIdentifierParts(expr) !== null;
 }
 
 function validateTsClassDecorator(dec: ts.Decorator, sf: ts.SourceFile): string | null {
     const expr = dec.expression;
+    const calleeParts = ts.isCallExpression(expr)
+        ? tsDottedIdentifierParts(expr.expression)
+        : tsDottedIdentifierParts(expr);
+    if (!calleeParts) {
+        return ts.isCallExpression(expr)
+            ? `Class frame decorator "${dec.getText(sf)}" must target a dotted identifier.`
+            : `Class frame decorator "${dec.getText(sf)}" must be a dotted identifier with pure literal arguments.`;
+    }
+    const forbiddenPart = calleeParts.find(part => FORBIDDEN_DECORATOR_IDENTIFIERS.has(part));
+    if (forbiddenPart) {
+        return `Forbidden builtin/runtime identifier "${forbiddenPart}" in class frame decorator "${dec.getText(sf)}".`;
+    }
     if (ts.isCallExpression(expr)) {
-        if (!isDottedTsIdentifierExpr(expr.expression)) {
-            return `Class frame decorator "${dec.getText(sf)}" must target a dotted identifier.`;
-        }
         for (const arg of expr.arguments) {
             if (ts.isSpreadElement(arg) || !isPureTsLiteralExpr(arg)) {
                 return `Class frame decorator arguments must be pure literal values (refused "${arg.getText(sf)}").`;
             }
         }
-        return null;
-    }
-    if (!isDottedTsIdentifierExpr(expr)) {
-        return `Class frame decorator "${dec.getText(sf)}" must be a dotted identifier with pure literal arguments.`;
     }
     return null;
 }

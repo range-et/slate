@@ -31,6 +31,49 @@ import { identifierNames, isForbiddenSlateModule, parseModule, splitImport } fro
 import { extractTsMethodModifiers, splitTsImport, tsIdentifierNames } from '../ts_adapter';
 import { buildUsageIndex } from '../usage_index';
 
+const FORBIDDEN_CLASS_FRAME_TS_MODULES = new Set([
+    'fs', 'child_process', 'os', 'vm', 'worker_threads', 'net', 'http', 'https', 'http2',
+    'dgram', 'tls', 'dns', 'process', 'module', 'inspector', 'v8', 'cluster', 'repl', 'readline',
+]);
+
+const FORBIDDEN_CLASS_FRAME_PY_MODULES = new Set([
+    'os', 'sys', 'subprocess', 'shutil', 'pathlib', 'io', 'tempfile', 'glob', 'socket', 'ssl',
+    'http', 'urllib', 'ftplib', 'smtplib', 'ctypes', 'cffi', 'importlib', 'runpy', 'pty',
+    'builtins', 'pickle', 'marshal', 'shelve', 'sqlite3', 'webbrowser', 'code', 'codeop',
+    'signal', 'fcntl', 'mmap', 'multiprocessing', 'threading', 'concurrent', 'venv', 'pip',
+    'ensurepip', 'commands', 'popen2',
+]);
+
+function assertSafeClassFrameImports(
+    imports: readonly string[],
+    language: string,
+    nodeId: string,
+): void {
+    for (const line of imports) {
+        if (language === 'python') {
+            for (const item of splitImport(line)) {
+                const rootMod = item.module.split('.')[0];
+                if (FORBIDDEN_CLASS_FRAME_PY_MODULES.has(rootMod)) {
+                    throw new Error(
+                        `Forbidden built-in module "${item.module}" in class frame "${nodeId}" imports: executable side-effect modules belong inside forged method bodies.`,
+                    );
+                }
+            }
+        } else {
+            for (const item of splitTsImport(line)) {
+                if (/^import\s+type\b/.test(item.line.trim())) continue;
+                const bare = item.module.replace(/\\/g, '/').trim().replace(/^node:/i, '');
+                const rootMod = bare.split('/')[0];
+                if (FORBIDDEN_CLASS_FRAME_TS_MODULES.has(rootMod)) {
+                    throw new Error(
+                        `Forbidden built-in module "${item.module}" in class frame "${nodeId}" imports: executable side-effect modules belong inside forged method bodies.`,
+                    );
+                }
+            }
+        }
+    }
+}
+
 export { validateStubBody, type StubValidationResult };
 
 export interface SlateMcpServerOptions {
@@ -1750,6 +1793,7 @@ export class SlateMcpServer {
         const imports = args.imports !== undefined
             ? this.normalizeStubImports(args.imports, itemLanguage, nodeId)
             : (existingNode?.imports ?? []);
+        assertSafeClassFrameImports(imports, itemLanguage, nodeId);
         const context = args.context !== undefined
             ? (Array.isArray(args.context) && args.context.every(c => typeof c === 'string')
                 ? args.context

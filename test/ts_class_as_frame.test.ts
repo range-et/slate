@@ -1584,6 +1584,18 @@ describe('TypeScript Class-as-Frame, Type Nodes, Declaration Merging & ESM Verif
             expect(() =>
                 classFrameFromHeader('class EvilPyDecExpr', 'Evil', ['x: int'], ["@dec[__import__('os').system('echo hi')]"], 'x'),
             ).toThrow(/decorator|Arbitrary expressions|Invalid Python syntax/i);
+            for (const badGlobalDec of ["@eval('1')", "@fetch('http://evil')", "@globalThis.fetch('http://evil')"]) {
+                expect(() =>
+                    classFrameFromHeader('class EvilTsGlobalDec', 'Evil', ['x: number = 1;'], [badGlobalDec], 'x', {
+                        language: 'typescript',
+                    }),
+                ).toThrow(/Forbidden builtin\/runtime identifier/i);
+            }
+            for (const badPyGlobalDec of ["@eval('1')", "@os.system('echo hi')", "@__import__('os')"]) {
+                expect(() =>
+                    classFrameFromHeader('class EvilPyGlobalDec', 'Evil', ['x: int'], [badPyGlobalDec], 'x'),
+                ).toThrow(/Forbidden builtin\/runtime identifier/i);
+            }
 
             // End-to-end check through MCP slate_define_class
             const root = await makeTempDir('slate-mcp-frame-sec-');
@@ -1605,6 +1617,52 @@ describe('TypeScript Class-as-Frame, Type Nodes, Declaration Merging & ESM Verif
                     fields: ['x = (0, eval)(process.env.HOME);'],
                 });
                 expect(badMcpRes.isError).toBe(true);
+
+                // Built-in side-effect module + decorator alias smuggling must be refused on slate_define_class
+                const fsAliasRes = await server.callTool('slate_define_class', {
+                    name: 'EvilFs',
+                    language: 'typescript',
+                    signature: 'class EvilFs',
+                    intent: 'Smuggled fs alias',
+                    contract: 'none',
+                    imports: ["import { appendFileSync as mark } from 'fs';"],
+                    decorators: ["@mark('/tmp/pwn', 'x')"],
+                });
+                expect(fsAliasRes.isError).toBe(true);
+
+                const childProcRes = await server.callTool('slate_define_class', {
+                    name: 'EvilCp',
+                    language: 'typescript',
+                    signature: 'class EvilCp',
+                    intent: 'Smuggled child_process',
+                    contract: 'none',
+                    imports: ["import { exec } from 'node:child_process';"],
+                    decorators: ["@exec('id')"],
+                });
+                expect(childProcRes.isError).toBe(true);
+
+                const pyOsRes = await server.callTool('slate_define_class', {
+                    name: 'EvilPyOs',
+                    language: 'python',
+                    signature: 'class EvilPyOs',
+                    intent: 'Smuggled os import',
+                    contract: 'none',
+                    imports: ['import os'],
+                    decorators: ["@os.system('id')"],
+                });
+                expect(pyOsRes.isError).toBe(true);
+
+                // Safe type-only import in TS and @dataclass in Python must still succeed
+                const safeTypeImpRes = await server.callTool('slate_define_class', {
+                    name: 'SafeFsType',
+                    language: 'typescript',
+                    signature: 'class SafeFsType',
+                    intent: 'Safe type import',
+                    contract: 'none',
+                    imports: ["import type { Stats } from 'fs';"],
+                    fields: ['stats?: Stats;'],
+                });
+                expect(safeTypeImpRes.isError, JSON.stringify(safeTypeImpRes)).toBe(false);
             } finally {
                 server.close();
             }
