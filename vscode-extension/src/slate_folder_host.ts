@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 import { FLOWS_DIR, flowIdForPath, MAIN_FLOW, migrateRootOccurrences, parseFlow, pathForFlowId, serializeFlow, unitSignature, type CallableSignature } from './flow';
 import type { CanvasRef, HarnessDocument, HarnessFlow, LibraryDocument, SlateFlow } from './harness_protocol';
 import { getLanguageAdapter } from './language_adapter';
+import { computeContentHash, getUserCacheStorageDir, IncrementalWorkspaceCache, SLATE_CACHE_LOGIC_VERSION } from './incremental_cache';
 import { inferLanguageFromPath, tryNormalizeLanguage, type CanonicalLanguage } from './language_types';
 import { assertPathInsideRealDir, isPathInsideBase } from './path_safety';
 import { parseModule } from './python_adapter';
@@ -32,6 +33,8 @@ export class SlateFolderHost {
     private observedDiskLayoutText: string | null | undefined = undefined;
     private readonly flowVersions = new Map<string, number | null>();
     private readonly lastGood = new Map<string, { document: HarnessDocument; code: string }>();
+    readonly indexCache = new IncrementalWorkspaceCache();
+    private indexCacheLoaded = false;
 
     removeDeferredRefs(ids: Iterable<string>): void {
         const set = new Set(ids);
@@ -280,17 +283,60 @@ export class SlateFolderHost {
     }
 
     async index(): Promise<FolderIndex> {
+        const userCacheDir = this.root.scheme === 'file' ? getUserCacheStorageDir(this.root.fsPath, 'host') : null;
+        if (userCacheDir && !this.indexCacheLoaded) {
+            this.indexCache.loadFromDisk(this.root.fsPath, { cacheDirOverride: userCacheDir });
+            this.indexCacheLoaded = true;
+        }
         const configFile = await this.read(CONFIG_PATH);
         if (!configFile) throw new Error(`${CONFIG_PATH} is missing.`);
         const config = parseConfig(configFile.text);
         const uris = await vscode.workspace.findFiles(this.nodePattern());
         const documents: HarnessDocument[] = [];
         const sources = new Map<string, string>();
+        const configDigest = computeContentHash(config.language);
+        const changedIds: string[] = [];
         for (const uri of uris) {
             const relativePath = this.relative(uri);
+            const nodeId = nodeIdForPath(relativePath) ?? relativePath;
             const file = await this.read(relativePath);
             if (!file) continue;
-            const { document, code } = indexNode(relativePath, file.text, config.language, file.version, { checkJpl60: true });
+            const dirty = this.isDirty(relativePath);
+            const contentHash = computeContentHash(file.text);
+            const adapterVersion = `${SLATE_CACHE_LOGIC_VERSION}:index:${config.language}`;
+            const lookup = this.indexCache.getNodeRecord({
+                nodeId,
+                isDirty: dirty,
+                adapterVersion,
+                configDigest,
+                contentHash,
+                directDeps: [],
+            });
+            let document: HarnessDocument;
+            let code: string;
+            if (lookup.hit && lookup.entry.document && lookup.entry.code !== undefined) {
+                document = { ...lookup.entry.document, version: file.version };
+                code = lookup.entry.code;
+            } else {
+                changedIds.push(nodeId);
+                const indexed = indexNode(relativePath, file.text, config.language, file.version, { checkJpl60: true });
+                document = indexed.document;
+                code = indexed.code;
+                const cacheKey = lookup.hit ? lookup.entry.key : lookup.key;
+                const directDepSig = lookup.hit ? lookup.entry.directDependencySignature : lookup.directDependencySignature;
+                this.indexCache.setNodeRecord({
+                    nodeId,
+                    key: cacheKey,
+                    adapterVersion,
+                    configDigest,
+                    contentHash,
+                    directDeps: [...(document.uses ?? []), ...(document.classOwner ? [document.classOwner] : [])],
+                    directDependencySignature: directDepSig,
+                    signatureHash: document.sourceHash,
+                    document,
+                    code,
+                }, { isDirty: dirty });
+            }
             const previous = this.lastGood.get(relativePath);
             if (document.valid) this.lastGood.set(relativePath, { document, code });
             else if (previous) {
@@ -300,6 +346,13 @@ export class SlateFolderHost {
             }
             sources.set(relativePath, document.stale && previous ? previous.code : code);
             documents.push(document);
+        }
+        if (changedIds.length > 0 && userCacheDir) {
+            try {
+                this.indexCache.saveToDisk(this.root.fsPath, { cacheDirOverride: userCacheDir });
+            } catch {
+                // Best-effort cache persistence outside repo
+            }
         }
         documents.sort((left, right) => left.path.localeCompare(right.path));
         const flows = await this.readFlows();

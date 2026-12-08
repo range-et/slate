@@ -894,7 +894,7 @@ suite('Slate native persistence and proposal QA', () => {
         let driftWrites = 0;
         replaceMethod(vscode.workspace, 'fs', wrapFs({
             readFile: async targetUri => {
-                if (!readInjected && targetUri.toString() === layoutUri.toString()) {
+                if (driftWrites === 0 && targetUri.toString() === layoutUri.toString()) {
                     readInjected = true;
                     return encode({ positions: { normalize: { x: 999, y: 999 } }, notes: [] });
                 }

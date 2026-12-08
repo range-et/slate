@@ -1622,5 +1622,108 @@ button, input, textarea, select { font: inherit; }
     background: #2ea043;
 }
 
+/* #71/#72/#74 Architecture analytics, metrics, semantic Map edges & diagram export */
+.slate-node__hubbadge,
+.slate-node__cyclebadge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    margin-left: 4px;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+.slate-node__hubbadge--core {
+    background: color-mix(in srgb, var(--strata-info, #62d9ff) 18%, transparent);
+    color: var(--strata-info, #62d9ff);
+    border: 1px solid color-mix(in srgb, var(--strata-info, #62d9ff) 55%, transparent);
+}
+.slate-node__hubbadge--shared {
+    background: color-mix(in srgb, var(--strata-interactive, #8b9dff) 18%, transparent);
+    color: var(--strata-interactive, #8b9dff);
+    border: 1px solid color-mix(in srgb, var(--strata-interactive, #8b9dff) 55%, transparent);
+}
+.slate-node__cyclebadge {
+    background: color-mix(in srgb, var(--strata-error, #ff6b6b) 20%, transparent);
+    color: var(--strata-error, #ff6b6b);
+    border: 1px solid color-mix(in srgb, var(--strata-error, #ff6b6b) 65%, transparent);
+}
+
+.slate-edge--semantic .react-flow__edge-path {
+    fill: none;
+}
+.slate-node__semhandle {
+    width: 6px;
+    height: 6px;
+    opacity: 0.55;
+    border: none;
+    background: var(--strata-text-secondary, #9da5ad);
+    pointer-events: none;
+}
+.slate-edge--extends .react-flow__edge-path {
+    stroke: var(--strata-info, #62d9ff);
+    stroke-width: 2.8px;
+}
+.slate-edge--type .react-flow__edge-path {
+    stroke: var(--strata-interactive, #8b9dff);
+    stroke-width: 1.8px;
+    stroke-dasharray: 6 4;
+}
+.slate-edge--uses .react-flow__edge-path {
+    stroke: var(--strata-text-secondary, #9da5ad);
+    stroke-width: 1.8px;
+}
+.slate-edge--cycle .react-flow__edge-path {
+    stroke: var(--strata-error, #ff6b6b);
+    stroke-width: 2.4px;
+}
+
+.harness-inspector__metrics {
+    margin: 10px 0;
+    padding: 10px 12px;
+    border: 1px solid var(--strata-border, #30353a);
+    background: var(--strata-layer-01, #191d21);
+}
+.harness-inspector__metrics h3 {
+    margin: 0 0 6px;
+    font-size: 12px;
+}
+.harness-inspector__lcom-advisory {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--strata-warning, #f6c453);
+    background: color-mix(in srgb, var(--strata-warning, #f6c453) 12%, transparent);
+    color: var(--strata-warning, #f6c453);
+    font-size: 12px;
+}
+.harness-inspector__ai-context-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 0 4px;
+    flex-wrap: wrap;
+}
+.diagram-export-modal {
+    width: min(760px, 92vw);
+    max-height: 82vh;
+    background: var(--strata-layer-01, #191d21);
+    border: 1px solid var(--strata-border, #30353a);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.diagram-export-modal__output {
+    margin: 0;
+    padding: 14px;
+    max-height: 55vh;
+    overflow: auto;
+    font-size: 12px;
+    line-height: 1.45;
+    background: var(--strata-bg, #101214);
+    color: var(--strata-text-primary, #f3f4f6);
+    user-select: all;
+}
+
+
 
 

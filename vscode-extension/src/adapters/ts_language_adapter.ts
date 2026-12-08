@@ -11,6 +11,7 @@ import type {
     ParsedUnit,
     ParseModuleResult,
     SourceProposal,
+    UnitMetrics,
     UnitParam,
 } from '../harness_protocol';
 import {
@@ -1877,6 +1878,114 @@ export class TypeScriptLanguageAdapter extends BaseLanguageAdapter {
         if (methodName !== this.constructorLeafName && methodName !== '__init__') return false;
         const escaped = className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         return new RegExp(`\\b(?:new\\s+)?${escaped}(?:\\s*<[^>]*>)?\\s*\\(`).test(text);
+    }
+
+    override computeUnitMetrics(node: Pick<SlateNode, 'code'> & Partial<Pick<SlateNode, 'name' | 'kind' | 'classOwner' | 'language'>>): UnitMetrics {
+        const lines = Array.isArray(node.code) ? node.code.flatMap(l => String(l).split(/\r?\n/)) : [];
+        const raw = codeText(node);
+        const executableLines = lines.filter(l => {
+            const trimmed = l.trim();
+            return trimmed.length > 0 && !trimmed.startsWith('//') && !trimmed.startsWith('/*') && !trimmed.startsWith('*');
+        }).length;
+
+        const BUILTIN_TS_TYPES = new Set([
+            'Array', 'ReadonlyArray', 'Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'WeakMap', 'WeakSet',
+            'Record', 'Partial', 'Required', 'Readonly', 'Pick', 'Omit', 'Exclude', 'Extract', 'NonNullable',
+            'Promise', 'Awaited', 'ReturnType', 'Parameters', 'InstanceType', 'ThisType', 'Error', 'RegExp',
+            'Date', 'Uint8Array', 'Float32Array', 'Float64Array', 'Int32Array',
+        ]);
+        const wrapPrefix = node.classOwner ? 'class __SlateMetricsOwner {\n' : '';
+        const wrapSuffix = node.classOwner ? '\n}' : '';
+        const wrappedSource = `${wrapPrefix}${raw}${wrapSuffix}`;
+        const sf = ts.createSourceFile(`<metrics>${this.defaultExtension}`, wrappedSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+        let cyclomatic = 1;
+        let maxNesting = 0;
+        const fieldAccesses = new Set<string>();
+        const siblingCalls = new Set<string>();
+        const externalTypes = new Set<string>();
+        const typeParamNames = new Set<string>();
+
+        const collectTypeParams = (tn: ts.Node) => {
+            if (ts.isTypeParameterDeclaration(tn)) typeParamNames.add(tn.name.text);
+            ts.forEachChild(tn, collectTypeParams);
+        };
+        collectTypeParams(sf);
+
+        const isNestingNode = (sn: ts.Node): boolean =>
+            ts.isIfStatement(sn)
+            || ts.isForStatement(sn)
+            || ts.isForInStatement(sn)
+            || ts.isForOfStatement(sn)
+            || ts.isWhileStatement(sn)
+            || ts.isDoStatement(sn)
+            || ts.isTryStatement(sn)
+            || ts.isSwitchStatement(sn)
+            || ts.isConditionalExpression(sn);
+
+        const visit = (sn: ts.Node, depth: number) => {
+            const isElseIf = ts.isIfStatement(sn) && ts.isIfStatement(sn.parent) && sn.parent.elseStatement === sn;
+            const increases = isNestingNode(sn) && !isElseIf;
+            const nextDepth = increases ? depth + 1 : depth;
+            if (increases && nextDepth > maxNesting) maxNesting = nextDepth;
+
+            if (
+                ts.isIfStatement(sn)
+                || ts.isForStatement(sn)
+                || ts.isForInStatement(sn)
+                || ts.isForOfStatement(sn)
+                || ts.isWhileStatement(sn)
+                || ts.isDoStatement(sn)
+                || ts.isCaseClause(sn)
+                || ts.isCatchClause(sn)
+                || ts.isConditionalExpression(sn)
+            ) {
+                cyclomatic++;
+            } else if (ts.isBinaryExpression(sn)) {
+                const op = sn.operatorToken.kind;
+                if (
+                    op === ts.SyntaxKind.AmpersandAmpersandToken
+                    || op === ts.SyntaxKind.BarBarToken
+                    || op === ts.SyntaxKind.QuestionQuestionToken
+                ) {
+                    cyclomatic++;
+                }
+            } else if (ts.isPropertyAccessExpression(sn) && sn.expression.kind === ts.SyntaxKind.ThisKeyword) {
+                const memberName = sn.name.text;
+                const isCallee = ts.isCallExpression(sn.parent) && sn.parent.expression === sn;
+                if (isCallee) siblingCalls.add(memberName);
+                else fieldAccesses.add(memberName);
+            } else if (ts.isTypeReferenceNode(sn)) {
+                const rawName = ts.isIdentifier(sn.typeName)
+                    ? sn.typeName.text
+                    : ts.isQualifiedName(sn.typeName)
+                        ? sn.typeName.right.text
+                        : '';
+                if (
+                    rawName
+                    && !BUILTIN_TS_TYPES.has(rawName)
+                    && !typeParamNames.has(rawName)
+                    && rawName !== node.name
+                    && rawName !== '__SlateMetricsOwner'
+                ) {
+                    externalTypes.add(rawName);
+                }
+            }
+
+            ts.forEachChild(sn, child => visit(child, nextDepth));
+        };
+        visit(sf, 0);
+
+        return {
+            loc: lines.length,
+            executableLines,
+            cyclomatic,
+            maxNesting,
+            fieldAccesses: [...fieldAccesses].sort(),
+            siblingCalls: [...siblingCalls].sort(),
+            externalTypes: [...externalTypes].sort(),
+            isConstructor: Boolean(node.classOwner && (node.name === this.constructorLeafName || node.name === '__init__')),
+        };
     }
 
     override getSemanticProvider(): SemanticProvider {

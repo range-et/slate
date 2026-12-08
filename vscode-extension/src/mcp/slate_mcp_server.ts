@@ -20,11 +20,24 @@ import {
 } from '../slate_folder';
 import type { BoardNote, FlowInstance, FlowPort, FlowWire, HarnessDocument, HarnessFlow, SlateFlow } from '../harness_protocol';
 import { compileProjectForLanguage, getLanguageAdapter, listRegisteredLanguages, tryGetLanguageAdapter } from '../language_adapter';
-import { isSlateGeneratedContent, normalizeCompileOutputPath } from '../language_types';
+import { isSlateGeneratedContent, normalizeCompileOutputPath, RESERVED_OUTPUT_ROOTS } from '../language_types';
 import { checkLlamaHealth, credentialPairingKey, DEFAULT_OPENROUTER_MODEL, evaluateProjectCredentialAccess, inferProviderFromEndpoint, resolveLlmConfig, validateLlmEndpointUrl, type LlmConfigInput } from '../llama_transport';
 import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../live_bridge';
 import { assertPathInsideRealDir, assertSafeCompileOutDir, caseCollisionKey } from '../path_safety';
 import { buildUsageIndex } from '../usage_index';
+import {
+    analyzeProjectGraph,
+    computeClassCohesion,
+    queryBlastRadius,
+    rankHotspots,
+} from '../graph_analytics';
+import {
+    buildCiBaselineSnapshot,
+    diffCiBaseline,
+    parseCiBaselineSnapshot,
+    renderCiDeltaMarkdown,
+} from '../ci_baseline';
+import type { UnitMetrics } from '../harness_protocol';
 
 export { validateStubBody, type StubValidationResult };
 
@@ -681,6 +694,45 @@ export const MCP_TOOLS = [
                 allowLibraryInOutDir: {
                     type: 'boolean',
                     description: 'Soft burn-down flag: skip declared slate.json library files inside compile.outDir during compile drift checks (defaults to slate.json ci.allowLibraryInOutDir or false).',
+                },
+                writeBaseline: {
+                    type: 'string',
+                    description: 'Optional workspace-relative path to write a fingerprinted CI baseline snapshot JSON.',
+                },
+                baselinePath: {
+                    type: 'string',
+                    description: 'Optional workspace-relative path to an existing CI baseline snapshot JSON for delta comparison.',
+                },
+            },
+        },
+    },
+    {
+        name: 'slate_blast_radius',
+        description: 'Inspect incoming/outgoing dependencies, transitive blast radius, visibility tier (core/shared/control/periphery), and cycle membership for a Slate node, class frame, or module.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                target: {
+                    type: 'string',
+                    description: 'Node ID, Class-as-Frame ID, or module prefix to inspect (e.g. "Graph", "Graph/addNode", or "models").',
+                },
+            },
+            required: ['target'],
+        },
+    },
+    {
+        name: 'slate_hotspots',
+        description: 'Rank architectural hotspots (core/shared hubs, SCC dependency cycles, high fan-out, cyclomatic complexity/nesting, and low-cohesion LCOM4>=2 classes).',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                limit: {
+                    type: 'number',
+                    description: 'Maximum number of ranked hotspot entries to return (default: 20).',
+                },
+                includeMetrics: {
+                    type: 'boolean',
+                    description: 'Include adapter complexity and LCOM4/CBO cohesion metrics in hotspot ranking (default: true).',
                 },
             },
         },
@@ -2019,8 +2071,8 @@ export class SlateMcpServer {
         return compactBatchForgeResult(result);
     }
 
-    /** Tool: slate_references */
-    async toolReferences(args: { nodeId?: string }): Promise<Record<string, unknown>> {
+    /** Shared workspace graph/index loader for slate_references, slate_blast_radius, and slate_hotspots. */
+    private async loadIndexedWorkspaceGraph() {
         const configText = await this.readTextIfExists(CONFIG_PATH);
         const defaultLanguage = configText ? parseConfig(configText).language : 'python';
         const layout = await this.readLayout();
@@ -2095,6 +2147,21 @@ export class SlateMcpServer {
             effectiveUsesById.set(id, sortedUses);
         }
 
+        return { defaultLanguage, layout, documents, docById, nodesById, flows, effectiveUsesById };
+    }
+
+    /** Tool: slate_references */
+    async toolReferences(args: { nodeId?: string }): Promise<Record<string, unknown>> {
+        const {
+            defaultLanguage,
+            layout,
+            documents,
+            docById,
+            nodesById,
+            flows,
+            effectiveUsesById,
+        } = await this.loadIndexedWorkspaceGraph();
+
         const usageIndex = buildUsageIndex(documents, flows, layout.refs);
 
         if (args.nodeId !== undefined) {
@@ -2144,6 +2211,57 @@ export class SlateMcpServer {
         return {
             totalNodes: nodes.length,
             nodes,
+        };
+    }
+
+    /** Tool: slate_blast_radius */
+    async toolBlastRadius(args: { target?: string }): Promise<Record<string, unknown>> {
+        if (typeof args.target !== 'string' || !args.target.trim()) {
+            throw new Error('target must be a non-empty node ID, class frame ID, or module path.');
+        }
+        const rawTarget = args.target.trim();
+        const cleanTarget = rawTarget === '(root)' ? '(root)' : assertSafeNodeId(rawTarget.replace(/\/+$/, ''));
+        const { documents, flows } = await this.loadIndexedWorkspaceGraph();
+        const report = analyzeProjectGraph({ documents, flows });
+        const result = queryBlastRadius(report, cleanTarget);
+        if (!result) {
+            throw new Error(`Target "${cleanTarget}" was not found in the Slate project graph.`);
+        }
+        return result as unknown as Record<string, unknown>;
+    }
+
+    /** Tool: slate_hotspots */
+    async toolHotspots(args: { limit?: number; includeMetrics?: boolean }): Promise<Record<string, unknown>> {
+        if (args.limit !== undefined && (typeof args.limit !== 'number' || !Number.isFinite(args.limit) || args.limit < 1)) {
+            throw new Error('limit must be a positive number when provided.');
+        }
+        if (args.includeMetrics !== undefined && typeof args.includeMetrics !== 'boolean') {
+            throw new Error('includeMetrics must be a boolean when provided.');
+        }
+        const includeMetrics = args.includeMetrics !== false;
+        const limit = args.limit !== undefined ? Math.min(500, Math.floor(args.limit)) : 20;
+        const { documents, flows } = await this.loadIndexedWorkspaceGraph();
+        const report = analyzeProjectGraph({ documents, flows });
+        const metricsByNode: Record<string, UnitMetrics> = {};
+        if (includeMetrics) {
+            for (const doc of documents) {
+                const id = nodeIdForPath(doc.path) ?? doc.id;
+                if (doc.metrics) metricsByNode[id] = doc.metrics;
+            }
+        }
+        const cohesionByClass = includeMetrics ? computeClassCohesion(documents, metricsByNode) : {};
+        const hotspots = rankHotspots(report, {
+            limit,
+            ...(includeMetrics ? { metricsByNode, cohesionByClass } : {}),
+        });
+        return {
+            totalUnits: report.nodeCount,
+            edgeCount: report.edgeCount,
+            criticalHubShare: report.criticalHubShare,
+            unitCycles: report.unitCycles,
+            moduleCycles: report.moduleCycles,
+            classCohesion: Object.values(cohesionByClass),
+            hotspots,
         };
     }
 
@@ -2343,6 +2461,8 @@ export class SlateMcpServer {
         testRoots?: unknown;
         requireTests?: unknown;
         allowLibraryInOutDir?: unknown;
+        writeBaseline?: unknown;
+        baselinePath?: unknown;
     }): Promise<Record<string, unknown>> {
         const parseRootsArg = (raw: unknown, label: string): string[] | undefined => {
             if (raw === undefined) return undefined;
@@ -2367,13 +2487,75 @@ export class SlateMcpServer {
             }
             allowLibraryInOutDir = args.allowLibraryInOutDir;
         }
+        const resolveWorkspaceSafePath = async (raw: unknown, label: string, enforceNonReserved = false): Promise<string | undefined> => {
+            if (raw === undefined) return undefined;
+            if (typeof raw !== 'string' || !raw.trim()) {
+                throw new Error(`${label} must be a non-empty workspace-relative path string.`);
+            }
+            const candidate = raw.trim();
+            if (path.isAbsolute(candidate)) {
+                throw new Error(`Path traversal rejected: ${label} "${candidate}" must be workspace-relative.`);
+            }
+            const absRoot = path.resolve(this.workspaceRoot);
+            const realRoot = await fs.realpath(absRoot).catch(() => absRoot);
+            const absTarget = path.resolve(absRoot, candidate);
+            const verified = await assertPathInsideRealDir(realRoot, absTarget, false);
+            if (enforceNonReserved) {
+                const relFromReal = path.relative(realRoot, verified);
+                const firstSeg = relFromReal.split(/[\\/]/)[0]?.toLowerCase() ?? '';
+                const baseName = path.basename(verified).toLowerCase();
+                const extraReservedDirs = new Set(['.github', 'node_modules']);
+                const blockedManifests = new Set(['package.json', 'package-lock.json', 'tsconfig.json', 'jsconfig.json']);
+                if (RESERVED_OUTPUT_ROOTS.has(firstSeg) || extraReservedDirs.has(firstSeg)) {
+                    throw new Error(`Refusing ${label} inside reserved workspace directory "${firstSeg}/".`);
+                }
+                if (!baseName.endsWith('.json') || blockedManifests.has(baseName)) {
+                    throw new Error(`Refusing ${label} to non-baseline target "${candidate}": expected a dedicated .json baseline file.`);
+                }
+                const existingStat = await fs.lstat(verified).catch(() => null);
+                if (existingStat) {
+                    if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+                        throw new Error(`Refusing ${label} overwrite of non-file target "${candidate}".`);
+                    }
+                    const existingRaw = await fs.readFile(verified, 'utf8');
+                    try {
+                        parseCiBaselineSnapshot(existingRaw);
+                    } catch {
+                        throw new Error(`Refusing ${label} overwrite of existing non-baseline file "${candidate}".`);
+                    }
+                }
+            }
+            return verified;
+        };
+        const writeBaselineDest = await resolveWorkspaceSafePath(args.writeBaseline, 'writeBaseline', true);
+        const baselineSrc = await resolveWorkspaceSafePath(args.baselinePath, 'baselinePath', false);
+
         const report = verifyProjectCi(this.workspaceRoot, {
             ...(srcRoots ? { srcRoots } : {}),
             ...(testRoots ? { testRoots } : {}),
             ...(requireTests !== undefined ? { requireTests } : {}),
             ...(allowLibraryInOutDir !== undefined ? { allowLibraryInOutDir } : {}),
         });
-        return report as unknown as Record<string, unknown>;
+        let baselineDiff;
+        let markdownSummary: string | undefined;
+        if (writeBaselineDest || baselineSrc) {
+            const baselineRaw = baselineSrc ? await fs.readFile(baselineSrc, 'utf8') : null;
+            const baselineSnapshot = baselineRaw !== null ? parseCiBaselineSnapshot(baselineRaw) : null;
+            const currentSnapshot = buildCiBaselineSnapshot(this.workspaceRoot, report);
+            if (writeBaselineDest) {
+                await fs.mkdir(path.dirname(writeBaselineDest), { recursive: true });
+                await fs.writeFile(writeBaselineDest, `${JSON.stringify(currentSnapshot, null, 2)}\n`, 'utf8');
+            }
+            if (baselineSnapshot) {
+                baselineDiff = diffCiBaseline(baselineSnapshot, currentSnapshot);
+                markdownSummary = renderCiDeltaMarkdown(report, baselineDiff);
+            }
+        }
+        return {
+            ...(report as unknown as Record<string, unknown>),
+            ...(baselineDiff ? { baselineDiff } : {}),
+            ...(markdownSummary !== undefined ? { markdownSummary } : {}),
+        };
     }
 
     /** Call a tool directly by name and arguments */
@@ -2416,6 +2598,12 @@ export class SlateMcpServer {
                     break;
                 case 'slate_verify_ci':
                     result = await this.toolVerifyCi(args);
+                    break;
+                case 'slate_blast_radius':
+                    result = await this.toolBlastRadius(args as any);
+                    break;
+                case 'slate_hotspots':
+                    result = await this.toolHotspots(args as any);
                     break;
                 default:
                     return {

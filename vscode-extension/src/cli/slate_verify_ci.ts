@@ -1,6 +1,13 @@
 #!/usr/bin/env node
+import * as fs from 'fs';
 import * as path from 'path';
 
+import {
+    buildCiBaselineSnapshot,
+    diffCiBaseline,
+    parseCiBaselineSnapshot,
+    renderCiDeltaMarkdown,
+} from '../ci_baseline';
 import { formatCiReportText, verifyProjectCi, type CiVerifyOptions } from '../ci_verifier';
 
 export interface CliIo {
@@ -14,15 +21,18 @@ const HELP_TEXT = [
     'Run Slate 4-Pillar CI verification (Schema, Stub, Code parity/drift, Test coverage).',
     '',
     'Options:',
-    '  --workspace <dir>     Project root containing slate/slate.json (default: cwd)',
-    '  --src-roots <a,b>     Comma-separated source roots for parity checks',
-    '  --test-roots <a,b>    Comma-separated test roots for test coverage checks',
-    '  --require-tests              Fail if any atomic node lacks cases, check, or testRoots coverage',
-    '  --no-require-tests           Warn instead of failing on missing test coverage',
-    '  --allow-library-in-out-dir   Skip declared slate.json library files inside compile.outDir during drift checks (burn-down mode)',
-    '  --no-allow-library-in-out-dir  Enforce strict drift checks even for library files in compile.outDir',
-    '  --json                       Emit structured JSON report',
-    '  -h, --help            Show help',
+    '  --workspace <dir>         Project root containing slate/slate.json (default: cwd)',
+    '  --src-roots <a,b>         Comma-separated source roots for parity checks',
+    '  --test-roots <a,b>        Comma-separated test roots for test coverage checks',
+    '  --require-tests                  Fail if any atomic node lacks cases, check, or testRoots coverage',
+    '  --no-require-tests               Warn instead of failing on missing test coverage',
+    '  --allow-library-in-out-dir       Skip declared slate.json library files inside compile.outDir during drift checks (burn-down mode)',
+    '  --no-allow-library-in-out-dir      Enforce strict drift checks even for library files in compile.outDir',
+    '  --write-baseline <path>   Write fingerprinted CI baseline snapshot JSON to <path>',
+    '  --baseline <path>         Compare current CI & architecture metrics against baseline snapshot JSON',
+    '  --markdown-summary <path> Write deterministic PR architectural delta Markdown to <path>',
+    '  --json                           Emit structured JSON report',
+    '  -h, --help                Show help',
 ].join('\n');
 
 function splitRootsFlag(value: string): string[] {
@@ -36,6 +46,9 @@ export function runSlateVerifyCiCli(
 ): number {
     let workspaceDir = process.cwd();
     let jsonMode = false;
+    let writeBaselinePath: string | undefined;
+    let baselinePath: string | undefined;
+    let markdownSummaryPath: string | undefined;
     const options: CiVerifyOptions = {};
 
     for (let i = 0; i < argv.length; i++) {
@@ -62,6 +75,30 @@ export function runSlateVerifyCiCli(
         }
         if (arg === '--no-allow-library-in-out-dir') {
             options.allowLibraryInOutDir = false;
+            continue;
+        }
+        if (arg === '--write-baseline' && argv[i + 1]) {
+            writeBaselinePath = argv[++i];
+            continue;
+        }
+        if (arg.startsWith('--write-baseline=')) {
+            writeBaselinePath = arg.slice('--write-baseline='.length);
+            continue;
+        }
+        if (arg === '--baseline' && argv[i + 1]) {
+            baselinePath = argv[++i];
+            continue;
+        }
+        if (arg.startsWith('--baseline=')) {
+            baselinePath = arg.slice('--baseline='.length);
+            continue;
+        }
+        if (arg === '--markdown-summary' && argv[i + 1]) {
+            markdownSummaryPath = argv[++i];
+            continue;
+        }
+        if (arg.startsWith('--markdown-summary=')) {
+            markdownSummaryPath = arg.slice('--markdown-summary='.length);
             continue;
         }
         if (arg === '--workspace' && argv[i + 1]) {
@@ -99,12 +136,68 @@ export function runSlateVerifyCiCli(
 
     try {
         const report = verifyProjectCi(workspaceDir, options);
+        const resolveTargetPath = (raw: string) => path.isAbsolute(raw) ? raw : path.resolve(workspaceDir, raw);
+        const needSnapshot = Boolean(writeBaselinePath || baselinePath || markdownSummaryPath);
+        const baselineRaw = baselinePath ? fs.readFileSync(resolveTargetPath(baselinePath), 'utf8') : null;
+        const baselineSnapshot = baselineRaw !== null ? parseCiBaselineSnapshot(baselineRaw) : null;
+        const currentSnapshot = needSnapshot ? buildCiBaselineSnapshot(workspaceDir, report) : undefined;
+
+        if (writeBaselinePath && currentSnapshot) {
+            const dest = resolveTargetPath(writeBaselinePath);
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.writeFileSync(dest, `${JSON.stringify(currentSnapshot, null, 2)}\n`, 'utf8');
+        }
+
+        let baselineDiff;
+        let markdownSummary: string | undefined;
+        if (baselineSnapshot && currentSnapshot) {
+            baselineDiff = diffCiBaseline(baselineSnapshot, currentSnapshot);
+            markdownSummary = renderCiDeltaMarkdown(report, baselineDiff);
+        } else if (markdownSummaryPath && currentSnapshot) {
+            const emptyBase = {
+                ...currentSnapshot,
+                valid: true,
+                findings: [],
+                unitCycles: [],
+                moduleCycles: [],
+                hubs: [],
+                stats: {
+                    nodesCount: 0,
+                    flowsCount: 0,
+                    atomicNodesCount: 0,
+                    jpl60ViolationsCount: 0,
+                    coveredNodesCount: 0,
+                    missingTestsCount: 0,
+                    highComplexityCount: 0,
+                    lowCohesionClassesCount: 0,
+                    findingsCount: 0,
+                    unitCyclesCount: 0,
+                    moduleCyclesCount: 0,
+                },
+            };
+            baselineDiff = diffCiBaseline(emptyBase, currentSnapshot);
+            markdownSummary = renderCiDeltaMarkdown(report, baselineDiff);
+        }
+
+        if (markdownSummaryPath && markdownSummary !== undefined) {
+            const mdDest = resolveTargetPath(markdownSummaryPath);
+            fs.mkdirSync(path.dirname(mdDest), { recursive: true });
+            fs.writeFileSync(mdDest, markdownSummary, 'utf8');
+        }
+
         if (jsonMode) {
-            io.stdout(JSON.stringify(report, null, 2));
+            const payload = {
+                ...report,
+                ...(baselineDiff ? { baselineDiff } : {}),
+                ...(markdownSummary !== undefined ? { markdownSummary } : {}),
+            };
+            io.stdout(JSON.stringify(payload, null, 2));
         } else if (report.valid) {
             io.stdout(formatCiReportText(report));
+            if (markdownSummary) io.stdout(`\n${markdownSummary}`);
         } else {
             io.stderr(formatCiReportText(report));
+            if (markdownSummary) io.stderr(`\n${markdownSummary}`);
         }
         return report.valid ? 0 : 1;
     } catch (error) {

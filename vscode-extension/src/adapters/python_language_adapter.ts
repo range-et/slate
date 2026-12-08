@@ -12,6 +12,7 @@ import type {
     ParsedUnit,
     ParseModuleResult,
     SourceProposal,
+    UnitMetrics,
     UnitParam,
 } from '../harness_protocol';
 import {
@@ -1820,6 +1821,92 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
 
     override extractIdentifiers(code: string): Set<string> {
         return identifierNames(code);
+    }
+
+    override computeUnitMetrics(node: Pick<SlateNode, 'code'> & Partial<Pick<SlateNode, 'name' | 'kind' | 'classOwner' | 'language'>>): UnitMetrics {
+        const lines = Array.isArray(node.code) ? node.code.flatMap(l => String(l).split(/\r?\n/)) : [];
+        const raw = codeText(node);
+        const executableLines = lines.filter(l => {
+            const trimmed = l.trim();
+            return trimmed.length > 0 && !trimmed.startsWith('#');
+        }).length;
+
+        const BUILTIN_PY_TYPES = new Set([
+            'self', 'cls', 'int', 'float', 'str', 'bool', 'bytes', 'bytearray', 'None', 'Any',
+            'object', 'list', 'dict', 'set', 'tuple', 'frozenset', 'type', 'Exception',
+            'List', 'Dict', 'Set', 'Tuple', 'Optional', 'Union', 'Callable', 'Iterable',
+            'Iterator', 'Sequence', 'Mapping', 'MutableMapping', 'Literal', 'Final', 'ClassVar', 'Self',
+        ]);
+        let cyclomatic = 1;
+        let maxNesting = 0;
+        const fieldAccesses = new Set<string>();
+        const siblingCalls = new Set<string>();
+        const externalTypes = new Set<string>();
+
+        const tree = pythonParser.parse(raw);
+        const NESTING_NODES = new Set(['IfStatement', 'ForStatement', 'WhileStatement', 'TryStatement', 'WithStatement', 'MatchStatement']);
+
+        const collectTypes = (sn: SyntaxNode) => {
+            if (sn.name === 'VariableName') {
+                const text = raw.slice(sn.from, sn.to);
+                if (text && !BUILTIN_PY_TYPES.has(text) && text !== node.name) {
+                    externalTypes.add(text);
+                }
+            }
+            for (let ch = sn.firstChild; ch; ch = ch.nextSibling) collectTypes(ch);
+        };
+
+        const visit = (sn: SyntaxNode, depth: number) => {
+            const isNesting = NESTING_NODES.has(sn.name);
+            const nextDepth = isNesting ? depth + 1 : depth;
+            if (isNesting && nextDepth > maxNesting) maxNesting = nextDepth;
+
+            if (
+                sn.name === 'IfStatement'
+                || sn.name === 'ForStatement'
+                || sn.name === 'WhileStatement'
+                || sn.name === 'ConditionalExpression'
+                || sn.name === 'CaseClause'
+                || sn.name === 'elif'
+                || sn.name === 'except'
+            ) {
+                cyclomatic++;
+            } else if (sn.name === 'BinaryExpression') {
+                for (let ch = sn.firstChild; ch; ch = ch.nextSibling) {
+                    if (ch.name === 'and' || ch.name === 'or') cyclomatic++;
+                }
+            } else if (sn.name === 'TypeDef') {
+                collectTypes(sn);
+            } else if (sn.name === 'MemberExpression') {
+                const obj = sn.firstChild;
+                const prop = sn.lastChild;
+                if (obj?.name === 'VariableName' && prop?.name === 'PropertyName') {
+                    const objName = raw.slice(obj.from, obj.to);
+                    const propName = raw.slice(prop.from, prop.to);
+                    if (objName === 'self' || objName === 'cls') {
+                        const isCallee = sn.parent?.name === 'CallExpression' && sn.parent.firstChild?.from === sn.from;
+                        if (isCallee) siblingCalls.add(propName);
+                        else fieldAccesses.add(propName);
+                    }
+                }
+            }
+
+            for (let ch = sn.firstChild; ch; ch = ch.nextSibling) {
+                visit(ch, nextDepth);
+            }
+        };
+        visit(tree.topNode, 0);
+
+        return {
+            loc: lines.length,
+            executableLines,
+            cyclomatic,
+            maxNesting,
+            fieldAccesses: [...fieldAccesses].sort(),
+            siblingCalls: [...siblingCalls].sort(),
+            externalTypes: [...externalTypes].sort(),
+            isConstructor: Boolean(node.classOwner && node.name === this.constructorLeafName),
+        };
     }
 
     override getSemanticProvider(): SemanticProvider {

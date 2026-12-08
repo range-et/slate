@@ -47,6 +47,21 @@ on:
         required: false
         type: string
         default: ''
+      baseline_path:
+        description: 'Optional relative path to a baseline snapshot JSON file for architectural delta comparison'
+        required: false
+        type: string
+        default: ''
+      write_baseline_path:
+        description: 'Optional relative path to write a new fingerprinted baseline snapshot JSON file'
+        required: false
+        type: string
+        default: ''
+      markdown_summary_path:
+        description: 'Optional relative path to write the PR architectural delta Markdown summary'
+        required: false
+        type: string
+        default: ''
       node_version:
         description: 'Node.js version used to compile and execute the standalone Slate CI CLI'
         required: false
@@ -115,6 +130,9 @@ jobs:
           TEST_ROOTS: ${{ inputs.test_roots || '' }}
           REQUIRE_TESTS: ${{ inputs.require_tests || '' }}
           ALLOW_LIBRARY_IN_OUT_DIR: ${{ inputs.allow_library_in_out_dir || '' }}
+          BASELINE_PATH: ${{ inputs.baseline_path || '' }}
+          WRITE_BASELINE_PATH: ${{ inputs.write_baseline_path || '' }}
+          MARKDOWN_SUMMARY_PATH: ${{ inputs.markdown_summary_path || '' }}
         run: |
           ARGS=(--workspace "$PROJECT_DIR")
           if [ -n "$SRC_ROOTS" ]; then
@@ -132,6 +150,15 @@ jobs:
             ARGS+=(--allow-library-in-out-dir)
           elif [ "$ALLOW_LIBRARY_IN_OUT_DIR" = "false" ]; then
             ARGS+=(--no-allow-library-in-out-dir)
+          fi
+          if [ -n "$BASELINE_PATH" ]; then
+            ARGS+=(--baseline "$BASELINE_PATH")
+          fi
+          if [ -n "$WRITE_BASELINE_PATH" ]; then
+            ARGS+=(--write-baseline "$WRITE_BASELINE_PATH")
+          fi
+          if [ -n "$MARKDOWN_SUMMARY_PATH" ]; then
+            ARGS+=(--markdown-summary "$MARKDOWN_SUMMARY_PATH")
           fi
           node .slate-ci-tool/vscode-extension/out/cli/slate_verify_ci.js "${ARGS[@]}"
 

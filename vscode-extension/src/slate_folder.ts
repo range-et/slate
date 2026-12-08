@@ -187,6 +187,8 @@ export function indexNode(
         }
     }
 
+    const metrics = adapter.computeUnitMetrics(node);
+
     return {
         document: {
             ...parsed,
@@ -197,6 +199,7 @@ export function indexNode(
             ...(classMeta ? { classMeta } : {}),
             imports: node.imports,
             uses: node.uses,
+            metrics,
             verification: node.verification,
             cases: (node.cases as HarnessDocument['cases']),
             diagnostics,

@@ -1,6 +1,7 @@
 import type { SyntaxNode } from '@lezer/common';
 import { parser } from '@lezer/python';
 
+import { analyzeProjectGraph, type CycleGroup, type UnitNodeReport } from '../../vscode-extension/src/graph_analytics';
 import { unitSignature } from '../../vscode-extension/src/flow';
 import { nodeIdOf } from './graph';
 import type { HarnessDocument, HarnessSnapshot, HarnessUnit } from './types';
@@ -36,6 +37,14 @@ export interface NodeHealthReport {
     unreferenced: UnreferencedCandidate[];
     exactDuplicates: DuplicateGroup[];
     nearDuplicates: NearDuplicatePair[];
+    /** Ranked architectural hubs (`core` / `shared`) from Core Graph Analytics (#71). */
+    hubs: UnitNodeReport[];
+    /** Unit-level dependency SCC cycles (#71). */
+    unitCycles: CycleGroup[];
+    /** Module-level dependency SCC cycles (#71). */
+    moduleCycles: CycleGroup[];
+    /** Minimum fraction of highest-degree nodes whose removal breaks the largest component below 50% (#71). */
+    criticalHubShare: number;
     /** Explicit coverage gaps that static inspection cannot resolve. */
     caveats: string[];
 }
@@ -663,10 +672,19 @@ export function buildNodeHealthReport(snapshot: HarnessSnapshot): NodeHealthRepo
     }
     nearDuplicates.sort((a, b) => b.similarity - a.similarity || a.leftId.localeCompare(b.leftId) || a.rightId.localeCompare(b.rightId));
 
+    const analytics = analyzeProjectGraph({ documents: snapshot.documents, flows: snapshot.flows });
+    const hubs = Object.values(analytics.nodes)
+        .filter(n => n.visibility === 'core' || n.visibility === 'shared')
+        .sort((a, b) => b.blastRadius - a.blastRadius || b.fanIn - a.fanIn || a.nodeId.localeCompare(b.nodeId));
+
     return {
         unreferenced,
         exactDuplicates,
         nearDuplicates,
+        hubs,
+        unitCycles: analytics.unitCycles,
+        moduleCycles: analytics.moduleCycles,
+        criticalHubShare: analytics.criticalHubShare,
         caveats: [...caveats],
     };
 }
