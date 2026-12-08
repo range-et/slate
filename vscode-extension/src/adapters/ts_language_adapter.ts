@@ -2,6 +2,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as ts from 'typescript';
 
+import { isPathInsideBase } from '../path_safety';
+
 import type {
     ClassFrameField,
     ClassFrameMeta,
@@ -716,24 +718,34 @@ export class TypeScriptSemanticProvider implements SemanticProvider {
             return fs.existsSync(diskCandidate) ? diskCandidate : null;
         };
 
-        const workspaceRootNorm = input.workspaceRoot ? path.resolve(input.workspaceRoot) : null;
+        let workspaceRealRoot: string | null = null;
+        if (input.workspaceRoot) {
+            try {
+                workspaceRealRoot = fs.realpathSync(path.resolve(input.workspaceRoot));
+            } catch {
+                workspaceRealRoot = null;
+            }
+        }
         const tsLibDirNorm = tsLibDir ? path.resolve(tsLibDir) : null;
         const toWorkspaceDiskPath = (fileName: string): string | null => {
-            if (!workspaceRootNorm) return null;
+            if (!workspaceRealRoot) return null;
             const norm = fileName.replace(/\\/g, '/');
             let candidate: string | null = null;
             if (norm.startsWith(VIRTUAL_ROOT)) {
                 const rel = norm.slice(VIRTUAL_ROOT.length);
-                candidate = path.resolve(workspaceRootNorm, rel);
+                candidate = path.resolve(workspaceRealRoot, rel);
             } else if (path.isAbsolute(fileName)) {
                 candidate = path.resolve(fileName);
             }
-            if (!candidate) return null;
-            const relToRoot = path.relative(workspaceRootNorm, candidate);
-            if (relToRoot !== '' && (relToRoot.startsWith('..') || path.isAbsolute(relToRoot))) {
+            if (!candidate || !isPathInsideBase(workspaceRealRoot, candidate, true)) {
                 return null;
             }
-            return candidate;
+            try {
+                const realCandidate = fs.realpathSync(candidate);
+                return isPathInsideBase(workspaceRealRoot, realCandidate, true) ? realCandidate : null;
+            } catch {
+                return null;
+            }
         };
         const virtualDirs = new Set<string>([VIRTUAL_ROOT.replace(/\/$/, '')]);
         for (const vPath of virtualMap.keys()) {
@@ -810,7 +822,14 @@ export class TypeScriptSemanticProvider implements SemanticProvider {
                 }
                 return [];
             },
-            realpath: p => p,
+            realpath: p => {
+                const norm = p.replace(/\\/g, '/');
+                if (virtualMap.has(norm) || !workspaceRealRoot) return p;
+                const realCandidate = toWorkspaceDiskPath(p);
+                if (!realCandidate) return p;
+                const rel = path.relative(workspaceRealRoot, realCandidate).replace(/\\/g, '/');
+                return rel ? `${VIRTUAL_ROOT}${rel}` : VIRTUAL_ROOT.replace(/\/$/, '');
+            },
         };
 
         const host: ts.CompilerHost = {

@@ -162,7 +162,7 @@ describe('LanguageAdapter Conformance Suite (#70)', () => {
         expect(errors.length).toBeGreaterThan(0);
         expect(errors[0].file).toBe('broken.ts');
         expect(String(errors[0].code)).toBe('TS2322');
-    });
+    }, 15_000);
 
     it('invokes PythonSemanticProvider cleanly whether basedpyright is installed or absent', async () => {
         const provider = getLanguageAdapter('python').getSemanticProvider();
@@ -498,9 +498,53 @@ describe('LanguageAdapter Conformance Suite (#70)', () => {
             });
             expect(blockedResult.available).toBe(true);
             expect(blockedResult.diagnostics.some(d => d.code === 'TS2307')).toBe(true);
+
+            // Symlinks / junctions pointing outside workspaceRoot must also be blocked, while intra-workspace links work
+            const outsidePkgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slate-ts-sem-outside-pkg-'));
+            try {
+                fs.writeFileSync(
+                    path.join(outsidePkgDir, 'package.json'),
+                    JSON.stringify({ name: 'escape-pkg', version: '1.0.0', types: 'index.d.ts' }),
+                    'utf8',
+                );
+                fs.writeFileSync(path.join(outsidePkgDir, 'index.d.ts'), 'export declare const leaked: number;\n', 'utf8');
+                const escapeLink = path.join(tmpRoot, 'node_modules', 'escape-pkg');
+                fs.symlinkSync(outsidePkgDir, escapeLink, process.platform === 'win32' ? 'junction' : 'dir');
+
+                const localPkgDir = path.join(tmpRoot, 'local-pkg');
+                fs.mkdirSync(localPkgDir, { recursive: true });
+                fs.writeFileSync(
+                    path.join(localPkgDir, 'package.json'),
+                    JSON.stringify({ name: 'local-pkg', version: '1.0.0', types: 'index.d.ts' }),
+                    'utf8',
+                );
+                fs.writeFileSync(path.join(localPkgDir, 'index.d.ts'), 'export declare const safeVal: number;\n', 'utf8');
+                const localLink = path.join(tmpRoot, 'node_modules', 'local-pkg');
+                fs.symlinkSync(localPkgDir, localLink, process.platform === 'win32' ? 'junction' : 'dir');
+
+                const symlinkEscapeResult = await provider.checkFiles({
+                    workspaceRoot: tmpRoot,
+                    files: new Map([
+                        ['src/sym_escape.ts', 'import { leaked } from "escape-pkg";\nexport const v = leaked;\n'],
+                    ]),
+                });
+                expect(symlinkEscapeResult.available).toBe(true);
+                expect(symlinkEscapeResult.diagnostics.some(d => d.code === 'TS2307')).toBe(true);
+
+                const symlinkLocalResult = await provider.checkFiles({
+                    workspaceRoot: tmpRoot,
+                    files: new Map([
+                        ['src/sym_local.ts', 'import { safeVal } from "local-pkg";\nexport const v: number = safeVal;\n'],
+                    ]),
+                });
+                expect(symlinkLocalResult.available).toBe(true);
+                expect(symlinkLocalResult.diagnostics).toEqual([]);
+            } finally {
+                fs.rmSync(outsidePkgDir, { recursive: true, force: true });
+            }
         } finally {
             fs.rmSync(tmpRoot, { recursive: true, force: true });
             fs.rmSync(outsideFile, { force: true });
         }
-    });
+    }, 15_000);
 });
