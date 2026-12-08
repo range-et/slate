@@ -871,6 +871,8 @@ export function pythonClassFrameFromHeader(
 export class PythonSemanticProvider implements SemanticProvider {
     readonly name = 'basedpyright';
 
+    constructor(private readonly spawnFn: typeof child_process.spawnSync = child_process.spawnSync) {}
+
     async checkFiles(input: SemanticCheckInput): Promise<SemanticCheckResult> {
         const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'slate-py-sem-'));
         try {
@@ -881,19 +883,41 @@ export class PythonSemanticProvider implements SemanticProvider {
                 fs.mkdirSync(path.dirname(dest), { recursive: true });
                 fs.writeFileSync(dest, content, 'utf8');
             }
-            const candidates = ['basedpyright', 'pyright'];
+            const envOverride = process.env.SLATE_PYRIGHT_BIN?.trim();
+            const candidates = envOverride ? [envOverride] : ['basedpyright', 'pyright'];
             for (const bin of candidates) {
-                const proc = child_process.spawnSync(bin, ['--outputjson', tmpRoot], {
+                const proc = this.spawnFn(bin, ['--outputjson', tmpRoot], {
                     encoding: 'utf8',
                     timeout: input.timeoutMs ?? 15000,
                 });
                 const errCode = (proc.error as NodeJS.ErrnoException | undefined)?.code;
                 if (errCode === 'ENOENT') continue;
-                if (!proc.stdout?.trim()) {
+                if (proc.error || proc.signal || (proc.status !== 0 && proc.status !== 1)) {
+                    const reason = proc.error
+                        ? proc.error.message
+                        : proc.signal
+                            ? `${bin} terminated by signal ${proc.signal}`
+                            : `${bin} exited with status ${proc.status}: ${(proc.stderr || '').trim() || 'no output'}`;
                     return {
-                        available: true,
+                        available: false,
                         provider: bin,
                         diagnostics: [],
+                        unavailableReason: reason,
+                    };
+                }
+                if (!proc.stdout?.trim()) {
+                    if (proc.status === 0) {
+                        return {
+                            available: true,
+                            provider: bin,
+                            diagnostics: [],
+                        };
+                    }
+                    return {
+                        available: false,
+                        provider: bin,
+                        diagnostics: [],
+                        unavailableReason: `${bin} exited with status ${proc.status} without diagnostic output: ${(proc.stderr || '').trim() || 'no output'}`,
                     };
                 }
                 try {

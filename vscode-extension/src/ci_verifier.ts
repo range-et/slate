@@ -5,7 +5,7 @@ import * as path from 'path';
 import { EMBEDDED_FLOW_SCHEMA, EMBEDDED_NODE_SCHEMA } from './contract_schemas';
 import { parseFlow, unitSignature, type CallableSignature } from './flow';
 import type { ParsedUnit, SlateFlow } from './harness_protocol';
-import { compileProjectForLanguage, getLanguageAdapter, tryGetLanguageAdapter, tryNormalizeLanguage, type LanguageAdapter } from './language_adapter';
+import { compileProjectForLanguage, getLanguageAdapter, tryGetLanguageAdapter, type LanguageAdapter } from './language_adapter';
 import { DEFAULT_NODE_LANGUAGE, parseConfig, parseNode, type SlateCiConfig, type SlateConfig, type SlateNode } from './slate_folder';
 
 export interface ResolvedCiConfig {
@@ -257,6 +257,11 @@ export function validateFlowSchema(data: unknown, sourceLabel = '<flow>'): Schem
 }
 
 /** Validate node AST via the resolved LanguageAdapter: strict typing, JPL-60, and single definition match. */
+function resolveAdapterOrDefault(rawLang?: string): LanguageAdapter {
+    return (rawLang ? tryGetLanguageAdapter(rawLang) : null) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
+}
+
+/** Validate an individual Slate node AST against its language adapter. */
 export function validateNodeAst(
     node: Partial<SlateNode> & { name?: string; kind?: string; code?: unknown[]; language?: string },
     relativePath = '<node>',
@@ -280,7 +285,7 @@ export function readProjectLibrary(projectDir: string, config: SlateConfig): Lib
     const documents: Array<{ path: string; units: ParsedUnit[]; valid: boolean }> = [];
     const libraryFiles = new Set<string>();
     const libraryUnits = new Set<string>();
-    const adapter = getLanguageAdapter(tryNormalizeLanguage(config.language) ?? DEFAULT_NODE_LANGUAGE);
+    const adapter = resolveAdapterOrDefault(config.language);
 
     function visit(relativePath: string): void {
         const fullPath = path.join(projectDir, relativePath);
@@ -342,7 +347,7 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
 
     const config = parseConfig(fs.readFileSync(configPath, 'utf8'));
     const resolvedCi = resolveCiConfig(config, options?.srcRoots ? { srcRoots: options.srcRoots } : undefined);
-    const projectAdapter = getLanguageAdapter(tryNormalizeLanguage(config.language) ?? DEFAULT_NODE_LANGUAGE);
+    const projectAdapter = resolveAdapterOrDefault(config.language);
     const nodesDir = path.join(projectDir, 'slate', 'nodes');
     const flowsDir = path.join(projectDir, 'slate', 'flows');
     const documentedUnits = new Set<string>();
@@ -490,7 +495,7 @@ export function checkProjectDrift(projectDir: string, options?: { allowLibraryIn
         return { valid: true, errors: [], warnings: [], filesChecked, skippedLibraryFiles };
     }
 
-    const projectAdapter = getLanguageAdapter(tryNormalizeLanguage(config.language) ?? DEFAULT_NODE_LANGUAGE);
+    const projectAdapter = resolveAdapterOrDefault(config.language);
     const { allowLibraryInOutDir } = resolveCiConfig(config, options);
     const outDirRel = (config.compile.outDir ?? 'src').replace(/\\/g, '/').replace(/\/+$/, '');
     const outDir = path.resolve(projectDir, outDirRel);
@@ -638,7 +643,7 @@ export function checkProjectTests(
 
     const config = parseConfig(fs.readFileSync(configPath, 'utf8'));
     const resolvedCi = resolveCiConfig(config, options);
-    const projectAdapter = getLanguageAdapter(tryNormalizeLanguage(config.language) ?? DEFAULT_NODE_LANGUAGE);
+    const projectAdapter = resolveAdapterOrDefault(config.language);
 
     const nodesById = new Map<string, SlateNode>();
     const atomicNodes: Array<{ nodeId: string; node: SlateNode; ownerClassName?: string }> = [];
@@ -688,7 +693,7 @@ export function checkProjectTests(
         }
         let mappedAny = false;
         for (const { nodeId, node, ownerClassName } of atomicNodes) {
-            const nodeAdapter = getLanguageAdapter(tryNormalizeLanguage(node.language ?? config.language) ?? DEFAULT_NODE_LANGUAGE);
+            const nodeAdapter = resolveAdapterOrDefault(node.language ?? config.language);
             const namePattern = new RegExp(`\\b${escapeRegExp(node.name)}\\b`);
             const initMatch = Boolean(
                 ownerClassName
@@ -731,7 +736,7 @@ export function checkProjectTests(
     const warnings: string[] = [];
 
     for (const { nodeId, node } of atomicNodes) {
-        const nodeAdapter = getLanguageAdapter(tryNormalizeLanguage(node.language ?? config.language) ?? DEFAULT_NODE_LANGUAGE);
+        const nodeAdapter = resolveAdapterOrDefault(node.language ?? config.language);
         const hasCases = nodeAdapter.hasUsableStructuredCase(node.cases);
         const hasCheck = nodeAdapter.hasExecutableNodeCheck(node);
         const hasExternal = coveredByExternalTests.has(nodeId);

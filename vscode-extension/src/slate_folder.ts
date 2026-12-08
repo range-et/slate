@@ -5,9 +5,9 @@ import {
     codeText,
     FORMAT_VERSION,
     SlateFormatError,
-    tryNormalizeLanguage,
     type ClassFrameOptions,
     type Jpl60CheckResult,
+    type LanguageAdapter,
     type StubValidationResult,
 } from './language_types';
 import {
@@ -206,6 +206,10 @@ export function indexNode(
     };
 }
 
+function resolveAdapterOrDefault(language?: string): LanguageAdapter {
+    return (language ? tryGetLanguageAdapter(language) : null) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
+}
+
 /** Whether parameter `paramName` at `index` is an implicit receiver parameter on an owned method. */
 export function isMethodReceiverParam(
     paramName: string,
@@ -214,8 +218,7 @@ export function isMethodReceiverParam(
     isOwnedMethod = false,
     language: string = DEFAULT_NODE_LANGUAGE,
 ): boolean {
-    const adapter = getLanguageAdapter(tryNormalizeLanguage(language) ?? DEFAULT_NODE_LANGUAGE);
-    return adapter.validateMemberReceiver(paramName, index, decorators, isOwnedMethod);
+    return resolveAdapterOrDefault(language).validateMemberReceiver(paramName, index, decorators, isOwnedMethod);
 }
 
 /** Extracts decorators, class name, base classes, attribute fields, and whether any method exists in class source. */
@@ -223,13 +226,12 @@ export function extractClassFrameMetadata(
     code: string | readonly string[],
     language: string = DEFAULT_NODE_LANGUAGE,
 ): ClassFrameMeta & { name: string } {
-    const canonical = tryNormalizeLanguage(language) ?? DEFAULT_NODE_LANGUAGE;
-    return getLanguageAdapter(canonical).extractClassFrameMetadata(code);
+    return resolveAdapterOrDefault(language).extractClassFrameMetadata(code);
 }
 
 /** Check JPL-60 rules via the resolved language adapter. */
 export function checkJpl60(node: SlateNode, code?: string): Jpl60CheckResult {
-    const adapter = getLanguageAdapter(tryNormalizeLanguage(node.language) ?? DEFAULT_NODE_LANGUAGE);
+    const adapter = resolveAdapterOrDefault(node.language);
     const resolvedCode = code ?? codeText(node);
     return adapter.validateIndexedJpl60({ node, nodeId: node.name, relativePath: '<node>', code: resolvedCode })
         ?? adapter.checkNodeCode(resolvedCode, node.name, { contract: node.contract, language: adapter.language, isMethod: Boolean(node.classOwner) });
@@ -242,8 +244,7 @@ export function checkNodeCode(
     code: string,
     options?: { enforceJpl60?: boolean; language?: string },
 ): Jpl60CheckResult {
-    const canonical = tryNormalizeLanguage(options?.language ?? node.language) ?? DEFAULT_NODE_LANGUAGE;
-    return getLanguageAdapter(canonical).validateEditedNodeCode(node, nodeId, code, options);
+    return resolveAdapterOrDefault(options?.language ?? node.language).validateEditedNodeCode(node, nodeId, code, options);
 }
 
 /** A new node from a typed TypeScript/JavaScript signature (top-level function or owned class method). */
@@ -288,11 +289,13 @@ export function classFrameFromHeader(
     contract = '',
     options?: ClassFrameOptions,
 ): SlateNode {
-    const canonicalLang = options?.language ? tryNormalizeLanguage(options.language) : DEFAULT_NODE_LANGUAGE;
-    if (!canonicalLang) {
+    const adapter = options?.language
+        ? tryGetLanguageAdapter(options.language)
+        : getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
+    if (!adapter) {
         throw new SlateFormatError(`Unsupported language "${options?.language}" for class frame.`);
     }
-    return getLanguageAdapter(canonicalLang).createClassFrame(signature, intent, fields, decorators, contract, options);
+    return adapter.createClassFrame(signature, intent, fields, decorators, contract, options);
 }
 
 /** Validates that a Python atomic stub body contains only permitted stub constructs. */
@@ -333,6 +336,13 @@ export function validateNodeStub(
     node: Pick<SlateNode, 'code' | 'language' | 'classOwner'>,
     defaultLanguage: string = DEFAULT_NODE_LANGUAGE,
 ): StubValidationResult {
-    const canonical = tryNormalizeLanguage(node.language ?? defaultLanguage) ?? DEFAULT_NODE_LANGUAGE;
-    return getLanguageAdapter(canonical).validateNodeStub(node);
+    const rawLang = node.language ?? defaultLanguage;
+    const adapter = tryGetLanguageAdapter(rawLang);
+    if (!adapter) {
+        return {
+            valid: false,
+            reason: `Stub validation is not available for unsupported language "${rawLang}".`,
+        };
+    }
+    return adapter.validateNodeStub(node);
 }

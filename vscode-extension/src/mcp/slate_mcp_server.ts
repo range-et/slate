@@ -19,8 +19,8 @@ import {
     type SlateNode, type StubValidationResult
 } from '../slate_folder';
 import type { BoardNote, FlowInstance, FlowPort, FlowWire, HarnessDocument, HarnessFlow, SlateFlow } from '../harness_protocol';
-import { compileProjectForLanguage, getLanguageAdapter, listRegisteredLanguages } from '../language_adapter';
-import { isSlateGeneratedContent, normalizeCompileOutputPath, tryNormalizeLanguage } from '../language_types';
+import { compileProjectForLanguage, getLanguageAdapter, listRegisteredLanguages, tryGetLanguageAdapter } from '../language_adapter';
+import { isSlateGeneratedContent, normalizeCompileOutputPath } from '../language_types';
 import { checkLlamaHealth, credentialPairingKey, DEFAULT_OPENROUTER_MODEL, evaluateProjectCredentialAccess, inferProviderFromEndpoint, resolveLlmConfig, validateLlmEndpointUrl, type LlmConfigInput } from '../llama_transport';
 import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../live_bridge';
 import { assertPathInsideRealDir, assertSafeCompileOutDir, caseCollisionKey } from '../path_safety';
@@ -1282,7 +1282,8 @@ export class SlateMcpServer {
         const layout = await this.readLayout();
         const configText = await this.readTextIfExists(CONFIG_PATH);
         const rawProjectLang = configText ? parseConfig(configText).language : DEFAULT_NODE_LANGUAGE;
-        const projectLanguage = tryNormalizeLanguage(rawProjectLang) ?? DEFAULT_NODE_LANGUAGE;
+        const projectAdapter = (rawProjectLang ? tryGetLanguageAdapter(rawProjectLang) : null) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
+        const projectLanguage = projectAdapter.language;
         const createdIds: string[] = [];
 
         for (const item of stubList) {
@@ -1308,8 +1309,8 @@ export class SlateMcpServer {
                 }
             }
             const rawItemLang = item.language ?? args.language ?? existingNode?.language ?? ownerNode?.language;
-            const itemLanguage = rawItemLang ? tryNormalizeLanguage(rawItemLang) : projectLanguage;
-            const stubAdapter = itemLanguage ? getLanguageAdapter(itemLanguage) : null;
+            const stubAdapter = rawItemLang ? tryGetLanguageAdapter(rawItemLang) : projectAdapter;
+            const itemLanguage = stubAdapter?.language ?? null;
             if (!itemLanguage || !stubAdapter?.capabilities.stubs) {
                 throw new Error(`Unsupported stub language "${rawItemLang}".`);
             }
@@ -1328,7 +1329,7 @@ export class SlateMcpServer {
                 if (existingNode.locked) {
                     throw new Error(`Node "${nodeId}" is locked and cannot be modified.`);
                 }
-                const existingLang = tryNormalizeLanguage(existingNode.language ?? itemLanguage) ?? projectLanguage;
+                const existingLang = existingNode.language ?? itemLanguage;
                 if (!(existingNode.kind === 'type' && isTypeDecl)) {
                     const existingValidation = validateNodeStub(existingNode, existingLang);
                     if (!existingValidation.valid) {
@@ -1471,10 +1472,11 @@ export class SlateMcpServer {
         }
         const configText = await this.readTextIfExists(CONFIG_PATH);
         const rawProjectLang = configText ? parseConfig(configText).language : DEFAULT_NODE_LANGUAGE;
-        const projectLanguage = tryNormalizeLanguage(rawProjectLang) ?? DEFAULT_NODE_LANGUAGE;
+        const projectAdapter = (rawProjectLang ? tryGetLanguageAdapter(rawProjectLang) : null) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
+        const projectLanguage = projectAdapter.language;
         const rawLang = args.language ?? existingNode?.language;
-        const itemLanguage = rawLang ? tryNormalizeLanguage(rawLang) : projectLanguage;
-        const classAdapter = itemLanguage ? getLanguageAdapter(itemLanguage) : null;
+        const classAdapter = rawLang ? tryGetLanguageAdapter(rawLang) : projectAdapter;
+        const itemLanguage = classAdapter?.language ?? null;
         if (!itemLanguage || !classAdapter?.capabilities.classFrames) {
             throw new Error(`Unsupported class language "${rawLang}".`);
         }
@@ -2071,8 +2073,9 @@ export class SlateMcpServer {
         for (const [id, doc] of docById.entries()) {
             const node = nodesById.get(id);
             const resolvedUses = new Set<string>(doc.uses ?? node?.uses ?? []);
-            const lang = tryNormalizeLanguage(node?.language ?? defaultLanguage) ?? DEFAULT_NODE_LANGUAGE;
-            const refAdapter = getLanguageAdapter(lang);
+            const refAdapter = (node?.language ?? defaultLanguage)
+                ? (tryGetLanguageAdapter(node?.language ?? defaultLanguage) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE))
+                : getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
             const names = refAdapter.extractIdentifiers(`${doc.source}\n`);
             const contextSet = new Set<string>(node?.context ?? []);
             for (const ident of names) {

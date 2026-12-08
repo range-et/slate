@@ -695,6 +695,7 @@ export class TypeScriptSemanticProvider implements SemanticProvider {
             ? input.entryFiles.map(f => `${VIRTUAL_ROOT}${f.replace(/\\/g, '/').replace(/^\/+/, '')}`)
             : entryPaths;
 
+        const userOpts = (input.compilerOptions as ts.CompilerOptions | undefined) ?? {};
         const compilerOptions: ts.CompilerOptions = {
             target: ts.ScriptTarget.ES2022,
             module: ts.ModuleKind.ESNext,
@@ -703,7 +704,8 @@ export class TypeScriptSemanticProvider implements SemanticProvider {
             noEmit: true,
             skipLibCheck: true,
             jsx: ts.JsxEmit.Preserve,
-            ...(input.compilerOptions as ts.CompilerOptions | undefined),
+            ...userOpts,
+            ...(userOpts.paths && !userOpts.baseUrl ? { baseUrl: VIRTUAL_ROOT } : {}),
         };
 
         const resolveLibPath = (fileName: string): string | null => {
@@ -714,38 +716,114 @@ export class TypeScriptSemanticProvider implements SemanticProvider {
             return fs.existsSync(diskCandidate) ? diskCandidate : null;
         };
 
-        const defaultHost = ts.createCompilerHost(compilerOptions, true);
-        const resolveVirtualImport = (specifier: string, containingFile: string): string | null => {
-            if (!specifier.startsWith('.')) return null;
-            const baseDir = path.posix.dirname(containingFile.replace(/\\/g, '/'));
-            const candidateBase = path.posix.normalize(path.posix.join(baseDir, specifier));
-            const exts = ['', '.ts', '.tsx', '.d.ts', '.js', '.jsx', '/index.ts', '/index.tsx', '/index.d.ts'];
-            for (const ext of exts) {
-                const candidate = `${candidateBase}${ext}`;
-                if (virtualMap.has(candidate)) return candidate;
+        const workspaceRootNorm = input.workspaceRoot ? path.resolve(input.workspaceRoot) : null;
+        const tsLibDirNorm = tsLibDir ? path.resolve(tsLibDir) : null;
+        const toWorkspaceDiskPath = (fileName: string): string | null => {
+            if (!workspaceRootNorm) return null;
+            const norm = fileName.replace(/\\/g, '/');
+            let candidate: string | null = null;
+            if (norm.startsWith(VIRTUAL_ROOT)) {
+                const rel = norm.slice(VIRTUAL_ROOT.length);
+                candidate = path.resolve(workspaceRootNorm, rel);
+            } else if (path.isAbsolute(fileName)) {
+                candidate = path.resolve(fileName);
             }
-            return null;
+            if (!candidate) return null;
+            const relToRoot = path.relative(workspaceRootNorm, candidate);
+            if (relToRoot !== '' && (relToRoot.startsWith('..') || path.isAbsolute(relToRoot))) {
+                return null;
+            }
+            return candidate;
+        };
+        const virtualDirs = new Set<string>([VIRTUAL_ROOT.replace(/\/$/, '')]);
+        for (const vPath of virtualMap.keys()) {
+            let dir = path.posix.dirname(vPath);
+            while (dir && dir !== '/') {
+                virtualDirs.add(dir);
+                const parent = path.posix.dirname(dir);
+                if (parent === dir) break;
+                dir = parent;
+            }
+        }
+
+        const defaultHost = ts.createCompilerHost(compilerOptions, true);
+        const hostFileExists = (fileName: string): boolean => {
+            const norm = fileName.replace(/\\/g, '/');
+            if (virtualMap.has(norm)) return true;
+            if (resolveLibPath(fileName) !== null) return true;
+            const diskCandidate = toWorkspaceDiskPath(fileName);
+            if (diskCandidate) {
+                try {
+                    if (fs.statSync(diskCandidate).isFile()) return true;
+                } catch {
+                    // ignore missing disk file
+                }
+            }
+            return false;
+        };
+        const hostReadFile = (fileName: string): string | undefined => {
+            const norm = fileName.replace(/\\/g, '/');
+            if (virtualMap.has(norm)) return virtualMap.get(norm);
+            const lib = resolveLibPath(fileName);
+            if (lib) return fs.readFileSync(lib, 'utf8');
+            const diskCandidate = toWorkspaceDiskPath(fileName);
+            if (diskCandidate) {
+                try {
+                    if (fs.statSync(diskCandidate).isFile()) {
+                        return fs.readFileSync(diskCandidate, 'utf8');
+                    }
+                } catch {
+                    // ignore unreadable disk file
+                }
+            }
+            return undefined;
+        };
+        const hostDirectoryExists = (dirName: string): boolean => {
+            const norm = dirName.replace(/\\/g, '/').replace(/\/+$/, '');
+            if (virtualDirs.has(norm)) return true;
+            if (tsLibDirNorm && path.resolve(dirName) === tsLibDirNorm) return true;
+            const diskCandidate = toWorkspaceDiskPath(dirName);
+            if (diskCandidate) {
+                try {
+                    if (fs.statSync(diskCandidate).isDirectory()) return true;
+                } catch {
+                    // ignore missing directory
+                }
+            }
+            return false;
+        };
+        const moduleResolutionHost: ts.ModuleResolutionHost = {
+            fileExists: hostFileExists,
+            readFile: hostReadFile,
+            directoryExists: hostDirectoryExists,
+            getCurrentDirectory: () => VIRTUAL_ROOT.replace(/\/$/, ''),
+            getDirectories: dirName => {
+                const diskCandidate = toWorkspaceDiskPath(dirName);
+                if (diskCandidate) {
+                    try {
+                        return fs.readdirSync(diskCandidate, { withFileTypes: true })
+                            .filter(entry => entry.isDirectory())
+                            .map(entry => entry.name);
+                    } catch {
+                        return [];
+                    }
+                }
+                return [];
+            },
+            realpath: p => p,
         };
 
         const host: ts.CompilerHost = {
             ...defaultHost,
-            getCurrentDirectory: () => VIRTUAL_ROOT,
+            getCurrentDirectory: () => VIRTUAL_ROOT.replace(/\/$/, ''),
             getDefaultLibFileName: opts => {
                 const defName = ts.getDefaultLibFileName(opts);
                 return tsLibDir ? path.join(tsLibDir, defName) : `${VIRTUAL_ROOT}__lib/${defName}`;
             },
-            fileExists: fileName => {
-                const norm = fileName.replace(/\\/g, '/');
-                if (virtualMap.has(norm)) return true;
-                return resolveLibPath(fileName) !== null;
-            },
-            readFile: fileName => {
-                const norm = fileName.replace(/\\/g, '/');
-                if (virtualMap.has(norm)) return virtualMap.get(norm);
-                const lib = resolveLibPath(fileName);
-                return lib ? fs.readFileSync(lib, 'utf8') : undefined;
-            },
-            getSourceFile: (fileName, languageVersion, onError, shouldCreateNew) => {
+            fileExists: hostFileExists,
+            readFile: hostReadFile,
+            directoryExists: hostDirectoryExists,
+            getSourceFile: (fileName, languageVersion) => {
                 const norm = fileName.replace(/\\/g, '/');
                 if (virtualMap.has(norm)) {
                     const text = virtualMap.get(norm)!;
@@ -756,22 +834,15 @@ export class TypeScriptSemanticProvider implements SemanticProvider {
                     const text = fs.readFileSync(lib, 'utf8');
                     return ts.createSourceFile(fileName, text, languageVersion, true, ts.ScriptKind.TS);
                 }
-                return defaultHost.getSourceFile(fileName, languageVersion, onError, shouldCreateNew);
+                const diskText = hostReadFile(fileName);
+                if (diskText !== undefined) {
+                    return ts.createSourceFile(norm, diskText, languageVersion, true, scriptKindForPath(norm, diskText));
+                }
+                return undefined;
             },
-            resolveModuleNames: (moduleNames, containingFile) => moduleNames.map(spec => {
-                const resolved = resolveVirtualImport(spec, containingFile);
-                if (!resolved) return undefined;
-                const ext = resolved.endsWith('.d.ts')
-                    ? ts.Extension.Dts
-                    : resolved.endsWith('.tsx')
-                        ? ts.Extension.Tsx
-                        : resolved.endsWith('.jsx')
-                            ? ts.Extension.Jsx
-                            : resolved.endsWith('.js')
-                                ? ts.Extension.Js
-                                : ts.Extension.Ts;
-                return { resolvedFileName: resolved, extension: ext, isExternalLibraryImport: false };
-            }),
+            resolveModuleNames: (moduleNames, containingFile) => moduleNames.map(spec =>
+                ts.resolveModuleName(spec, containingFile, compilerOptions, moduleResolutionHost).resolvedModule,
+            ),
         };
 
         const program = ts.createProgram(roots, compilerOptions, host);

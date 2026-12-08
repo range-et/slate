@@ -1,3 +1,6 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 
 import { validateNodeAst } from '../vscode-extension/src/ci_verifier';
@@ -8,9 +11,17 @@ import {
     listRegisteredLanguages,
     registerLanguageAdapter,
 } from '../vscode-extension/src/language_adapter';
-import { indexNode, serializeNode } from '../vscode-extension/src/slate_folder';
+import { PythonSemanticProvider } from '../vscode-extension/src/adapters/python_language_adapter';
+import { TypeScriptSemanticProvider } from '../vscode-extension/src/adapters/ts_language_adapter';
+import {
+    checkJpl60,
+    checkNodeCode,
+    indexNode,
+    serializeNode,
+    validateNodeStub,
+} from '../vscode-extension/src/slate_folder';
 import type { ParseModuleResult, SourceProposal, UnitParam } from '../vscode-extension/src/harness_protocol';
-import type { CheckNodeCodeOptions, Jpl60CheckResult } from '../vscode-extension/src/language_types';
+import type { CanonicalLanguage, CheckNodeCodeOptions, Jpl60CheckResult } from '../vscode-extension/src/language_types';
 import type { SlateNode } from '../vscode-extension/src/slate_model';
 
 describe('LanguageAdapter Conformance Suite (#70)', () => {
@@ -260,8 +271,236 @@ describe('LanguageAdapter Conformance Suite (#70)', () => {
             const astResult = validateNodeAst(toyNode, 'slate/nodes/greet.json', 'python');
             expect(astResult.valid).toBe(true);
             expect(resolved.computeUnitMetrics(toyNode)).toEqual({ loc: 3, executableLines: 2 });
+
+            const codeResult = checkNodeCode(toyNode, 'greet', 'fn greet() -> Int:\n    1', { language: 'toy' });
+            expect(codeResult.valid).toBe(true);
+            expect(checkJpl60(toyNode).valid).toBe(true);
         } finally {
             unregister();
+        }
+    });
+
+    it('fails closed on BaseLanguageAdapter stub/security hooks and unsupported or non-stub languages', () => {
+        class MinimalCustomAdapter extends BaseLanguageAdapter {
+            readonly language = 'minimal_custom' as CanonicalLanguage;
+            readonly displayName = 'MinimalCustom';
+            readonly defaultExtension = '.min';
+            readonly lineCommentPrefix = '#';
+
+            parseModule(): ParseModuleResult {
+                return { path: '<mem>', sourceHash: 'sha256:0', valid: true, units: [], diagnostics: [] };
+            }
+
+            replaceUnit(): SourceProposal {
+                throw new Error('unused');
+            }
+
+            createStub(name: string): string {
+                return `fn ${name}()\n`;
+            }
+
+            checkNodeCode(): Jpl60CheckResult {
+                return { valid: true, lineCount: 1, executableLines: 1, diagnostics: [] };
+            }
+        }
+
+        const custom = new MinimalCustomAdapter();
+        const stubCheck = custom.validateNodeStub({ name: 'x', code: ['x'], intent: '', contract: '', context: [], examples: [], locked: false, imports: [], uses: [], extra: {} });
+        expect(stubCheck.valid).toBe(false);
+        expect(stubCheck.reason).toContain('not implemented');
+
+        const stubTextCheck = custom.validateStubText('fn x()');
+        expect(stubTextCheck.valid).toBe(false);
+        expect(stubTextCheck.reason).toContain('not implemented');
+
+        expect(() => custom.assertSafeClassFrameImports(['os'], 'x')).toThrow(/not implemented/);
+        expect(() => custom.normalizeStubImport('import os', 'x')).toThrow(/not implemented/);
+        expect(() => custom.validateStubCaseCode('x()', 'x', true)).toThrow(/not implemented/);
+
+        const cppNode: Pick<SlateNode, 'code' | 'language' | 'classOwner'> = {
+            language: 'cpp',
+            code: ['int add(int a, int b) {', '    return a + b;', '}'],
+        };
+        const cppStubRes = validateNodeStub(cppNode);
+        expect(cppStubRes.valid).toBe(false);
+
+        const unknownStubRes = validateNodeStub({ language: 'rust', code: ['fn main() {}'] });
+        expect(unknownStubRes.valid).toBe(false);
+        expect(unknownStubRes.reason).toContain('rust');
+    });
+
+    it('routes checkNodeCode and checkJpl60 to a custom registered adapter instead of falling back to Python', () => {
+        class CustomCheckerAdapter extends BaseLanguageAdapter {
+            readonly language = 'toy_custom_regression' as CanonicalLanguage;
+            readonly displayName = 'ToyReg';
+            readonly defaultExtension = '.toy';
+            readonly lineCommentPrefix = '--';
+
+            parseModule(source: string, documentPath = '<mem>.toy', nodeId?: string): ParseModuleResult {
+                return {
+                    path: documentPath,
+                    sourceHash: 'sha256:reg',
+                    valid: true,
+                    units: [{
+                        id: nodeId ?? 'calc',
+                        name: 'calc',
+                        qualifiedName: 'calc',
+                        kind: 'function',
+                        identity: 'durable',
+                        parentId: null,
+                        signature: source.split(/\r?\n/)[0] ?? 'fn calc()',
+                        parameters: '',
+                        params: [],
+                        returnAnnotation: null,
+                        decorators: [],
+                        ranges: {
+                            declaration: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } },
+                            name: { start: { line: 0, character: 3 }, end: { line: 0, character: 7 } },
+                            body: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } },
+                        },
+                    }],
+                    diagnostics: [],
+                };
+            }
+
+            replaceUnit(): SourceProposal {
+                throw new Error('unused');
+            }
+
+            createStub(name: string): string {
+                return `toy fn ${name}()`;
+            }
+
+            checkNodeCode(code: string | readonly string[], expectedName: string): Jpl60CheckResult {
+                const text = Array.isArray(code) ? code.join('\n') : code;
+                const ok = text.includes(`toy fn ${expectedName}()`);
+                return {
+                    valid: ok,
+                    lineCount: 1,
+                    executableLines: 1,
+                    diagnostics: ok ? [] : [{ code: 'toy-err', message: 'Expected toy syntax' }],
+                };
+            }
+        }
+
+        const unregister = registerLanguageAdapter('toy_custom_regression', new CustomCheckerAdapter());
+        try {
+            const node: SlateNode = {
+                name: 'calc',
+                language: 'toy_custom_regression',
+                intent: 'Custom calc',
+                contract: 'Returns Int',
+                context: [],
+                examples: [],
+                locked: false,
+                imports: [],
+                uses: [],
+                code: ['toy fn calc()'],
+                extra: {},
+            };
+            expect(checkNodeCode(node, 'calc', 'toy fn calc()').valid).toBe(true);
+            expect(checkNodeCode(node, 'calc', 'def calc(): pass').valid).toBe(false);
+            expect(checkJpl60(node).valid).toBe(true);
+            expect(validateNodeAst(node, 'slate/nodes/calc.json').valid).toBe(true);
+        } finally {
+            unregister();
+        }
+    });
+
+    it('fails closed in PythonSemanticProvider on subprocess error, signal, unexpected status, and empty status 1', async () => {
+        const errorProvider = new PythonSemanticProvider((() => ({
+            status: null,
+            signal: null,
+            stdout: '',
+            stderr: '',
+            error: Object.assign(new Error('spawn basedpyright ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+        })) as never);
+        const errRes = await errorProvider.checkFiles({ files: new Map([['a.py', 'x = 1\n']]) });
+        expect(errRes.available).toBe(false);
+        expect(errRes.unavailableReason).toContain('ETIMEDOUT');
+
+        const signalProvider = new PythonSemanticProvider((() => ({
+            status: null,
+            signal: 'SIGKILL',
+            stdout: '',
+            stderr: '',
+        })) as never);
+        const sigRes = await signalProvider.checkFiles({ files: new Map([['a.py', 'x = 1\n']]) });
+        expect(sigRes.available).toBe(false);
+        expect(sigRes.unavailableReason).toContain('SIGKILL');
+
+        const badExitProvider = new PythonSemanticProvider((() => ({
+            status: 2,
+            signal: null,
+            stdout: '',
+            stderr: 'config error',
+        })) as never);
+        const badExitRes = await badExitProvider.checkFiles({ files: new Map([['a.py', 'x = 1\n']]) });
+        expect(badExitRes.available).toBe(false);
+        expect(badExitRes.unavailableReason).toContain('status 2');
+
+        const emptyStatusOneProvider = new PythonSemanticProvider((() => ({
+            status: 1,
+            signal: null,
+            stdout: '',
+            stderr: '',
+        })) as never);
+        const emptyStatusOneRes = await emptyStatusOneProvider.checkFiles({ files: new Map([['a.py', 'x = 1\n']]) });
+        expect(emptyStatusOneRes.available).toBe(false);
+        expect(emptyStatusOneRes.unavailableReason).toContain('status 1');
+
+        const cleanEmptyProvider = new PythonSemanticProvider((() => ({
+            status: 0,
+            signal: null,
+            stdout: '',
+            stderr: '',
+        })) as never);
+        const cleanEmptyRes = await cleanEmptyProvider.checkFiles({ files: new Map([['a.py', 'x = 1\n']]) });
+        expect(cleanEmptyRes.available).toBe(true);
+        expect(cleanEmptyRes.diagnostics).toEqual([]);
+    });
+
+    it('resolves ESM .js->.ts imports, paths aliases, and workspaceRoot node_modules cleanly without escaping workspaceRoot', async () => {
+        const provider = new TypeScriptSemanticProvider();
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'slate-ts-sem-resolve-'));
+        const outsideFile = path.join(os.tmpdir(), `slate-outside-${Date.now()}.ts`);
+        fs.writeFileSync(outsideFile, 'export const secret = 1;\n', 'utf8');
+        try {
+            const pkgDir = path.join(tmpRoot, 'node_modules', 'mini-pkg');
+            fs.mkdirSync(pkgDir, { recursive: true });
+            fs.writeFileSync(
+                path.join(pkgDir, 'package.json'),
+                JSON.stringify({ name: 'mini-pkg', version: '1.0.0', types: 'index.d.ts' }),
+                'utf8',
+            );
+            fs.writeFileSync(path.join(pkgDir, 'index.d.ts'), 'export declare function greet(name: string): string;\n', 'utf8');
+
+            const okResult = await provider.checkFiles({
+                workspaceRoot: tmpRoot,
+                compilerOptions: {
+                    paths: { '@app/*': ['src/*'] },
+                },
+                files: new Map([
+                    ['src/types.ts', 'export interface User { id: number; }\n'],
+                    ['src/util.ts', 'import type { User } from "./types.js";\nexport function makeUser(id: number): User { return { id }; }\n'],
+                    ['src/main.ts', 'import { greet } from "mini-pkg";\nimport { makeUser } from "@app/util";\nexport const out: string = greet(String(makeUser(1).id));\n'],
+                ]),
+            });
+            expect(okResult.available).toBe(true);
+            expect(okResult.diagnostics).toEqual([]);
+
+            const outsideRel = path.relative(tmpRoot, outsideFile).replace(/\\/g, '/').replace(/\.ts$/, '');
+            const blockedResult = await provider.checkFiles({
+                workspaceRoot: tmpRoot,
+                files: new Map([
+                    ['src/escape.ts', `import { secret } from "${outsideRel}";\nexport const x = secret;\n`],
+                ]),
+            });
+            expect(blockedResult.available).toBe(true);
+            expect(blockedResult.diagnostics.some(d => d.code === 'TS2307')).toBe(true);
+        } finally {
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+            fs.rmSync(outsideFile, { force: true });
         }
     });
 });

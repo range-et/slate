@@ -20,7 +20,7 @@ import {
     validateLlmEndpointUrl,
     type LlmConfigInput,
 } from './llama_transport';
-import { getLanguageAdapter, sourceHash, tryNormalizeLanguage, type CanonicalLanguage } from './language_adapter';
+import { getLanguageAdapter, sourceHash, tryGetLanguageAdapter } from './language_adapter';
 import { DEFAULT_NODE_LANGUAGE } from './slate_model';
 import {
     assertSafeNodeId as assertSafeRelativeNodeId,
@@ -48,10 +48,9 @@ export const BATCH_FORGE_SYSTEM_PROMPT =
 export const TS_BATCH_FORGE_SYSTEM_PROMPT =
     'You are a constrained local TypeScript/JavaScript component forge engine. Follow JPL-60 rules strictly and provide a concise typed implementation and standalone test() unit check (no JSDoc, prose, or redefinition of dependencies already in scope).';
 
-function forgeLanguageFor(lang?: string): CanonicalLanguage | null {
-    const norm = lang ? tryNormalizeLanguage(lang) : DEFAULT_NODE_LANGUAGE;
-    if (!norm) return null;
-    return getLanguageAdapter(norm).capabilities.forge ? norm : null;
+function forgeLanguageFor(lang?: string): string | null {
+    const adapter = lang ? tryGetLanguageAdapter(lang) : getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
+    return adapter && adapter.capabilities.forge ? adapter.language : null;
 }
 
 export interface BatchForgeOptions {
@@ -117,7 +116,7 @@ interface IndexedTarget {
     unit: ParsedUnit;
     initialHash: string;
     initialInputFingerprint: string;
-    language: CanonicalLanguage;
+    language: string;
 }
 
 interface WaveForgeContext {
@@ -209,9 +208,10 @@ function collectExplicitDependencyClosure(
  * and class `__init__` ordering when `__init__` does not itself depend on the sibling method.
  * Cycles are broken deterministically into a final wave sorted by `nodeId`.
  */
-export function partitionTargetsIntoWaves<T extends { target: { nodeId: string; node: SlateNode } }>(
+export function partitionTargetsIntoWaves<T extends { target: { nodeId: string; node: SlateNode; language?: string } }>(
     items: readonly T[],
     allNodesById?: ReadonlyMap<string, SlateNode>,
+    defaultLanguage?: string,
 ): T[][] {
     if (items.length === 0) return [];
     const byId = new Map<string, T>();
@@ -221,12 +221,13 @@ export function partitionTargetsIntoWaves<T extends { target: { nodeId: string; 
         lookupNodes.set(item.target.nodeId, item.target.node);
     }
     const initTargetByOwner = new Map<string, string>();
-    const isCtorNode = (node: SlateNode) => {
-        const adapter = getLanguageAdapter(tryNormalizeLanguage(node.language) ?? DEFAULT_NODE_LANGUAGE);
+    const isCtorNode = (node: SlateNode, overrideLang?: string) => {
+        const raw = overrideLang ?? node.language ?? defaultLanguage ?? DEFAULT_NODE_LANGUAGE;
+        const adapter = tryGetLanguageAdapter(raw) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
         return node.name === adapter.constructorLeafName;
     };
     for (const item of items) {
-        if (item.target.node.classOwner && isCtorNode(item.target.node)) {
+        if (item.target.node.classOwner && isCtorNode(item.target.node, item.target.language)) {
             initTargetByOwner.set(item.target.node.classOwner, item.target.nodeId);
         }
     }
@@ -452,11 +453,11 @@ function buildBoundedForgePacket(
     sources: ReadonlyMap<string, string>,
     nodeId: string,
     retryFeedback?: string,
-    language?: CanonicalLanguage,
+    language?: string,
     inputBudgetTokens?: number,
     stubifyTarget?: boolean,
 ): GenerationPacket {
-    const baseOpts: { language?: CanonicalLanguage; inputBudgetTokens?: number; stubifyTarget?: boolean } = {
+    const baseOpts: { language?: string; inputBudgetTokens?: number; stubifyTarget?: boolean } = {
         ...(language ? { language } : {}),
         ...(inputBudgetTokens !== undefined ? { inputBudgetTokens } : {}),
         ...(stubifyTarget ? { stubifyTarget: true } : {}),
@@ -1077,7 +1078,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
     }
 
     const batchStartMs = Date.now();
-    const waves = partitionTargetsIntoWaves(activeTargets, nodesById);
+    const waves = partitionTargetsIntoWaves(activeTargets, nodesById, config.language);
     const activeTargetIds = new Set(activeTargets.map(a => a.target.nodeId));
     const resultById = new Map<string, BatchForgeNodeResult>();
 

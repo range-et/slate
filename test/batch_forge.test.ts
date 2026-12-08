@@ -1395,4 +1395,63 @@ describe('Stateless batched Tier 2 forge (batch_forge.ts)', () => {
             await conflictServer.close();
         }
     }, 30_000);
+
+    it('schedules TS constructor before sibling methods in partitionTargetsIntoWaves when node.language is omitted and inherited', () => {
+        const ctorNode: SlateNode = {
+            name: 'constructor',
+            intent: 'Construct Counter',
+            contract: 'Initializes value.',
+            classOwner: 'Counter',
+            context: [],
+            examples: [],
+            locked: false,
+            imports: [],
+            uses: [],
+            code: ['constructor(initial: number) {', '    throw new Error("not implemented");', '}'],
+            extra: {},
+        };
+        const incNode: SlateNode = {
+            name: 'inc',
+            intent: 'Increment value',
+            contract: 'Adds delta.',
+            classOwner: 'Counter',
+            context: [],
+            examples: [],
+            locked: false,
+            imports: [],
+            uses: [],
+            code: ['inc(delta: number): number {', '    throw new Error("not implemented");', '}'],
+            extra: {},
+        };
+        const nodesMap = new Map<string, SlateNode>([
+            ['Counter/constructor', ctorNode],
+            ['Counter/inc', incNode],
+        ]);
+        const waves = partitionTargetsIntoWaves(
+            [
+                { target: { nodeId: 'Counter/inc', node: incNode } },
+                { target: { nodeId: 'Counter/constructor', node: ctorNode } },
+            ],
+            nodesMap,
+            'typescript',
+        );
+        expect(waves.map(w => w.map(x => x.target.nodeId))).toEqual([
+            ['Counter/constructor'],
+            ['Counter/inc'],
+        ]);
+
+        // Also honors item.target.language when defaultLanguage is python
+        const targetOverrideWaves = partitionTargetsIntoWaves(
+            [
+                { target: { nodeId: 'Counter/inc', node: incNode, language: 'typescript' } },
+                { target: { nodeId: 'Counter/constructor', node: ctorNode, language: 'typescript' } },
+            ],
+            nodesMap,
+            'python',
+        );
+        expect(targetOverrideWaves.map(w => w.map(x => x.target.nodeId))).toEqual([
+            ['Counter/constructor'],
+            ['Counter/inc'],
+        ]);
+    });
 });

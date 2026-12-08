@@ -420,7 +420,9 @@ export abstract class BaseLanguageAdapter implements LanguageAdapter {
         throw new SlateFormatError(`Unsupported language "${options?.language ?? this.language}" for class frame.`);
     }
 
-    assertSafeClassFrameImports(_imports: readonly string[], _nodeId: string): void {}
+    assertSafeClassFrameImports(_imports: readonly string[], _nodeId: string): void {
+        throw new Error(`Class-frame import safety validation is not implemented for language "${this.language}".`);
+    }
 
     validateMemberReceiver(
         _paramName: string,
@@ -432,14 +434,20 @@ export abstract class BaseLanguageAdapter implements LanguageAdapter {
     }
 
     validateNodeStub(_node: Pick<SlateNode, 'code' | 'language' | 'classOwner'>): StubValidationResult {
-        return { valid: true };
+        return {
+            valid: false,
+            reason: `Stub validation is not implemented for language "${this.language}".`,
+        };
     }
 
     validateStubText(
         _fullCode: string,
         _options?: { extension?: string; minBodyStart?: number; expectedHeaderLength?: number; isMethod?: boolean; allowDecorators?: boolean; signature?: string; bodyText?: string },
     ): StubValidationResult {
-        return { valid: true };
+        return {
+            valid: false,
+            reason: `Stub text validation is not implemented for language "${this.language}".`,
+        };
     }
 
     createSignatureStubNode(
@@ -450,11 +458,13 @@ export abstract class BaseLanguageAdapter implements LanguageAdapter {
         throw new SlateFormatError(`Signature stub creation is not implemented for language "${this.language}" (${signature}).`);
     }
 
-    normalizeStubImport(entry: string, _nodeId: string): string[] {
-        return [entry.trim()];
+    normalizeStubImport(_entry: string, _nodeId: string): string[] {
+        throw new Error(`Import normalization is not implemented for language "${this.language}".`);
     }
 
-    validateStubCaseCode(_rawCode: string, _nodeId: string, _singleLineOnly: boolean, _allowedCallables?: readonly string[]): void {}
+    validateStubCaseCode(_rawCode: string, _nodeId: string, _singleLineOnly: boolean, _allowedCallables?: readonly string[]): void {
+        throw new Error(`Stub case validation is not implemented for language "${this.language}".`);
+    }
 
     buildStubNode(options: BuildStubNodeOptions): BuildStubNodeResult {
         throw new SlateFormatError(`Stub creation is not implemented for language "${this.language}" (${options.name}).`);

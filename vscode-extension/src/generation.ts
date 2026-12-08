@@ -1,5 +1,5 @@
 import { HarnessDocument, HarnessSnapshot, ParsedUnit, SourcePosition } from './harness_protocol';
-import { getLanguageAdapter, tryNormalizeLanguage } from './language_adapter';
+import { getLanguageAdapter, tryGetLanguageAdapter } from './language_adapter';
 import { DEFAULT_NODE_LANGUAGE } from './slate_model';
 
 export const FORGE_INPUT_BUDGET_TOKENS = 600;
@@ -263,7 +263,8 @@ export function buildGenerationPacket(
     if (target.unit.identity !== 'durable' || !target.unit.annotation) {
         throw new PacketError('Generation works on a node function; select the node itself.');
     }
-    const adapter = getLanguageAdapter(tryNormalizeLanguage(options?.language) ?? DEFAULT_NODE_LANGUAGE);
+    const adapter = (options?.language ? tryGetLanguageAdapter(options.language) : null)
+        ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
     if (!['function', 'method'].includes(target.unit.kind)) {
         throw new PacketError('Generation currently supports top-level functions and methods.');
     }
@@ -693,12 +694,16 @@ export function buildForgePacket(
     );
 }
 
+function resolveAdapter(language?: string) {
+    return (language ? tryGetLanguageAdapter(language) : null) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
+}
+
 export function stripModelEnvelope(value: string, language?: string): string {
-    return getLanguageAdapter(tryNormalizeLanguage(language) ?? DEFAULT_NODE_LANGUAGE).stripModelEnvelope(value);
+    return resolveAdapter(language).stripModelEnvelope(value);
 }
 
 export function parseForgeCandidate(raw: string, language?: string): ForgeCandidate {
-    return getLanguageAdapter(tryNormalizeLanguage(language) ?? DEFAULT_NODE_LANGUAGE).parseForgeCandidate(raw);
+    return resolveAdapter(language).parseForgeCandidate(raw);
 }
 
 export function validateForgeCandidate(
@@ -706,5 +711,5 @@ export function validateForgeCandidate(
     candidate: ForgeCandidate,
     language?: string,
 ): CandidateValidationResult {
-    return getLanguageAdapter(tryNormalizeLanguage(language) ?? DEFAULT_NODE_LANGUAGE).validateForgeCandidate(targetUnit, candidate);
+    return resolveAdapter(language).validateForgeCandidate(targetUnit, candidate);
 }
