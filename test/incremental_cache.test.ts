@@ -8,6 +8,7 @@ import { analyzeProjectGraph } from '../vscode-extension/src/graph_analytics';
 import {
     CACHE_DIR_RELATIVE,
     CACHE_INDEX_FILENAME,
+    getUserCacheStorageDir,
     IncrementalWorkspaceCache,
 } from '../vscode-extension/src/incremental_cache';
 import { indexNode } from '../vscode-extension/src/slate_folder';
@@ -156,5 +157,64 @@ describe('Incremental Content-Hash Cache (#75)', () => {
         await fs.mkdir(path.join(symlinkWorkDir, '.slate'), { recursive: true });
         await fs.symlink(outsideDir, path.join(symlinkWorkDir, '.slate', 'cache'), process.platform === 'win32' ? 'junction' : 'dir');
         expect(cache.saveToDisk(symlinkWorkDir)).toBe(false);
+    });
+
+    it('isolates verifyProjectCi disk cache outside untrusted workspace roots and validates nested astResult/document fields', async () => {
+        const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-inc-userdir-'));
+        const userCacheDir = getUserCacheStorageDir(tmpDir);
+        tempDirs.push(tmpDir, userCacheDir);
+
+        const resolvedUser = path.resolve(userCacheDir);
+        const resolvedWork = path.resolve(tmpDir);
+        expect(resolvedUser.startsWith(resolvedWork + path.sep)).toBe(false);
+
+        await fs.mkdir(path.join(tmpDir, 'slate', 'nodes'), { recursive: true });
+        await fs.mkdir(path.join(tmpDir, 'slate', 'flows'), { recursive: true });
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'slate.json'),
+            JSON.stringify({ slate: 3, name: 'usercache', language: 'python' }, null, 2),
+            'utf8',
+        );
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'nodes', 'ok.json'),
+            JSON.stringify({
+                slate: 3,
+                name: 'ok',
+                intent: 'Return 1',
+                contract: 'Returns 1',
+                code: ['def ok() -> int:', '    return 1'],
+            }, null, 2),
+            'utf8',
+        );
+
+        const r1 = verifyProjectCi(tmpDir);
+        expect(r1.valid).toBe(true);
+        // Untrusted workspace must NOT have .slate/cache created inside it
+        await expect(fs.stat(path.join(tmpDir, CACHE_DIR_RELATIVE, CACHE_INDEX_FILENAME))).rejects.toThrow();
+        // User-private cache storage WAS populated outside workspace
+        const userIndexPath = path.join(userCacheDir, CACHE_INDEX_FILENAME);
+        const rawUserCache = await fs.readFile(userIndexPath, 'utf8');
+        expect(JSON.parse(rawUserCache).entries.ok.astResult.valid).toBe(true);
+
+        // Corrupt nested astResult (missing boolean valid / non-array errors) fails validation cleanly
+        await fs.writeFile(userIndexPath, JSON.stringify({
+            version: 1,
+            entries: {
+                ok: {
+                    nodeId: 'ok',
+                    key: 'k',
+                    adapterVersion: 'v1:python',
+                    configDigest: 'cfg',
+                    contentHash: 'h',
+                    directDeps: [],
+                    directDependencySignature: 'sig',
+                    signatureHash: 'sh',
+                    astResult: { valid: 'yes', errors: 'not-array', warnings: [] },
+                },
+            },
+        }), 'utf8');
+        const checkReload = new IncrementalWorkspaceCache();
+        expect(checkReload.loadFromDisk(tmpDir, { cacheDirOverride: userCacheDir })).toBe(false);
+        expect(checkReload.stats.corruptRecoveries).toBe(1);
     });
 });

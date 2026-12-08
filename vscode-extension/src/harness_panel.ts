@@ -303,11 +303,13 @@ export class HarnessPanel implements vscode.Disposable {
         this.scheduleRefresh(0);
     }
 
-    private async refreshOnExternalLayoutChange(): Promise<void> {
-        if (this.disposed) return;
-        if (await this.folder.hasExternalLayoutChange()) {
-            this.scheduleRefresh();
-        }
+    private refreshOnExternalLayoutChange(): Promise<void> {
+        return this.enqueueMutation(async () => {
+            if (this.disposed) return;
+            if (await this.folder.hasExternalLayoutChange()) {
+                this.scheduleRefresh();
+            }
+        });
     }
 
     private enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {
@@ -359,7 +361,14 @@ export class HarnessPanel implements vscode.Disposable {
             }
 
             const usages = buildUsageIndex(index.documents, index.flows, folder.layout.refs);
-            const graphAnalytics = analyzeProjectGraph({ documents: index.documents, flows: index.flows });
+            const graphDigest = `${index.documents.map(d => `${d.path}:${d.sourceHash}:${(d.uses ?? []).join(',')}`).join('|')}#${index.flows.map(f => `${f.id}:${f.flow?.instances.length ?? 0}`).join('|')}`;
+            const graphAnalytics = folder.indexCache.getOrComputeAnalytics(
+                graphDigest,
+                () => analyzeProjectGraph(
+                    { documents: index.documents, flows: index.flows },
+                    { includePercolation: false },
+                ),
+            );
             const classCohesion = computeClassCohesion(index.documents);
 
             this.snapshot = {

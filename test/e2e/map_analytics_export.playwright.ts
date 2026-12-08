@@ -194,12 +194,42 @@ test('Map semantic edges, hub/cycle badges, Mermaid/SVG export, Inspector metric
     await expect(metricsSection).toContainText('LCOM4=2, CBO=2');
     await expect(page.getByTestId('lcom4-advisory-banner')).toContainText('LCOM4=2');
 
+    // Clipboard failure shows explicit error state rather than misleading success
+    await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                writeText: () => Promise.reject(new Error('Permission denied')),
+            },
+        });
+    });
     await page.getByTestId('copy-ai-context-btn').click();
     const copyStatus = page.getByTestId('copy-ai-context-status');
     await expect(copyStatus).toBeVisible();
+    await expect(copyStatus).toContainText('Clipboard write denied');
+    await expect(copyStatus).toHaveAttribute('data-copy-error', 'true');
+
+    // Working clipboard copies Markdown and shows confirmation
+    await page.evaluate(() => {
+        (window as unknown as { __copiedTexts?: string[] }).__copiedTexts = [];
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                writeText: (text: string) => {
+                    (window as unknown as { __copiedTexts?: string[] }).__copiedTexts?.push(text);
+                    return Promise.resolve();
+                },
+            },
+        });
+    });
+    await page.getByTestId('copy-ai-context-btn').click();
+    await expect(copyStatus).toContainText('Copied AI context');
+    await expect(copyStatus).not.toHaveAttribute('data-copy-error', 'true');
     const copiedMd = await copyStatus.getAttribute('data-context-markdown');
     expect(copiedMd).toContain('# Slate Context: `BaseNode`');
     expect(copiedMd).toContain('LCOM4=2');
+    const clipboardWrites = await page.evaluate(() => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? []);
+    expect(clipboardWrites[0]).toContain('# Slate Context: `BaseNode`');
 
     // Open Health modal -> verify hubs & cycles summary
     await page.getByRole('button', { name: 'Health', exact: true }).click();

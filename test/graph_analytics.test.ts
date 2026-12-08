@@ -200,4 +200,91 @@ describe('Core Graph Analytics & MCP Tools (#71)', () => {
         const badLimit = await server.callTool('slate_hotspots', { limit: -1 });
         expect(badLimit.isError).toBe(true);
     });
+
+    it('bounds quadratic precomputation above maxNodesForFullImpact while keeping exact O(N+E) blast radius, nested flows, and class callers', () => {
+        const docs = [
+            makeDoc('lib/leaf'),
+            makeDoc('models/Widget', { nodeKind: 'class' }),
+            makeDoc('models/Widget/compute', { classOwner: 'models/Widget', uses: ['lib/leaf'] }),
+            makeDoc('api/use_widget', { uses: ['models/Widget'] }),
+        ];
+        const flows: HarnessFlow[] = [
+            {
+                id: 'sub_step',
+                flow: {
+                    name: 'sub_step',
+                    inputs: [],
+                    outputs: [],
+                    extra: {},
+                    instances: [{ id: 'i_leaf', node: 'lib/leaf' }],
+                    wires: [],
+                },
+            },
+            {
+                id: 'branch_flow',
+                flow: {
+                    name: 'branch_flow',
+                    inputs: [],
+                    outputs: [],
+                    extra: {},
+                    instances: [{ id: 'i_sub', node: 'sub_step' }],
+                    wires: [],
+                    regions: [{
+                        kind: 'branch',
+                        id: 'r1',
+                        thenFlow: 'leaf_region_flow',
+                    }],
+                },
+            },
+            {
+                id: 'leaf_region_flow',
+                flow: {
+                    name: 'leaf_region_flow',
+                    inputs: [],
+                    outputs: [],
+                    extra: {},
+                    instances: [{ id: 'i_api', node: 'api/use_widget' }],
+                    wires: [],
+                },
+            },
+            {
+                id: 'root_pipeline',
+                flow: {
+                    name: 'root_pipeline',
+                    inputs: [],
+                    outputs: [],
+                    extra: {},
+                    instances: [],
+                    wires: [],
+                    regions: [{
+                        kind: 'foreach',
+                        id: 'r2',
+                        bodyFlow: 'flow:branch_flow',
+                    }],
+                },
+            },
+        ];
+
+        const boundedReport = analyzeProjectGraph(
+            { documents: docs, flows },
+            { maxNodesForFullImpact: 3 },
+        );
+        expect(boundedReport.truncatedQuadratic).toBe(true);
+        expect(boundedReport.percolationCurve).toEqual([]);
+
+        // Exact O(N+E) queryBlastRadius still expands transitive units AND bare/region parent flows
+        const leafBlast = queryBlastRadius(boundedReport, 'lib/leaf')!;
+        expect(leafBlast.transitiveImpactedUnits).toEqual(['api/use_widget', 'models/Widget', 'models/Widget/compute']);
+        expect(leafBlast.impactedFlows).toEqual([
+            'flow:branch_flow',
+            'flow:leaf_region_flow',
+            'flow:root_pipeline',
+            'flow:sub_step',
+        ]);
+
+        // Editing an owned method rolls up to callers of its owning Class-as-Frame
+        const methodBlast = queryBlastRadius(boundedReport, 'models/Widget/compute')!;
+        expect(methodBlast.transitiveImpactedUnits).toEqual(['api/use_widget', 'models/Widget']);
+        expect(methodBlast.impactedFlows).toEqual(['flow:branch_flow', 'flow:leaf_region_flow', 'flow:root_pipeline']);
+    });
 });

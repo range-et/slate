@@ -20,7 +20,7 @@ import {
 } from '../slate_folder';
 import type { BoardNote, FlowInstance, FlowPort, FlowWire, HarnessDocument, HarnessFlow, SlateFlow } from '../harness_protocol';
 import { compileProjectForLanguage, getLanguageAdapter, listRegisteredLanguages, tryGetLanguageAdapter } from '../language_adapter';
-import { isSlateGeneratedContent, normalizeCompileOutputPath } from '../language_types';
+import { isSlateGeneratedContent, normalizeCompileOutputPath, RESERVED_OUTPUT_ROOTS } from '../language_types';
 import { checkLlamaHealth, credentialPairingKey, DEFAULT_OPENROUTER_MODEL, evaluateProjectCredentialAccess, inferProviderFromEndpoint, resolveLlmConfig, validateLlmEndpointUrl, type LlmConfigInput } from '../llama_transport';
 import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../live_bridge';
 import { assertPathInsideRealDir, assertSafeCompileOutDir, caseCollisionKey } from '../path_safety';
@@ -2487,7 +2487,7 @@ export class SlateMcpServer {
             }
             allowLibraryInOutDir = args.allowLibraryInOutDir;
         }
-        const resolveWorkspaceSafePath = async (raw: unknown, label: string): Promise<string | undefined> => {
+        const resolveWorkspaceSafePath = async (raw: unknown, label: string, enforceNonReserved = false): Promise<string | undefined> => {
             if (raw === undefined) return undefined;
             if (typeof raw !== 'string' || !raw.trim()) {
                 throw new Error(`${label} must be a non-empty workspace-relative path string.`);
@@ -2499,10 +2499,18 @@ export class SlateMcpServer {
             const absRoot = path.resolve(this.workspaceRoot);
             const realRoot = await fs.realpath(absRoot).catch(() => absRoot);
             const absTarget = path.resolve(absRoot, candidate);
-            return await assertPathInsideRealDir(realRoot, absTarget, false);
+            const verified = await assertPathInsideRealDir(realRoot, absTarget, false);
+            if (enforceNonReserved) {
+                const relFromReal = path.relative(realRoot, verified);
+                const firstSeg = relFromReal.split(/[\\/]/)[0]?.toLowerCase() ?? '';
+                if (RESERVED_OUTPUT_ROOTS.has(firstSeg)) {
+                    throw new Error(`Refusing ${label} inside reserved workspace directory "${firstSeg}/".`);
+                }
+            }
+            return verified;
         };
-        const writeBaselineDest = await resolveWorkspaceSafePath(args.writeBaseline, 'writeBaseline');
-        const baselineSrc = await resolveWorkspaceSafePath(args.baselinePath, 'baselinePath');
+        const writeBaselineDest = await resolveWorkspaceSafePath(args.writeBaseline, 'writeBaseline', true);
+        const baselineSrc = await resolveWorkspaceSafePath(args.baselinePath, 'baselinePath', false);
 
         const report = verifyProjectCi(this.workspaceRoot, {
             ...(srcRoots ? { srcRoots } : {}),
@@ -2513,14 +2521,14 @@ export class SlateMcpServer {
         let baselineDiff;
         let markdownSummary: string | undefined;
         if (writeBaselineDest || baselineSrc) {
+            const baselineRaw = baselineSrc ? await fs.readFile(baselineSrc, 'utf8') : null;
+            const baselineSnapshot = baselineRaw !== null ? parseCiBaselineSnapshot(baselineRaw) : null;
             const currentSnapshot = buildCiBaselineSnapshot(this.workspaceRoot, report);
             if (writeBaselineDest) {
                 await fs.mkdir(path.dirname(writeBaselineDest), { recursive: true });
                 await fs.writeFile(writeBaselineDest, `${JSON.stringify(currentSnapshot, null, 2)}\n`, 'utf8');
             }
-            if (baselineSrc) {
-                const baselineRaw = await fs.readFile(baselineSrc, 'utf8');
-                const baselineSnapshot = parseCiBaselineSnapshot(baselineRaw);
+            if (baselineSnapshot) {
                 baselineDiff = diffCiBaseline(baselineSnapshot, currentSnapshot);
                 markdownSummary = renderCiDeltaMarkdown(report, baselineDiff);
             }

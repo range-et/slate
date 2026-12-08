@@ -86,11 +86,21 @@ export interface CiBaselineDiff {
     };
 }
 
-export function normalizeFindingTarget(message: string): string {
-    return message
+export function normalizeFindingTarget(message: string, projectDir?: string): string {
+    let text = message;
+    if (projectDir) {
+        const resolved = path.resolve(projectDir);
+        const posixResolved = resolved.replace(/\\/g, '/');
+        for (const variant of new Set([resolved, posixResolved, projectDir])) {
+            if (variant) text = text.split(variant).join('<workspace>');
+        }
+    }
+    return text
+        .replace(/<workspace>[^\s:"']*/g, seg => seg.replace(/\\/g, '/'))
         .replace(/\bline\s+\d+(?::\d+)?\b/gi, 'line <n>')
         .replace(/:\d+(?::\d+)?\b/g, ':<line>')
-        .replace(/\(\s*\d+\s+lines?\s*\)/gi, '(<n> lines)')
+        .replace(/\(\s*\d+\s+lines?(?:\s*>\s*\d+)?\s*\)/gi, '(<n> lines)')
+        .replace(/\b\d+\s+lines?(?:\s*>\s*\d+)?\b/gi, '<n> lines')
         .replace(/\s+/g, ' ')
         .trim();
 }
@@ -107,13 +117,13 @@ export function fingerprintFinding(
         .slice(0, 16);
 }
 
-function extractFindingMeta(pillar: CiPillarName, message: string): FingerprintedFinding {
+function extractFindingMeta(pillar: CiPillarName, message: string, projectDir?: string): FingerprintedFinding {
     const codeMatch = message.match(/^\[([A-Z0-9_]+)\]\s*(.*)$/);
     const code = codeMatch ? codeMatch[1] : `${pillar.toUpperCase()}_ERROR`;
     const body = codeMatch ? codeMatch[2] : message;
     const nodeMatch = body.match(/(?:node|unit|class|frame|method)\s+"([^"]+)"/i) ?? body.match(/^"([^"]+)"/) ?? body.match(/([^\s:]+\.json)/);
     const nodeId = nodeMatch ? nodeMatch[1].replace(/^slate\/nodes\//, '').replace(/\.json$/, '') : '';
-    const normalizedTarget = normalizeFindingTarget(body);
+    const normalizedTarget = normalizeFindingTarget(body, projectDir);
     return {
         fingerprint: fingerprintFinding(pillar, code, nodeId, normalizedTarget),
         pillar,
@@ -181,7 +191,7 @@ export function buildCiBaselineSnapshot(
     const findings: FingerprintedFinding[] = [];
     const pushPillarFindings = (pillar: CiPillarName, errs: readonly string[]) => {
         for (const err of errs) {
-            findings.push(extractFindingMeta(pillar, err));
+            findings.push(extractFindingMeta(pillar, err, report.projectDir || projectDir));
         }
     };
     pushPillarFindings('schema', report.pillars.schema.errors);
@@ -258,8 +268,62 @@ export function parseCiBaselineSnapshot(rawJson: string): CiBaselineSnapshot {
     if (obj.version !== CI_BASELINE_VERSION) {
         throw new Error(`Unsupported CI baseline version "${String(obj.version)}"; expected ${CI_BASELINE_VERSION}.`);
     }
-    if (!obj.stats || typeof obj.stats !== 'object' || !Array.isArray(obj.findings) || !Array.isArray(obj.unitCycles) || !Array.isArray(obj.moduleCycles) || !Array.isArray(obj.hubs)) {
-        throw new Error('CI baseline is missing required fields (stats, findings, unitCycles, moduleCycles, hubs).');
+    if (typeof obj.valid !== 'boolean' || typeof obj.projectName !== 'string' || typeof obj.generatedAt !== 'string') {
+        throw new Error('CI baseline must define boolean valid and string projectName/generatedAt.');
+    }
+    const pillars = obj.pillars as Record<string, unknown> | undefined;
+    if (
+        !pillars || typeof pillars !== 'object' || Array.isArray(pillars)
+        || typeof pillars.schema !== 'boolean' || typeof pillars.stub !== 'boolean'
+        || typeof pillars.code !== 'boolean' || typeof pillars.test !== 'boolean'
+    ) {
+        throw new Error('CI baseline pillars must be an object with boolean schema/stub/code/test flags.');
+    }
+    const stats = obj.stats as Record<string, unknown> | undefined;
+    const requiredStatKeys = [
+        'nodesCount', 'flowsCount', 'atomicNodesCount', 'jpl60ViolationsCount',
+        'coveredNodesCount', 'missingTestsCount', 'highComplexityCount',
+        'lowCohesionClassesCount', 'findingsCount', 'unitCyclesCount', 'moduleCyclesCount',
+    ] as const;
+    if (
+        !stats || typeof stats !== 'object' || Array.isArray(stats)
+        || !requiredStatKeys.every(k => typeof stats[k] === 'number' && Number.isFinite(stats[k]))
+    ) {
+        throw new Error('CI baseline stats must define finite numeric counts for all required metrics.');
+    }
+    if (!Array.isArray(obj.findings) || !Array.isArray(obj.unitCycles) || !Array.isArray(obj.moduleCycles) || !Array.isArray(obj.hubs)) {
+        throw new Error('CI baseline is missing required array fields (findings, unitCycles, moduleCycles, hubs).');
+    }
+    for (const c of [...obj.unitCycles, ...obj.moduleCycles]) {
+        if (typeof c !== 'string') {
+            throw new Error('CI baseline cycle lists must contain only strings.');
+        }
+    }
+    for (const f of obj.findings) {
+        if (
+            !f || typeof f !== 'object' || Array.isArray(f)
+            || typeof (f as Record<string, unknown>).fingerprint !== 'string'
+            || typeof (f as Record<string, unknown>).pillar !== 'string'
+            || typeof (f as Record<string, unknown>).code !== 'string'
+            || typeof (f as Record<string, unknown>).nodeId !== 'string'
+            || typeof (f as Record<string, unknown>).normalizedTarget !== 'string'
+            || typeof (f as Record<string, unknown>).rawMessage !== 'string'
+        ) {
+            throw new Error('CI baseline findings contain a malformed entry.');
+        }
+    }
+    for (const h of obj.hubs) {
+        const rec = h as Record<string, unknown>;
+        if (
+            !h || typeof h !== 'object' || Array.isArray(h)
+            || typeof rec.nodeId !== 'string'
+            || (rec.visibility !== 'core' && rec.visibility !== 'shared')
+            || typeof rec.blastRadius !== 'number' || !Number.isFinite(rec.blastRadius)
+            || typeof rec.fanIn !== 'number' || !Number.isFinite(rec.fanIn)
+            || typeof rec.fanOut !== 'number' || !Number.isFinite(rec.fanOut)
+        ) {
+            throw new Error('CI baseline hubs contain a malformed entry.');
+        }
     }
     return obj as unknown as CiBaselineSnapshot;
 }

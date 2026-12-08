@@ -138,6 +138,8 @@ export function runSlateVerifyCiCli(
         const report = verifyProjectCi(workspaceDir, options);
         const resolveTargetPath = (raw: string) => path.isAbsolute(raw) ? raw : path.resolve(workspaceDir, raw);
         const needSnapshot = Boolean(writeBaselinePath || baselinePath || markdownSummaryPath);
+        const baselineRaw = baselinePath ? fs.readFileSync(resolveTargetPath(baselinePath), 'utf8') : null;
+        const baselineSnapshot = baselineRaw !== null ? parseCiBaselineSnapshot(baselineRaw) : null;
         const currentSnapshot = needSnapshot ? buildCiBaselineSnapshot(workspaceDir, report) : undefined;
 
         if (writeBaselinePath && currentSnapshot) {
@@ -148,9 +150,7 @@ export function runSlateVerifyCiCli(
 
         let baselineDiff;
         let markdownSummary: string | undefined;
-        if (baselinePath && currentSnapshot) {
-            const baselineRaw = fs.readFileSync(resolveTargetPath(baselinePath), 'utf8');
-            const baselineSnapshot = parseCiBaselineSnapshot(baselineRaw);
+        if (baselineSnapshot && currentSnapshot) {
             baselineDiff = diffCiBaseline(baselineSnapshot, currentSnapshot);
             markdownSummary = renderCiDeltaMarkdown(report, baselineDiff);
         } else if (markdownSummaryPath && currentSnapshot) {

@@ -294,4 +294,116 @@ describe('Adapter Complexity Metrics & Language-Agnostic LCOM4/CBO (#72)', () =>
         expect(res.forgedCount).toBe(1);
         expect(res.advisories?.some(a => a.includes('LCOM4=2'))).toBe(true);
     });
+
+    it('deduplicates canonical CBO references and evaluates single-wave advisories against newly forged code', async () => {
+        const frame = indexNode(
+            'slate/nodes/models/Panel.json',
+            JSON.stringify({
+                slate: 3,
+                name: 'Panel',
+                kind: 'class',
+                language: 'typescript',
+                intent: 'Panel frame',
+                contract: 'Frame',
+                code: ['export class Panel extends Vec {', '    origin: models.Vec = new Vec();', '}'],
+            }),
+            'typescript',
+            null,
+        ).document;
+        const vecFrame = indexNode(
+            'slate/nodes/models/Vec.json',
+            JSON.stringify({
+                slate: 3,
+                name: 'Vec',
+                kind: 'class',
+                language: 'typescript',
+                intent: 'Vec frame',
+                contract: 'Frame',
+                code: ['export class Vec {', '    x: number = 0;', '}'],
+            }),
+            'typescript',
+            null,
+        ).document;
+        const method = indexNode(
+            'slate/nodes/models/Panel/draw.json',
+            JSON.stringify({
+                slate: 3,
+                name: 'draw',
+                language: 'typescript',
+                classOwner: 'models/Panel',
+                uses: ['models/Vec', 'Vec'],
+                intent: 'Draw panel',
+                contract: 'Returns Vec<number>',
+                code: ['draw(v: Vec<number>): number {', '    return this.origin.x + v.x;', '}'],
+            }),
+            'typescript',
+            null,
+        ).document;
+
+        const cohesion = computeClassCohesion([frame, vecFrame, method]);
+        expect(cohesion['models/Panel'].cbo).toBe(1);
+        expect(cohesion['models/Panel'].lcom4).toBe(1);
+
+        // Single-wave forge turning an isolated stub into a sibling-calling cohesive method clears LCOM4 advisory
+        const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-batch-cohesive-'));
+        tempDirs.push(tmpDir);
+        await fs.mkdir(path.join(tmpDir, 'slate', 'nodes', 'Cohesive'), { recursive: true });
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'slate.json'),
+            JSON.stringify({ slate: 3, name: 'cohesive_demo', language: 'python' }, null, 2),
+            'utf8',
+        );
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'nodes', 'Cohesive.json'),
+            JSON.stringify({
+                slate: 3,
+                name: 'Cohesive',
+                kind: 'class',
+                intent: 'Cohesive class',
+                contract: 'Frame',
+                code: ['class Cohesive:', '    x: int = 1', '    y: int = 2'],
+            }, null, 2),
+            'utf8',
+        );
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'nodes', 'Cohesive', 'read_x.json'),
+            JSON.stringify({
+                slate: 3,
+                name: 'read_x',
+                classOwner: 'Cohesive',
+                intent: 'Read x',
+                contract: 'Returns x',
+                code: ['def read_x(self) -> int:', '    return self.x'],
+            }, null, 2),
+            'utf8',
+        );
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'nodes', 'Cohesive', 'combine.json'),
+            JSON.stringify({
+                slate: 3,
+                name: 'combine',
+                classOwner: 'Cohesive',
+                intent: 'Combine x and y via read_x',
+                contract: 'Returns int',
+                code: ['def combine(self) -> int:', '    raise NotImplementedError'],
+            }, null, 2),
+            'utf8',
+        );
+
+        const server = await startFakeLlamaServer([
+            '### Implementation\n```python\ndef combine(self) -> int:\n    return self.read_x() + self.y\n```\n'
+            + '### Unit Check\n```python\ndef test_combine():\n    assert Cohesive().combine() == 3\n```',
+        ]);
+        closeServer = server.close;
+
+        const singleWaveRes = await batchForgeWorkspace({
+            workspaceRoot: tmpDir,
+            isTrusted: true,
+            verify: false,
+            llmOverride: { endpoint: server.url },
+        });
+        expect(singleWaveRes.ok).toBe(true);
+        expect(singleWaveRes.forgedCount).toBe(1);
+        expect(singleWaveRes.advisories ?? []).toEqual([]);
+    });
 });

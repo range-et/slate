@@ -897,7 +897,10 @@ export function buildGraph(
         return { nodes, edges };
     }
     if (scope.view === 'map') {
-        const analytics = analyzeProjectGraph({ documents: snapshot.documents, flows: snapshot.flows });
+        const analytics = analyzeProjectGraph(
+            { documents: snapshot.documents, flows: snapshot.flows },
+            { includePercolation: false, includeImpactSets: false },
+        );
         buildDefinitionNodes(snapshot, nodes, true, analytics);
         const rfIdByNodeId = new Map<string, string>();
         for (const n of nodes) {
@@ -909,12 +912,12 @@ export function buildGraph(
             const dstId = rfIdByNodeId.get(edge.target);
             if (!srcId || !dstId || srcId === dstId) continue;
             const stroke = edge.inCycle
-                ? '#ef4444'
+                ? 'var(--strata-error, #ff6b6b)'
                 : edge.kind === 'extends'
-                    ? '#38bdf8'
+                    ? 'var(--strata-info, #62d9ff)'
                     : edge.kind === 'type'
-                        ? '#a78bfa'
-                        : '#94a3b8';
+                        ? 'var(--strata-interactive, #8b9dff)'
+                        : 'var(--strata-text-secondary, #9da5ad)';
             edges.push({
                 id: `semantic:${edge.kind}:${edge.source}:${edge.target}`,
                 source: srcId,
@@ -941,13 +944,16 @@ export function buildGraph(
         }
         return { nodes, edges };
     }
-    const composeAnalytics = analyzeProjectGraph({ documents: snapshot.documents, flows: snapshot.flows });
+    const allHaveAnalytics = snapshot.documents.every(d => d.analytics !== undefined);
+    const composeAnalytics = allHaveAnalytics
+        ? null
+        : analyzeProjectGraph({ documents: snapshot.documents, flows: snapshot.flows }, { includePercolation: false, includeImpactSets: false });
     buildRoot(snapshot, nodes, edges);
     for (const n of nodes) {
         if (!n.data.path) continue;
         const doc = snapshot.documents.find(d => nodeIdOf(d.path) === n.data.path);
         if (doc?.metrics) n.data.metrics = doc.metrics;
-        n.data.analytics = doc?.analytics ?? composeAnalytics.nodes[n.data.path];
+        n.data.analytics = doc?.analytics ?? composeAnalytics?.nodes[n.data.path];
         n.data.classCohesion = doc?.classCohesion ?? snapshot.classCohesion?.[n.data.path];
     }
     const totalContextEdges = addNotesAndEdges(snapshot, nodes, edges, options?.contextFilter ?? 'all');

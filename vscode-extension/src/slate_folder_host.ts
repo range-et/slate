@@ -5,7 +5,7 @@ import * as vscode from 'vscode';
 import { FLOWS_DIR, flowIdForPath, MAIN_FLOW, migrateRootOccurrences, parseFlow, pathForFlowId, serializeFlow, unitSignature, type CallableSignature } from './flow';
 import type { CanvasRef, HarnessDocument, HarnessFlow, LibraryDocument, SlateFlow } from './harness_protocol';
 import { getLanguageAdapter } from './language_adapter';
-import { computeContentHash, IncrementalWorkspaceCache } from './incremental_cache';
+import { computeContentHash, getUserCacheStorageDir, IncrementalWorkspaceCache } from './incremental_cache';
 import { inferLanguageFromPath, tryNormalizeLanguage, type CanonicalLanguage } from './language_types';
 import { assertPathInsideRealDir, isPathInsideBase } from './path_safety';
 import { parseModule } from './python_adapter';
@@ -34,6 +34,7 @@ export class SlateFolderHost {
     private readonly flowVersions = new Map<string, number | null>();
     private readonly lastGood = new Map<string, { document: HarnessDocument; code: string }>();
     readonly indexCache = new IncrementalWorkspaceCache();
+    private indexCacheLoaded = false;
 
     removeDeferredRefs(ids: Iterable<string>): void {
         const set = new Set(ids);
@@ -282,6 +283,11 @@ export class SlateFolderHost {
     }
 
     async index(): Promise<FolderIndex> {
+        const userCacheDir = this.root.scheme === 'file' ? getUserCacheStorageDir(this.root.fsPath, 'host') : null;
+        if (userCacheDir && !this.indexCacheLoaded) {
+            this.indexCache.loadFromDisk(this.root.fsPath, { cacheDirOverride: userCacheDir });
+            this.indexCacheLoaded = true;
+        }
         const configFile = await this.read(CONFIG_PATH);
         if (!configFile) throw new Error(`${CONFIG_PATH} is missing.`);
         const config = parseConfig(configFile.text);
@@ -289,6 +295,7 @@ export class SlateFolderHost {
         const documents: HarnessDocument[] = [];
         const sources = new Map<string, string>();
         const configDigest = computeContentHash(config.language);
+        const changedIds: string[] = [];
         for (const uri of uris) {
             const relativePath = this.relative(uri);
             const nodeId = nodeIdForPath(relativePath) ?? relativePath;
@@ -311,6 +318,7 @@ export class SlateFolderHost {
                 document = { ...lookup.entry.document, version: file.version };
                 code = lookup.entry.code;
             } else {
+                changedIds.push(nodeId);
                 const indexed = indexNode(relativePath, file.text, config.language, file.version, { checkJpl60: true });
                 document = indexed.document;
                 code = indexed.code;
@@ -338,6 +346,13 @@ export class SlateFolderHost {
             }
             sources.set(relativePath, document.stale && previous ? previous.code : code);
             documents.push(document);
+        }
+        if (changedIds.length > 0 && userCacheDir) {
+            try {
+                this.indexCache.saveToDisk(this.root.fsPath, { cacheDirOverride: userCacheDir });
+            } catch {
+                // Best-effort cache persistence outside repo
+            }
         }
         documents.sort((left, right) => left.path.localeCompare(right.path));
         const flows = await this.readFlows();

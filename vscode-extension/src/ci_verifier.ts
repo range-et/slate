@@ -6,7 +6,11 @@ import { EMBEDDED_FLOW_SCHEMA, EMBEDDED_NODE_SCHEMA } from './contract_schemas';
 import { parseFlow, unitSignature, type CallableSignature } from './flow';
 import type { ParsedUnit, SlateFlow } from './harness_protocol';
 import { compileProjectForLanguage, getLanguageAdapter, tryGetLanguageAdapter, type LanguageAdapter } from './language_adapter';
-import { computeContentHash, type IncrementalWorkspaceCache } from './incremental_cache';
+import {
+    computeContentHash,
+    getUserCacheStorageDir,
+    IncrementalWorkspaceCache,
+} from './incremental_cache';
 import { DEFAULT_NODE_LANGUAGE, parseConfig, parseNode, type SlateCiConfig, type SlateConfig, type SlateNode } from './slate_folder';
 
 export interface ResolvedCiConfig {
@@ -799,7 +803,12 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
     const nodesDir = path.join(resolvedProjectDir, 'slate', 'nodes');
     const parsedNodeRecords = new Map<string, Record<string, unknown>>();
     const nodeFiles = listJsonFiles(nodesDir);
-    const cache = options?.cache;
+    const ownedDiskCache = !options?.cache;
+    const userCacheDir = ownedDiskCache ? getUserCacheStorageDir(resolvedProjectDir) : null;
+    const cache = options?.cache ?? new IncrementalWorkspaceCache();
+    if (userCacheDir) {
+        cache.loadFromDisk(resolvedProjectDir, { cacheDirOverride: userCacheDir });
+    }
     const dirtyBuffers = options?.dirtyBuffers;
     const rawByNodeId = new Map<string, { file: string; raw: string; isDirty: boolean; contentHash: string }>();
     for (const file of nodeFiles) {
@@ -895,6 +904,13 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
                     warnings: [...astRes.warnings],
                 },
             }, { isDirty: meta.isDirty });
+        }
+    }
+    if (userCacheDir && (!dirtyBuffers || dirtyBuffers.size === 0)) {
+        try {
+            cache.saveToDisk(resolvedProjectDir, { cacheDirOverride: userCacheDir });
+        } catch {
+            // Best-effort external cache write
         }
     }
 

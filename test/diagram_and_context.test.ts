@@ -139,6 +139,31 @@ describe('Map Semantic Edges, Mermaid/SVG Export & AI Context Builder (#74)', ()
         expect(svg).toContain('&lt;&lt;interface&gt;&gt;');
         expect(svg).toContain('data-node-id="GraphNode"');
         expect(svg).toContain('</svg>');
+        expect(svg).not.toContain('rx="6"');
+        expect(svg).toContain('var(--strata-');
+
+        // Verify SVG edge endpoints terminate on card boundaries rather than hidden inside centers
+        const boxMatches = [...svg.matchAll(/<g data-node-id="([^"]+)">\s*<rect x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)"/g)];
+        const boxes = new Map(boxMatches.map(m => [m[1], {
+            x: Number(m[2]),
+            y: Number(m[3]),
+            w: Number(m[4]),
+            h: Number(m[5]),
+        }]));
+        const lineMatches = [...svg.matchAll(/<line x1="([^"]+)" y1="([^"]+)" x2="([^"]+)" y2="([^"]+)"/g)];
+        expect(lineMatches.length).toBe(model.edges.length);
+        for (const [, x1s, y1s, x2s, y2s] of lineMatches) {
+            const x1 = Number(x1s);
+            const y1 = Number(y1s);
+            const x2 = Number(x2s);
+            const y2 = Number(y2s);
+            for (const box of boxes.values()) {
+                const strictInsideStart = x1 > box.x + 1 && x1 < box.x + box.w - 1 && y1 > box.y + 1 && y1 < box.y + box.h - 1;
+                const strictInsideEnd = x2 > box.x + 1 && x2 < box.x + box.w - 1 && y2 > box.y + 1 && y2 < box.y + box.h - 1;
+                expect(strictInsideStart).toBe(false);
+                expect(strictInsideEnd).toBe(false);
+            }
+        }
     });
 
     it('emits Map semantic edge classes without disturbing demoSnapshot edges and builds Health hubs/cycles', () => {

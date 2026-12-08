@@ -1156,8 +1156,8 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
         });
         await Promise.all(workers);
 
-        // Refresh forged nodes in snapshot/sources/nodesById before the next wave runs.
-        if (waveIdx + 1 < waves.length) {
+        // Refresh forged nodes in snapshot/sources/nodesById after each wave (including the final wave for accurate advisories).
+        {
             let refreshedAny = false;
             for (const item of runnableWave) {
                 const res = resultById.get(item.target.nodeId);

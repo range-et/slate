@@ -171,5 +171,75 @@ describe('Fingerprinted CI Baseline Diff & PR Architectural Delta (#73)', () => 
         const badPath = await server.callTool('slate_verify_ci', { baselinePath: '../outside.json' });
         expect(badPath.isError).toBe(true);
         expect(badPath.content[0].text).toContain('Path traversal rejected');
+
+        // Reject reserved output roots for writeBaseline (slate/, .git/, .slate/, .vscode/)
+        for (const reserved of ['slate/nodes/evil.json', '.git/hook.json', '.slate/baseline.json', '.vscode/settings.json']) {
+            const rejected = await server.callTool('slate_verify_ci', { writeBaseline: reserved });
+            expect(rejected.isError).toBe(true);
+            expect(rejected.content[0].text).toContain('reserved workspace directory');
+        }
+
+        // Same-path --baseline X --write-baseline X reads the prior snapshot before overwriting
+        stdoutLines.length = 0;
+        const samePathCode = runSlateVerifyCiCli(
+            [
+                '--workspace', tmpDir,
+                '--baseline', 'slate-baseline.json',
+                '--write-baseline', 'slate-baseline.json',
+                '--json',
+            ],
+            { stdout: s => stdoutLines.push(s), stderr: s => stderrLines.push(s) },
+        );
+        expect(samePathCode).toBe(0);
+        const samePathOut = JSON.parse(stdoutLines.join('\n'));
+        expect(samePathOut.baselineDiff.deltas.nodesCount).toBe(1);
+        expect(parseCiBaselineSnapshot(await fs.readFile(path.join(tmpDir, 'slate-baseline.json'), 'utf8')).stats.nodesCount).toBe(2);
+    });
+
+    it('normalizes projectDir + JPL line-count messages and validates strict baseline schema shapes', () => {
+        const projDir = 'C:\\Users\\dev\\my repo';
+        const m1 = normalizeFindingTarget(`${projDir}\\slate\\nodes\\a.json (61 lines > 60) at line 10:2`, projDir);
+        const m2 = normalizeFindingTarget(`${projDir}/slate/nodes/a.json (75 lines > 60) at line 42:8`, projDir);
+        expect(m1).toBe(m2);
+        expect(m1).toContain('<n> lines');
+        expect(m1).not.toContain('Users');
+
+        expect(() => parseCiBaselineSnapshot(JSON.stringify({
+            version: 1,
+            generatedAt: 'now',
+            projectName: 'demo',
+            valid: true,
+            pillars: { schema: 'yes', stub: true, code: true, test: true },
+            stats: {
+                nodesCount: 0, flowsCount: 0, atomicNodesCount: 0, jpl60ViolationsCount: 0,
+                coveredNodesCount: 0, missingTestsCount: 0, highComplexityCount: 0,
+                lowCohesionClassesCount: 0, findingsCount: 0, unitCyclesCount: 0, moduleCyclesCount: 0,
+            },
+            unitCycles: [], moduleCycles: [], hubs: [], findings: [],
+        }))).toThrow(/CI baseline pillars must be an object with boolean schema\/stub\/code\/test flags/);
+
+        expect(() => parseCiBaselineSnapshot(JSON.stringify({
+            version: 1,
+            generatedAt: 'now',
+            projectName: 'demo',
+            valid: true,
+            pillars: { schema: true, stub: true, code: true, test: true },
+            stats: {},
+            unitCycles: [], moduleCycles: [], hubs: [], findings: [],
+        }))).toThrow(/CI baseline stats must define finite numeric counts/);
+
+        expect(() => parseCiBaselineSnapshot(JSON.stringify({
+            version: 1,
+            generatedAt: 'now',
+            projectName: 'demo',
+            valid: true,
+            pillars: { schema: true, stub: true, code: true, test: true },
+            stats: {
+                nodesCount: 0, flowsCount: 0, atomicNodesCount: 0, jpl60ViolationsCount: 0,
+                coveredNodesCount: 0, missingTestsCount: 0, highComplexityCount: 0,
+                lowCohesionClassesCount: 0, findingsCount: 0, unitCyclesCount: 0, moduleCyclesCount: 0,
+            },
+            unitCycles: [], moduleCycles: [], hubs: [], findings: [null],
+        }))).toThrow(/CI baseline findings contain a malformed entry/);
     });
 });

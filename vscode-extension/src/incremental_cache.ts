@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 import type { GraphAnalyticsReport } from './graph_analytics';
@@ -9,6 +10,27 @@ import { isPathInsideBase } from './path_safety';
 export const CACHE_SCHEMA_VERSION = 1;
 export const CACHE_DIR_RELATIVE = '.slate/cache';
 export const CACHE_INDEX_FILENAME = 'index-v1.json';
+
+/**
+ * Resolve a user-private cache root outside the cloned repository so untrusted workspace
+ * files (e.g. a committed `.slate/cache/`) can never poison production indexing or CI (#77).
+ */
+export function getUserCacheStorageDir(workspaceRoot: string, namespace: 'ci' | 'host' = 'ci'): string {
+    const absRoot = path.resolve(workspaceRoot);
+    let realRoot = absRoot;
+    try {
+        realRoot = fs.realpathSync(absRoot);
+    } catch {
+        // Fallback to resolved path when root doesn't exist yet
+    }
+    const hash = createHash('sha256').update(realRoot, 'utf8').digest('hex').slice(0, 24);
+    const leaf = namespace === 'ci' ? hash : `${hash}-${namespace}`;
+    return path.join(os.tmpdir(), 'slate-workspace-cache', leaf);
+}
+
+export interface DiskCacheOptions {
+    cacheDirOverride?: string;
+}
 
 export interface CachedAstResult {
     valid: boolean;
@@ -81,16 +103,37 @@ export function computeNodeCacheKey(parts: {
 function isValidCachedEntry(val: unknown): val is CachedNodeEntry {
     if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
     const rec = val as Record<string, unknown>;
-    return (
+    if (!(
         typeof rec.nodeId === 'string' && rec.nodeId.length > 0
         && typeof rec.key === 'string' && rec.key.length > 0
         && typeof rec.adapterVersion === 'string'
         && typeof rec.configDigest === 'string'
         && typeof rec.contentHash === 'string'
         && Array.isArray(rec.directDeps)
+        && rec.directDeps.every(d => typeof d === 'string')
         && typeof rec.directDependencySignature === 'string'
         && typeof rec.signatureHash === 'string'
-    );
+    )) {
+        return false;
+    }
+    if (rec.astResult !== undefined) {
+        const ar = rec.astResult as Record<string, unknown> | null;
+        if (
+            !ar || typeof ar !== 'object' || Array.isArray(ar)
+            || typeof ar.valid !== 'boolean'
+            || !Array.isArray(ar.errors) || !ar.errors.every(e => typeof e === 'string')
+            || !Array.isArray(ar.warnings) || !ar.warnings.every(w => typeof w === 'string')
+        ) {
+            return false;
+        }
+    }
+    if (rec.document !== undefined) {
+        const doc = rec.document as Record<string, unknown> | null;
+        if (!doc || typeof doc !== 'object' || Array.isArray(doc) || typeof doc.path !== 'string' || !Array.isArray(doc.diagnostics)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
@@ -213,7 +256,48 @@ export class IncrementalWorkspaceCache {
         return report;
     }
 
-    private resolveSafeCachePaths(workspaceRoot: string): { cacheDir: string; indexPath: string } | null {
+    private resolveSafeCachePaths(
+        workspaceRoot: string,
+        options?: DiskCacheOptions & { createOverrideDir?: boolean },
+    ): { cacheDir: string; indexPath: string } | null {
+        if (options?.cacheDirOverride) {
+            const overrideDir = path.resolve(options.cacheDirOverride);
+            const parentDir = path.dirname(overrideDir);
+            try {
+                if (fs.existsSync(parentDir) && fs.lstatSync(parentDir).isSymbolicLink()) return null;
+            } catch {
+                return null;
+            }
+            let realCacheDir: string;
+            if (fs.existsSync(overrideDir)) {
+                try {
+                    if (fs.lstatSync(overrideDir).isSymbolicLink()) return null;
+                    realCacheDir = fs.realpathSync(overrideDir);
+                } catch {
+                    return null;
+                }
+            } else if (options.createOverrideDir) {
+                try {
+                    fs.mkdirSync(overrideDir, { recursive: true });
+                    realCacheDir = fs.realpathSync(overrideDir);
+                } catch {
+                    return null;
+                }
+            } else {
+                return null;
+            }
+            const indexPath = path.join(realCacheDir, CACHE_INDEX_FILENAME);
+            if (fs.existsSync(indexPath)) {
+                try {
+                    if (fs.lstatSync(indexPath).isSymbolicLink()) return null;
+                    const realIdx = fs.realpathSync(indexPath);
+                    if (!isPathInsideBase(realCacheDir, realIdx, false)) return null;
+                } catch {
+                    return null;
+                }
+            }
+            return { cacheDir: realCacheDir, indexPath };
+        }
         const absRoot = path.resolve(workspaceRoot);
         let realRoot: string;
         try {
@@ -249,8 +333,8 @@ export class IncrementalWorkspaceCache {
         return { cacheDir, indexPath };
     }
 
-    loadFromDisk(workspaceRoot: string): boolean {
-        const paths = this.resolveSafeCachePaths(workspaceRoot);
+    loadFromDisk(workspaceRoot: string, options?: DiskCacheOptions): boolean {
+        const paths = this.resolveSafeCachePaths(workspaceRoot, options);
         if (!paths || !fs.existsSync(paths.indexPath)) return false;
         try {
             const raw = fs.readFileSync(paths.indexPath, 'utf8');
@@ -282,8 +366,8 @@ export class IncrementalWorkspaceCache {
         }
     }
 
-    saveToDisk(workspaceRoot: string): boolean {
-        const paths = this.resolveSafeCachePaths(workspaceRoot);
+    saveToDisk(workspaceRoot: string, options?: DiskCacheOptions): boolean {
+        const paths = this.resolveSafeCachePaths(workspaceRoot, { ...options, createOverrideDir: true });
         if (!paths) return false;
         fs.mkdirSync(paths.cacheDir, { recursive: true });
         const payload: SerializedCacheFile = {

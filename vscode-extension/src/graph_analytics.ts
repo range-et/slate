@@ -10,6 +10,18 @@ import type {
 import { MAIN_FLOW } from './flow';
 import { nodeIdForPath } from './slate_model';
 
+/** Cap above which O(N^2) all-pairs impact sets & percolation curves are skipped automatically (#77 Security P1). */
+export const DEFAULT_GRAPH_QUADRATIC_NODE_LIMIT = 1500;
+
+export interface AnalyzeGraphOptions {
+    /** Maximum node count for precomputing O(N^2) all-pairs `impactedUnits` & `percolationCurve` (default 1500). */
+    maxNodesForFullImpact?: number;
+    /** Explicit toggle for `percolationCurve` calculation (defaults to `nodeCount <= maxNodesForFullImpact`). */
+    includePercolation?: boolean;
+    /** Explicit toggle for precomputing all-pairs `impactedUnits` (defaults to `nodeCount <= maxNodesForFullImpact`). */
+    includeImpactSets?: boolean;
+}
+
 export interface SemanticGraphEdge {
     source: string;
     target: string;
@@ -54,6 +66,8 @@ export interface GraphAnalyticsReport {
     moduleCycles: CycleGroup[];
     percolationCurve: PercolationPoint[];
     criticalHubShare: number;
+    flowParents: Record<string, string[]>;
+    truncatedQuadratic?: boolean;
 }
 
 export interface BlastRadiusResult {
@@ -125,7 +139,7 @@ function classifyVisibility(fanIn: number, fanOut: number, medIn: number, medOut
 }
 
 function normalizeBaseClassName(rawBase: string): string {
-    const cleaned = rawBase.trim().replace(/<.*$/, '').replace(/\(.*$/, '').trim();
+    const cleaned = rawBase.trim().replace(/<.*$/, '').replace(/\(.*$/, '').replace(/\[\]$/, '').trim();
     const parts = cleaned.split('.');
     return parts[parts.length - 1] ?? cleaned;
 }
@@ -216,13 +230,44 @@ function largestUndirectedComponentShare(
     return Number((maxSize / totalCount).toFixed(4));
 }
 
+function normalizeFlowTarget(rawTarget: string | undefined, knownFlowIds: ReadonlySet<string>): string | null {
+    if (!rawTarget) return null;
+    const trimmed = rawTarget.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('flow:')) return trimmed;
+    if (knownFlowIds.has(trimmed)) return `flow:${trimmed}`;
+    return null;
+}
+
+function expandFlowAncestors(
+    directFlows: Iterable<string>,
+    flowToParents: ReadonlyMap<string, ReadonlySet<string>> | Record<string, readonly string[]>,
+): string[] {
+    const visited = new Set<string>();
+    const queue = [...directFlows];
+    for (const f of queue) visited.add(f);
+    while (queue.length > 0) {
+        const cur = queue.shift()!;
+        const parents = flowToParents instanceof Map
+            ? flowToParents.get(cur)
+            : (flowToParents as Record<string, readonly string[]>)[cur];
+        for (const parentFlow of parents ?? []) {
+            if (!visited.has(parentFlow)) {
+                visited.add(parentFlow);
+                queue.push(parentFlow);
+            }
+        }
+    }
+    return [...visited].sort((a, b) => a.localeCompare(b));
+}
+
 /**
  * Compute language-agnostic graph analytics across canonical Slate documents & flows (#71).
  */
-export function analyzeProjectGraph(input: {
-    documents: readonly HarnessDocument[];
-    flows?: readonly HarnessFlow[];
-}): GraphAnalyticsReport {
+export function analyzeProjectGraph(
+    input: { documents: readonly HarnessDocument[]; flows?: readonly HarnessFlow[] },
+    options?: AnalyzeGraphOptions,
+): GraphAnalyticsReport {
     const docsById = new Map<string, HarnessDocument>();
     for (const doc of input.documents) {
         docsById.set(docNodeId(doc), doc);
@@ -230,6 +275,7 @@ export function analyzeProjectGraph(input: {
 
     const ownerModules = new Map<string, string>();
     const classIdsByShortName = new Map<string, string[]>();
+    const ownedMethodsByClass = new Map<string, string[]>();
     for (const [id, doc] of docsById) {
         if (doc.nodeKind === 'class' || doc.nodeKind === 'type') {
             if (doc.nodeKind === 'class') {
@@ -238,6 +284,9 @@ export function analyzeProjectGraph(input: {
             }
             const shortName = doc.units[0]?.name ?? id.split('/').pop() ?? id;
             classIdsByShortName.set(shortName, [...(classIdsByShortName.get(shortName) ?? []), id]);
+        }
+        if (doc.classOwner && docsById.has(doc.classOwner)) {
+            ownedMethodsByClass.set(doc.classOwner, [...(ownedMethodsByClass.get(doc.classOwner) ?? []), id]);
         }
     }
 
@@ -252,11 +301,9 @@ export function analyzeProjectGraph(input: {
     };
 
     for (const [id, doc] of docsById) {
-        // Ownership edge: owned method depends on owning class frame
         if (doc.classOwner && docsById.has(doc.classOwner)) {
             addEdge(id, doc.classOwner, 'ownership');
         }
-        // Inheritance/realization edges from classFrame bases
         if (doc.nodeKind === 'class' && doc.classMeta?.bases?.length) {
             const srcModule = moduleOfNode(id, doc.classOwner, ownerModules);
             for (const rawBase of doc.classMeta.bases) {
@@ -274,7 +321,6 @@ export function analyzeProjectGraph(input: {
                 }
             }
         }
-        // Dependency / type-reference edges from uses
         for (const depId of doc.uses ?? []) {
             const targetDoc = docsById.get(depId);
             if (!targetDoc) continue;
@@ -283,51 +329,56 @@ export function analyzeProjectGraph(input: {
         }
     }
 
-    // Collect flow callers per unit and subflow call chains
+    // Collect flow callers (instances, bare flow calls, and region thenFlow/elseFlow/bodyFlow)
+    const knownFlowIds = new Set<string>((input.flows ?? []).map(f => f.id));
     const flowCallersByUnit = new Map<string, Set<string>>();
-    const flowToSubflows = new Map<string, Set<string>>();
+    const flowToParents = new Map<string, Set<string>>();
+    const recordFlowTarget = (callerFlowLabel: string, rawTarget: string | undefined) => {
+        if (!rawTarget) return;
+        const trimmed = rawTarget.trim();
+        if (!trimmed) return;
+        if (docsById.has(trimmed)) {
+            const set = flowCallersByUnit.get(trimmed) ?? new Set<string>();
+            set.add(callerFlowLabel);
+            flowCallersByUnit.set(trimmed, set);
+            return;
+        }
+        const subflowLabel = normalizeFlowTarget(trimmed, knownFlowIds);
+        if (subflowLabel && subflowLabel !== callerFlowLabel) {
+            const parentSet = flowToParents.get(subflowLabel) ?? new Set<string>();
+            parentSet.add(callerFlowLabel);
+            flowToParents.set(subflowLabel, parentSet);
+        }
+    };
+
     for (const flowEntry of input.flows ?? []) {
         const flow = flowEntry.flow;
         if (!flow || !Array.isArray(flow.instances)) continue;
         const flowLabel = flowEntry.id === MAIN_FLOW ? 'flow:main' : `flow:${flowEntry.id}`;
         for (const inst of flow.instances) {
             if (!inst.node || inst.kind === 'value' || inst.kind === 'viewer') continue;
-            if (docsById.has(inst.node)) {
-                const set = flowCallersByUnit.get(inst.node) ?? new Set<string>();
-                set.add(flowLabel);
-                flowCallersByUnit.set(inst.node, set);
-            } else if (inst.node.startsWith('flow:')) {
-                const subSet = flowToSubflows.get(inst.node) ?? new Set<string>();
-                subSet.add(flowLabel);
-                flowToSubflows.set(inst.node, subSet);
+            recordFlowTarget(flowLabel, inst.node);
+        }
+        for (const region of flow.regions ?? []) {
+            if (region.kind === 'branch') {
+                recordFlowTarget(flowLabel, region.thenFlow);
+                recordFlowTarget(flowLabel, region.elseFlow);
+            } else {
+                recordFlowTarget(flowLabel, region.bodyFlow);
             }
         }
     }
 
-    const expandImpactedFlows = (directFlows: Iterable<string>): string[] => {
-        const visited = new Set<string>();
-        const queue = [...directFlows];
-        for (const f of queue) visited.add(f);
-        while (queue.length > 0) {
-            const cur = queue.shift()!;
-            for (const callerFlow of flowToSubflows.get(cur) ?? []) {
-                if (!visited.has(callerFlow)) {
-                    visited.add(callerFlow);
-                    queue.push(callerFlow);
-                }
-            }
-        }
-        return [...visited].sort((a, b) => a.localeCompare(b));
-    };
-
     const allNodeIds = [...docsById.keys()].sort((a, b) => a.localeCompare(b));
     const outgoingAll = new Map<string, Set<string>>();
     const incomingAll = new Map<string, Set<string>>();
+    const impactIncoming = new Map<string, Set<string>>();
     const dependencyAdj = new Map<string, Set<string>>();
     const undirectedAdj = new Map<string, Set<string>>();
     for (const id of allNodeIds) {
         outgoingAll.set(id, new Set<string>());
         incomingAll.set(id, new Set<string>());
+        impactIncoming.set(id, new Set<string>());
         dependencyAdj.set(id, new Set<string>());
         undirectedAdj.set(id, new Set<string>());
     }
@@ -338,14 +389,17 @@ export function analyzeProjectGraph(input: {
     for (const edge of edges) {
         outgoingAll.get(edge.source)?.add(edge.target);
         incomingAll.get(edge.target)?.add(edge.source);
+        impactIncoming.get(edge.target)?.add(edge.source);
         undirectedAdj.get(edge.source)?.add(edge.target);
         undirectedAdj.get(edge.target)?.add(edge.source);
-        if (edge.kind !== 'ownership') {
+        if (edge.kind === 'ownership') {
+            // Changing an owned method also impacts its owning class (and callers of that class)
+            impactIncoming.get(edge.source)?.add(edge.target);
+        } else {
             dependencyAdj.get(edge.source)?.add(edge.target);
         }
     }
 
-    // Unit-level SCC cycles (exclude ownership edges so class frame <-> owned method is not a fake cycle)
     const unitCycles = findStronglyConnectedCycles(
         allNodeIds,
         new Map([...dependencyAdj.entries()].map(([k, v]) => [k, [...v].sort((a, b) => a.localeCompare(b))])),
@@ -366,7 +420,6 @@ export function analyzeProjectGraph(input: {
         }
     }
 
-    // Module-level SCC cycles
     const moduleIds = new Set<string>();
     const moduleAdj = new Map<string, Set<string>>();
     for (const id of allNodeIds) {
@@ -388,35 +441,51 @@ export function analyzeProjectGraph(input: {
         'module',
     );
 
-    // Reverse-BFS transitive blast radius per unit
+    const maxNodesForFullImpact = options?.maxNodesForFullImpact ?? DEFAULT_GRAPH_QUADRATIC_NODE_LIMIT;
+    const withinLimit = allNodeIds.length <= maxNodesForFullImpact;
+    const computeAllImpact = options?.includeImpactSets ?? withinLimit;
+    const computePercolation = options?.includePercolation ?? withinLimit;
+
     const impactedByNode = new Map<string, string[]>();
     const impactedFlowsByNode = new Map<string, string[]>();
     const blastRadiusByNode = new Map<string, number>();
-    for (const startId of allNodeIds) {
-        const visited = new Set<string>([startId]);
-        const queue = [startId];
-        while (queue.length > 0) {
-            const cur = queue.shift()!;
-            for (const dependent of incomingAll.get(cur) ?? []) {
-                if (!visited.has(dependent)) {
-                    visited.add(dependent);
-                    queue.push(dependent);
+
+    if (computeAllImpact) {
+        for (const startId of allNodeIds) {
+            const visited = new Set<string>([startId]);
+            const queue = [startId];
+            while (queue.length > 0) {
+                const cur = queue.shift()!;
+                for (const dependent of impactIncoming.get(cur) ?? []) {
+                    if (!visited.has(dependent)) {
+                        visited.add(dependent);
+                        queue.push(dependent);
+                    }
                 }
             }
-        }
-        visited.delete(startId);
-        const impactedUnits = [...visited].sort((a, b) => a.localeCompare(b));
-        impactedByNode.set(startId, impactedUnits);
-        const directFlows = flowCallersByUnit.get(startId) ?? [];
-        const unitAndCallerFlows = new Set<string>(directFlows);
-        for (const unitId of impactedUnits) {
-            for (const fc of flowCallersByUnit.get(unitId) ?? []) {
-                unitAndCallerFlows.add(fc);
+            visited.delete(startId);
+            const impactedUnits = [...visited].sort((a, b) => a.localeCompare(b));
+            impactedByNode.set(startId, impactedUnits);
+            const directFlows = flowCallersByUnit.get(startId) ?? [];
+            const unitAndCallerFlows = new Set<string>(directFlows);
+            for (const unitId of impactedUnits) {
+                for (const fc of flowCallersByUnit.get(unitId) ?? []) {
+                    unitAndCallerFlows.add(fc);
+                }
             }
+            const totalFlows = expandFlowAncestors(unitAndCallerFlows, flowToParents);
+            impactedFlowsByNode.set(startId, totalFlows);
+            blastRadiusByNode.set(startId, impactedUnits.length + totalFlows.length);
         }
-        const totalFlows = expandImpactedFlows(unitAndCallerFlows);
-        impactedFlowsByNode.set(startId, totalFlows);
-        blastRadiusByNode.set(startId, impactedUnits.length + totalFlows.length);
+    } else {
+        for (const id of allNodeIds) {
+            const directFlows = flowCallersByUnit.get(id);
+            const directIncomingCount = impactIncoming.get(id)?.size ?? 0;
+            impactedByNode.set(id, []);
+            const expandedFlows = expandFlowAncestors(directFlows ?? [], flowToParents);
+            impactedFlowsByNode.set(id, expandedFlows);
+            blastRadiusByNode.set(id, directIncomingCount + expandedFlows.length);
+        }
     }
 
     const fanInValues = allNodeIds.map(id => (incomingAll.get(id)?.size ?? 0) + (flowCallersByUnit.get(id)?.size ?? 0));
@@ -455,10 +524,9 @@ export function analyzeProjectGraph(input: {
         };
     }
 
-    // Percolation robustness curve S(q)
     const percolationCurve: PercolationPoint[] = [];
     const nTotal = allNodeIds.length;
-    if (nTotal > 0) {
+    if (computePercolation && nTotal > 0) {
         const active = new Set(allNodeIds);
         percolationCurve.push({
             removedCount: 0,
@@ -485,7 +553,12 @@ export function analyzeProjectGraph(input: {
         }
     }
     const criticalPoint = percolationCurve.find(p => p.largestComponentShare <= 0.5);
-    const criticalHubShare = nTotal === 0 ? 1 : (criticalPoint?.removedShare ?? 1);
+    const criticalHubShare = nTotal === 0 || percolationCurve.length === 0 ? 1 : (criticalPoint?.removedShare ?? 1);
+
+    const flowParents: Record<string, string[]> = {};
+    for (const [k, v] of flowToParents) {
+        flowParents[k] = [...v].sort((a, b) => a.localeCompare(b));
+    }
 
     return {
         nodeCount: allNodeIds.length,
@@ -498,7 +571,58 @@ export function analyzeProjectGraph(input: {
         moduleCycles,
         percolationCurve,
         criticalHubShare,
+        flowParents,
+        ...(!withinLimit ? { truncatedQuadratic: true } : {}),
     };
+}
+
+function collectSeedReverseReachable(
+    report: GraphAnalyticsReport,
+    seedIds: ReadonlySet<string>,
+): { impactedUnits: string[]; impactedFlows: string[] } {
+    const ownedByClass = new Map<string, string[]>();
+    for (const u of Object.values(report.nodes)) {
+        if (u.classOwner) {
+            ownedByClass.set(u.classOwner, [...(ownedByClass.get(u.classOwner) ?? []), u.nodeId]);
+        }
+    }
+
+    const visited = new Set<string>(seedIds);
+    const queue = [...seedIds];
+    while (queue.length > 0) {
+        const cur = queue.shift()!;
+        const entry = report.nodes[cur];
+        if (!entry) continue;
+        for (const inc of entry.incoming) {
+            if (!visited.has(inc)) {
+                visited.add(inc);
+                queue.push(inc);
+            }
+        }
+        // Modifying an owned method impacts its owning class (which then propagates to callers of that class)
+        if (entry.classOwner && report.nodes[entry.classOwner] && !visited.has(entry.classOwner)) {
+            visited.add(entry.classOwner);
+            queue.push(entry.classOwner);
+        }
+        // Modifying a class frame impacts all of its owned methods
+        for (const ownedId of ownedByClass.get(cur) ?? []) {
+            if (!visited.has(ownedId)) {
+                visited.add(ownedId);
+                queue.push(ownedId);
+            }
+        }
+    }
+    for (const s of seedIds) visited.delete(s);
+    const impactedUnits = [...visited].sort((a, b) => a.localeCompare(b));
+    const directAndTransitiveFlows = new Set<string>();
+    for (const s of seedIds) {
+        for (const fc of report.nodes[s]?.flowCallers ?? []) directAndTransitiveFlows.add(fc);
+    }
+    for (const u of impactedUnits) {
+        for (const fc of report.nodes[u]?.flowCallers ?? []) directAndTransitiveFlows.add(fc);
+    }
+    const impactedFlows = expandFlowAncestors(directAndTransitiveFlows, report.flowParents);
+    return { impactedUnits, impactedFlows };
 }
 
 /**
@@ -516,20 +640,17 @@ export function queryBlastRadius(
                 if (unit.classOwner === targetId) seedIds.add(unit.nodeId);
             }
         }
-        const impactedSet = new Set<string>();
         const incomingSet = new Set<string>();
         const outgoingSet = new Set<string>();
-        const flowsSet = new Set<string>();
+        const directFlowSet = new Set<string>();
         for (const seed of seedIds) {
             const entry = report.nodes[seed];
             if (!entry) continue;
-            for (const u of entry.impactedUnits) if (!seedIds.has(u)) impactedSet.add(u);
             for (const u of entry.incoming) if (!seedIds.has(u)) incomingSet.add(u);
             for (const u of entry.outgoing) if (!seedIds.has(u)) outgoingSet.add(u);
-            for (const f of entry.impactedFlows) flowsSet.add(f);
+            for (const f of entry.flowCallers) directFlowSet.add(f);
         }
-        const impactedFlows = [...flowsSet].sort((a, b) => a.localeCompare(b));
-        const transitiveImpactedUnits = [...impactedSet].sort((a, b) => a.localeCompare(b));
+        const { impactedUnits: transitiveImpactedUnits, impactedFlows } = collectSeedReverseReachable(report, seedIds);
         const relevantEdges = report.edges.filter(e => seedIds.has(e.source) || seedIds.has(e.target));
         return {
             target: targetId,
@@ -542,7 +663,7 @@ export function queryBlastRadius(
             transitiveImpactedUnits,
             impactedFlows,
             blastRadius: transitiveImpactedUnits.length + impactedFlows.length,
-            fanIn: incomingSet.size + direct.flowCallers.length,
+            fanIn: incomingSet.size + directFlowSet.size,
             fanOut: outgoingSet.size,
             edges: relevantEdges,
         };
@@ -558,17 +679,14 @@ export function queryBlastRadius(
     const matchingSet = new Set(matching);
     const incomingSet = new Set<string>();
     const outgoingSet = new Set<string>();
-    const impactedSet = new Set<string>();
-    const flowSet = new Set<string>();
+    const directFlowSet = new Set<string>();
     for (const id of matching) {
         const entry = report.nodes[id];
         for (const u of entry.incoming) if (!matchingSet.has(u)) incomingSet.add(u);
         for (const u of entry.outgoing) if (!matchingSet.has(u)) outgoingSet.add(u);
-        for (const u of entry.impactedUnits) if (!matchingSet.has(u)) impactedSet.add(u);
-        for (const f of entry.impactedFlows) flowSet.add(f);
+        for (const f of entry.flowCallers) directFlowSet.add(f);
     }
-    const impactedFlows = [...flowSet].sort((a, b) => a.localeCompare(b));
-    const transitiveImpactedUnits = [...impactedSet].sort((a, b) => a.localeCompare(b));
+    const { impactedUnits: transitiveImpactedUnits, impactedFlows } = collectSeedReverseReachable(report, matchingSet);
     return {
         target: prefix,
         resolvedKind: 'module',
@@ -579,7 +697,7 @@ export function queryBlastRadius(
         transitiveImpactedUnits,
         impactedFlows,
         blastRadius: transitiveImpactedUnits.length + impactedFlows.length,
-        fanIn: incomingSet.size + impactedFlows.length,
+        fanIn: incomingSet.size + directFlowSet.size,
         fanOut: outgoingSet.size,
         edges: report.edges.filter(e => matchingSet.has(e.source) !== matchingSet.has(e.target)),
     };
@@ -659,51 +777,71 @@ export function computeClassCohesion(
     metricsByNode?: Record<string, UnitMetrics>,
 ): Record<string, ClassCohesionMetrics> {
     const docsById = new Map<string, HarnessDocument>();
+    const ownedDocsByClass = new Map<string, Array<[string, HarnessDocument]>>();
+    const classOrTypeIdsByShort = new Map<string, string[]>();
+
     for (const doc of documents) {
-        docsById.set(docNodeId(doc), doc);
+        const id = docNodeId(doc);
+        docsById.set(id, doc);
+        if (doc.classOwner) {
+            ownedDocsByClass.set(doc.classOwner, [...(ownedDocsByClass.get(doc.classOwner) ?? []), [id, doc]]);
+        }
+        if (doc.nodeKind === 'class' || doc.nodeKind === 'type') {
+            const short = doc.units[0]?.name ?? id.split('/').pop() ?? id;
+            classOrTypeIdsByShort.set(short, [...(classOrTypeIdsByShort.get(short) ?? []), id]);
+        }
     }
+
+    const canonicalExternalRef = (rawRef: string, classId: string, ownClassName: string): string | null => {
+        const trimmed = rawRef.trim();
+        if (!trimmed) return null;
+        if (docsById.has(trimmed)) {
+            const target = docsById.get(trimmed)!;
+            if (trimmed === classId || target.classOwner === classId) return null;
+            return target.classOwner ?? trimmed;
+        }
+        const normalized = normalizeBaseClassName(trimmed);
+        if (!normalized || normalized === ownClassName) return null;
+        if (/^(?:str|int|float|bool|None|Any|string|number|boolean|void|unknown|never|object)$/i.test(normalized)) {
+            return null;
+        }
+        const matches = classOrTypeIdsByShort.get(normalized);
+        if (matches && matches.length === 1) {
+            if (matches[0] === classId) return null;
+            return matches[0];
+        }
+        return normalized;
+    };
 
     const result: Record<string, ClassCohesionMetrics> = {};
     for (const [classId, classDoc] of docsById) {
         if (classDoc.nodeKind !== 'class') continue;
         const ownClassName = classDoc.units[0]?.name ?? classId.split('/').pop() ?? classId;
-        const ownedDocs = [...docsById.entries()]
-            .filter(([, doc]) => doc.classOwner === classId)
-            .sort(([a], [b]) => a.localeCompare(b));
+        const ownedDocs = (ownedDocsByClass.get(classId) ?? []).slice().sort(([a], [b]) => a.localeCompare(b));
 
         const methods: Array<{ id: string; leafName: string; metrics?: UnitMetrics }> = [];
-        const externalRefs = new Set<string>(classDoc.classMeta?.bases ?? []);
-        for (const dep of classDoc.uses ?? []) {
-            if (dep !== classId && docsById.get(dep)?.classOwner !== classId) {
-                externalRefs.add(dep);
-            }
-        }
+        const externalRefs = new Set<string>();
+        const recordRef = (raw: string) => {
+            const canonical = canonicalExternalRef(raw, classId, ownClassName);
+            if (canonical) externalRefs.add(canonical);
+        };
+
+        for (const base of classDoc.classMeta?.bases ?? []) recordRef(base);
+        for (const dep of classDoc.uses ?? []) recordRef(dep);
         for (const field of classDoc.classMeta?.fields ?? []) {
-            if (field.annotation) {
-                const base = normalizeBaseClassName(field.annotation);
-                if (base && base !== ownClassName && !/^(?:str|int|float|bool|None|Any|string|number|boolean|void|unknown|never|object)$/i.test(base)) {
-                    externalRefs.add(base);
-                }
-            }
+            if (field.annotation) recordRef(field.annotation);
         }
 
         for (const [methodId, methodDoc] of ownedDocs) {
             const metrics = metricsByNode?.[methodId] ?? methodDoc.metrics;
             const leafName = methodDoc.units[0]?.name ?? methodId.split('/').pop() ?? methodId;
-            for (const dep of methodDoc.uses ?? []) {
-                if (dep !== classId && docsById.get(dep)?.classOwner !== classId) {
-                    externalRefs.add(dep);
-                }
-            }
-            for (const ext of metrics?.externalTypes ?? []) {
-                if (ext !== ownClassName) externalRefs.add(ext);
-            }
+            for (const dep of methodDoc.uses ?? []) recordRef(dep);
+            for (const ext of metrics?.externalTypes ?? []) recordRef(ext);
             if (!metrics?.isConstructor) {
                 methods.push({ id: methodId, leafName, metrics });
             }
         }
 
-        // Connected components over shared fieldAccesses and siblingCalls
         const adj = new Map<string, Set<string>>();
         const byLeafName = new Map<string, string[]>();
         for (const m of methods) {

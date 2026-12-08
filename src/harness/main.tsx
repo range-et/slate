@@ -533,7 +533,7 @@ function Inspector({
         }
     }
     const iterationKey = iterations.has(iteration) ? iteration : iterations.keys().next().value ?? '';
-    const [copiedAiContext, setCopiedAiContext] = useState<string | null>(null);
+    const [copiedAiContext, setCopiedAiContext] = useState<{ markdown: string; copied: boolean; message: string } | null>(null);
     useEffect(() => setCopiedAiContext(null), [node.id]);
     useEffect(() => setIteration(''), [snapshot.execution?.runId]);
     const usage = node.data.usage ?? document?.usage ?? (node.data.path ? snapshot.usages?.[node.data.path] : undefined);
@@ -592,11 +592,17 @@ function Inspector({
                         type="button"
                         className="secondary small"
                         data-testid="copy-ai-context-btn"
-                        onClick={() => {
+                        onClick={async () => {
                             const md = buildNodeAiContextMarkdown(snapshot, node.data.path);
-                            setCopiedAiContext(md);
-                            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-                                void navigator.clipboard.writeText(md).catch(() => undefined);
+                            if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+                                setCopiedAiContext({ markdown: md, copied: false, message: 'Clipboard unavailable — copy manually from preview' });
+                                return;
+                            }
+                            try {
+                                await navigator.clipboard.writeText(md);
+                                setCopiedAiContext({ markdown: md, copied: true, message: 'Copied AI context' });
+                            } catch {
+                                setCopiedAiContext({ markdown: md, copied: false, message: 'Clipboard write denied — copy manually from preview' });
                             }
                         }}
                     >
@@ -604,11 +610,12 @@ function Inspector({
                     </button>
                     {copiedAiContext && (
                         <span
-                            className="harness-inspector__copy-status"
+                            className={`harness-inspector__copy-status ${copiedAiContext.copied ? '' : 'status-warning'}`}
                             data-testid="copy-ai-context-status"
-                            data-context-markdown={copiedAiContext}
+                            data-copy-error={copiedAiContext.copied ? undefined : 'true'}
+                            data-context-markdown={copiedAiContext.markdown}
                         >
-                            Copied AI context
+                            {copiedAiContext.message}
                         </span>
                     )}
                 </div>
@@ -3080,11 +3087,17 @@ function HarnessApp() {
                                     type="button"
                                     className="secondary"
                                     data-testid="diagram-export-copy-btn"
-                                    onClick={() => {
-                                        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-                                            void navigator.clipboard.writeText(diagramExport.content).catch(() => undefined);
+                                    onClick={async () => {
+                                        if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+                                            setCommandResult('Clipboard unavailable — select diagram text to copy manually');
+                                            return;
                                         }
-                                        setCommandResult(`Copied ${diagramExport.format.toUpperCase()} class diagram`);
+                                        try {
+                                            await navigator.clipboard.writeText(diagramExport.content);
+                                            setCommandResult(`Copied ${diagramExport.format.toUpperCase()} class diagram`);
+                                        } catch {
+                                            setCommandResult('Clipboard write denied — select diagram text to copy manually');
+                                        }
                                     }}
                                 >
                                     Copy

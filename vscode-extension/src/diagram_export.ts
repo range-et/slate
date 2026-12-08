@@ -95,7 +95,10 @@ export function buildClassDiagramModel(
     snapshot: Pick<HarnessSnapshot, 'projectName' | 'documents' | 'flows' | 'classCohesion'>,
     analyticsReport?: GraphAnalyticsReport,
 ): ClassDiagramModel {
-    const report = analyticsReport ?? analyzeProjectGraph({ documents: snapshot.documents, flows: snapshot.flows });
+    const report = analyticsReport ?? analyzeProjectGraph(
+        { documents: snapshot.documents, flows: snapshot.flows },
+        { includePercolation: false },
+    );
     const cohesionMap: Record<string, ClassCohesionMetrics> = snapshot.classCohesion ?? computeClassCohesion(snapshot.documents);
 
     const docsById = new Map<string, HarnessDocument>();
@@ -233,8 +236,8 @@ export function renderClassDiagramMermaid(model: ClassDiagramModel): string {
 export function renderClassDiagramSvg(model: ClassDiagramModel): string {
     const cols = Math.max(1, Math.min(3, model.nodes.length || 1));
     const cardW = 240;
-    const gapX = 48;
-    const gapY = 48;
+    const gapX = 56;
+    const gapY = 56;
     const pad = 24;
 
     const cardBoxes = model.nodes.map((node, idx) => {
@@ -252,52 +255,78 @@ export function renderClassDiagramSvg(model: ClassDiagramModel): string {
     const maxY = cardBoxes.reduce((m, b) => Math.max(m, b.y + b.h), 120);
     const height = maxY + pad;
 
+    const clipToBoxBorder = (
+        centerFrom: { x: number; y: number },
+        centerTo: { x: number; y: number },
+        box: { x: number; y: number; w: number; h: number },
+        margin = 0,
+    ): { x: number; y: number } => {
+        const dx = centerTo.x - centerFrom.x;
+        const dy = centerTo.y - centerFrom.y;
+        if (dx === 0 && dy === 0) return { x: centerFrom.x, y: centerFrom.y };
+        const halfW = box.w / 2 + margin;
+        const halfH = box.h / 2 + margin;
+        const sx = dx !== 0 ? halfW / Math.abs(dx) : Number.POSITIVE_INFINITY;
+        const sy = dy !== 0 ? halfH / Math.abs(dy) : Number.POSITIVE_INFINITY;
+        const t = Math.min(sx, sy);
+        return {
+            x: Math.round((centerFrom.x + dx * t) * 10) / 10,
+            y: Math.round((centerFrom.y + dy * t) * 10) / 10,
+        };
+    };
+
     const svgLines: string[] = [
-        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">`,
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)" font-size="11">`,
         '  <defs>',
-        '    <marker id="arrow-uses" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="#64748b"/></marker>',
-        '    <marker id="arrow-extends" markerWidth="12" markerHeight="10" refX="11" refY="5" orient="auto"><polygon points="0 0, 12 5, 0 10" fill="#ffffff" stroke="#38bdf8" stroke-width="1.5"/></marker>',
-        '    <marker id="arrow-cycle" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="#ef4444"/></marker>',
+        '    <marker id="arrow-uses" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="var(--strata-text-secondary, #9da5ad)"/></marker>',
+        '    <marker id="arrow-extends" markerWidth="12" markerHeight="10" refX="11" refY="5" orient="auto"><polygon points="0 0, 12 5, 0 10" fill="var(--strata-bg, #101214)" stroke="var(--strata-info, #62d9ff)" stroke-width="1.5"/></marker>',
+        '    <marker id="arrow-cycle" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="var(--strata-error, #ff6b6b)"/></marker>',
         '  </defs>',
-        `  <rect width="${width}" height="${height}" fill="#0f172a"/>`,
+        `  <rect width="${width}" height="${height}" fill="var(--strata-bg, #101214)"/>`,
     ];
+
+    for (const box of cardBoxes) {
+        const { node, x, y, w, h } = box;
+        svgLines.push(`  <g data-node-id="${escapeXml(node.id)}">`);
+        svgLines.push(`    <rect x="${x}" y="${y}" width="${w}" height="${h}" fill="var(--strata-layer-01, #191d21)" stroke="var(--strata-border, #30353a)" stroke-width="1.2"/>`);
+        svgLines.push(`    <rect x="${x}" y="${y}" width="${w}" height="28" fill="var(--strata-layer-02, #232830)"/>`);
+        let cursorY = y + 18;
+        svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-text-primary, #f3f4f6)" font-weight="bold">${escapeXml(node.name)}</text>`);
+        cursorY += 24;
+        if (node.stereotype !== 'class') {
+            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-text-secondary, #9da5ad)">&lt;&lt;${escapeXml(node.stereotype)}&gt;&gt;</text>`);
+            cursorY += 16;
+        }
+        for (const field of node.fields.slice(0, 6)) {
+            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-text-primary, #f3f4f6)">${escapeXml(`${field.visibility} ${field.detail}`.slice(0, 34))}</text>`);
+            cursorY += 16;
+        }
+        for (const method of node.methods.slice(0, 8)) {
+            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-info, #62d9ff)">${escapeXml(`${method.visibility} ${method.detail}`.slice(0, 34))}</text>`);
+            cursorY += 16;
+        }
+        svgLines.push('  </g>');
+    }
 
     for (const edge of model.edges) {
         const src = boxById.get(edge.source);
         const dst = boxById.get(edge.target);
         if (!src || !dst) continue;
-        const x1 = src.x + src.w / 2;
-        const y1 = src.y + src.h / 2;
-        const x2 = dst.x + dst.w / 2;
-        const y2 = dst.y + dst.h / 2;
-        const stroke = edge.inCycle ? '#ef4444' : edge.kind === 'extends' ? '#38bdf8' : edge.kind === 'type' ? '#a78bfa' : '#94a3b8';
+        const srcCenter = { x: src.x + src.w / 2, y: src.y + src.h / 2 };
+        const dstCenter = { x: dst.x + dst.w / 2, y: dst.y + dst.h / 2 };
+        const start = clipToBoxBorder(srcCenter, dstCenter, src, 0);
+        const end = clipToBoxBorder(dstCenter, srcCenter, dst, 3);
+        const stroke = edge.inCycle
+            ? 'var(--strata-error, #ff6b6b)'
+            : edge.kind === 'extends'
+                ? 'var(--strata-info, #62d9ff)'
+                : edge.kind === 'type'
+                    ? 'var(--strata-interactive, #8b9dff)'
+                    : 'var(--strata-text-secondary, #9da5ad)';
         const dash = edge.kind === 'type' ? ' stroke-dasharray="6 4"' : '';
         const strokeWidth = edge.kind === 'extends' ? '2.5' : '1.6';
         const marker = edge.inCycle ? 'url(#arrow-cycle)' : edge.kind === 'extends' ? 'url(#arrow-extends)' : 'url(#arrow-uses)';
-        svgLines.push(`  <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="${strokeWidth}"${dash} marker-end="${marker}"/>`);
-    }
-
-    for (const box of cardBoxes) {
-        const { node, x, y, w, h } = box;
-        svgLines.push(`  <g data-node-id="${escapeXml(node.id)}">`);
-        svgLines.push(`    <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="6" fill="#1e293b" stroke="#475569" stroke-width="1.2"/>`);
-        svgLines.push(`    <rect x="${x}" y="${y}" width="${w}" height="28" rx="6" fill="#334155"/>`);
-        let cursorY = y + 18;
-        svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="#f8fafc" font-weight="bold">${escapeXml(node.name)}</text>`);
-        cursorY += 24;
-        if (node.stereotype !== 'class') {
-            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="#cbd5e1">&lt;&lt;${escapeXml(node.stereotype)}&gt;&gt;</text>`);
-            cursorY += 16;
-        }
-        for (const field of node.fields.slice(0, 6)) {
-            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="#e2e8f0">${escapeXml(`${field.visibility} ${field.detail}`.slice(0, 34))}</text>`);
-            cursorY += 16;
-        }
-        for (const method of node.methods.slice(0, 8)) {
-            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="#93c5fd">${escapeXml(`${method.visibility} ${method.detail}`.slice(0, 34))}</text>`);
-            cursorY += 16;
-        }
-        svgLines.push('  </g>');
+        svgLines.push(`  <line x1="${start.x}" y1="${start.y}" x2="${end.x}" y2="${end.y}" stroke="${stroke}" stroke-width="${strokeWidth}"${dash} marker-end="${marker}"/>`);
     }
     svgLines.push('</svg>');
     return svgLines.join('\n');
@@ -312,7 +341,10 @@ export function buildNodeAiContextMarkdown(
     options?: { analytics?: GraphAnalyticsReport; maxChars?: number },
 ): string {
     const maxChars = options?.maxChars ?? 2400;
-    const report = options?.analytics ?? analyzeProjectGraph({ documents: snapshot.documents, flows: snapshot.flows });
+    const report = options?.analytics ?? analyzeProjectGraph(
+        { documents: snapshot.documents, flows: snapshot.flows },
+        { includePercolation: false },
+    );
     const doc = snapshot.documents.find(d => docNodeId(d) === nodeId);
     const unit = doc?.units.find(u => u.parentId === null) ?? doc?.units[0];
     const blast = queryBlastRadius(report, nodeId);
