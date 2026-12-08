@@ -2,7 +2,8 @@ import { parser } from '@lezer/python';
 import type { SyntaxNode } from '@lezer/common';
 
 import { identifierNames, splitImport, topLevelBindings, type PythonImport } from '../python_adapter';
-import { codeLines, type NodeKind, type SlateNode } from '../slate_folder';
+import { codeLines } from '../language_types';
+import type { NodeKind, SlateNode } from '../slate_model';
 
 // Port a Python project into slate/ nodes: module `a/b.py` becomes folder `a/b/`,
 // each top-level def/class becomes `a/b/<name>`, and other module-level

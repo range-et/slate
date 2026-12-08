@@ -22,7 +22,7 @@ import {
     isSlateGeneratedContent,
     normalizeCompileOutputPath,
 } from '../language_types';
-import type { SlateConfig, SlateNode } from '../slate_folder';
+import type { SlateConfig, SlateNode } from '../slate_model';
 import type { CompileDiagnostic, CompileResult } from './python';
 
 export { CSHARP_GENERATED_HEADER };

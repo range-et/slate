@@ -54,6 +54,7 @@ keep outstanding tasks on GitHub.
 | P0 Security, Trust, Race & Importer Hardening ([Issue #58](https://github.com/range-et/slate/issues/58)) | ✅ shipped |
 | Multi-request Canvas generation, Batch Forge UI & OpenRouter `qwen/qwen3-coder-next` default (`1`–`16` concurrency, HTTP 429 backoff) | ✅ shipped |
 | 4-Pillar CI/CD Gate (`ci_verifier`, `slate_verify_ci`, `slate-ci.yml`, `ci` roots) & PyTorch / `pythonPath` Verification | ✅ shipped |
+| Language-Agnostic Core Engine & Rich `LanguageAdapter` Class Hierarchy (AST, `SemanticProvider`, `check:boundary`, conformance — Issue #70) | ✅ shipped |
 | Ruff / Basedpyright / pytest validation of proposals | ❌ not started |
 
 ## Shipped — `slate/` folder (decoupled JSON workspace)
@@ -669,6 +670,15 @@ Branch `feat/multi-lang-self-host` (converging PR #49 follow-ups, LLM batch forg
 - **First-Class `kind: 'type'` Nodes, `import type` & Declaration Merging (`contracts/slate-node.schema.json`, `contract_schemas.ts`, `ts_adapter.ts`, `slate_folder.ts`, `compile/ts.ts`, `port/ts_importer.ts`, `verification_runner.ts`, `mcp/slate_mcp_server.ts`, `ci_verifier.ts`).** Adds `"type"` to `NodeKind` and schema JPL-60 exemptions so TS `interface` and `type` aliases validate cleanly without arbitrary 60-line caps or missing-test errors while rejecting non-type code; emits `import type { ... }` under `"isolatedModules": true` while deduplicating value+type imports from the same module; and preserves same-name TS declaration merging (`interface Foo` + `class Foo` stored as `<folder>/Foo__type` + `<folder>/Foo`) across `portTsProject`, `compileTypeScript`, and isolated verification.
 - **Strict TypeScript Bundler Check, ESM-Only Subpath Execution & `moduleMocks` (`verification_runner.ts`).** Upgrades strict `tsc` checks in `runNodeVerification` to `ESNext` + `Bundler`, supports isolated `moduleMocks` / `node.extra.verifyMocks`, and switches runtime execution from `.cjs` to `.mjs` (resolving extensionless ESM-only subpaths such as `three/examples/jsm/controls/OrbitControls` to `file://` URLs) when external imports use ESM-only packages.
 - **Verification:** Covered by `test/ts_class_as_frame.test.ts` (13 unit + integration tests including the MCP Two-Tier Class-as-Frame E2E acceptance gate passing `slate_verify_ci` 4/4 with `requireTests: true`), `test/ts_compiler_scope_imports.test.ts`, `test/ts_adapter.test.ts`, `test/verify_contracts.test.ts`, `test/mcp_server.test.ts`, `test/batch_forge.test.ts`, and `npm run verify:launch`.
+
+## Shipped — Language-Agnostic Core Engine & Rich `LanguageAdapter` Class Hierarchy (2026-12-08)
+
+[Issue #70](https://github.com/range-et/slate/issues/70)
+
+- **Pure Workspace Model & Rich `BaseLanguageAdapter` Contract (`vscode-extension/src/slate_model.ts`, `vscode-extension/src/language_types.ts`, `vscode-extension/src/language_adapter.ts`).** Extracts browser-safe JSON/path/schema model types (`SlateConfig`, `SlateLayout`, `SlateNode`, `parseNode`, `assertSafeNodeId`) into `slate_model.ts`, expands `LanguageAdapter` / `BaseLanguageAdapter` with AST indexing, Class-as-Frame formatting/security, MCP stub/import/case hygiene, forge prompt/candidate validation, CI test/source inspection, `UnitMetrics`, and `SemanticProvider` (`TypeScriptSemanticProvider`, `PythonSemanticProvider`), and adds `registerLanguageAdapter` / `listRegisteredLanguages`.
+- **Per-Language Adapter Classes & Language-Agnostic Core (`vscode-extension/src/adapters/*.ts`, `slate_folder.ts`, `ci_verifier.ts`, `generation.ts`, `batch_forge.ts`, `mcp/slate_mcp_server.ts`).** Moves Python, TypeScript/JavaScript, C#, C++/Arduino, and Prose language rules into dedicated `BaseLanguageAdapter` subclasses (`PythonLanguageAdapter`, `TypeScriptLanguageAdapter`, `CSharpLanguageAdapter`, `CppLanguageAdapter`, `ProseLanguageAdapter`) so core workspace loading, 4-pillar CI verification, forge packet building, batch forging, and MCP servers operate exclusively through canonical contracts without language-specific branches.
+- **Boundary Enforcement & Shared Conformance Suite (`test/architecture_boundary.test.ts`, `test/adapter_conformance.test.ts`, `npm run check:boundary`).** Enforces zero direct adapter/compiler imports and zero canonical language branching in core modules plus capability-gated conformance across all 7 built-in adapters and custom registered adapters.
+- **Verification:** Covered by `test/architecture_boundary.test.ts`, `test/adapter_conformance.test.ts`, `test/ts_class_as_frame.test.ts`, `test/slate_folder.test.ts`, `test/mcp_server.test.ts`, `npm run verify:static`, and `npm run verify:launch`.
 
 ## Not started
 

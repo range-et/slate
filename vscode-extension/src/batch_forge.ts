@@ -20,8 +20,8 @@ import {
     validateLlmEndpointUrl,
     type LlmConfigInput,
 } from './llama_transport';
-import { tryNormalizeLanguage } from './language_types';
-import { sourceHash } from './python_adapter';
+import { getLanguageAdapter, sourceHash, tryNormalizeLanguage, type CanonicalLanguage } from './language_adapter';
+import { DEFAULT_NODE_LANGUAGE } from './slate_model';
 import {
     assertSafeNodeId as assertSafeRelativeNodeId,
     codeLines,
@@ -48,12 +48,10 @@ export const BATCH_FORGE_SYSTEM_PROMPT =
 export const TS_BATCH_FORGE_SYSTEM_PROMPT =
     'You are a constrained local TypeScript/JavaScript component forge engine. Follow JPL-60 rules strictly and provide a concise typed implementation and standalone test() unit check (no JSDoc, prose, or redefinition of dependencies already in scope).';
 
-type BatchForgeLanguage = 'python' | 'typescript' | 'javascript';
-
-function batchForgeLanguage(lang?: string): BatchForgeLanguage | null {
-    const norm = lang ? tryNormalizeLanguage(lang) : 'python';
-    if (norm === 'python' || norm === 'typescript' || norm === 'javascript') return norm;
-    return null;
+function forgeLanguageFor(lang?: string): CanonicalLanguage | null {
+    const norm = lang ? tryNormalizeLanguage(lang) : DEFAULT_NODE_LANGUAGE;
+    if (!norm) return null;
+    return getLanguageAdapter(norm).capabilities.forge ? norm : null;
 }
 
 export interface BatchForgeOptions {
@@ -119,7 +117,7 @@ interface IndexedTarget {
     unit: ParsedUnit;
     initialHash: string;
     initialInputFingerprint: string;
-    language: BatchForgeLanguage;
+    language: CanonicalLanguage;
 }
 
 interface WaveForgeContext {
@@ -223,9 +221,12 @@ export function partitionTargetsIntoWaves<T extends { target: { nodeId: string; 
         lookupNodes.set(item.target.nodeId, item.target.node);
     }
     const initTargetByOwner = new Map<string, string>();
-    const isCtorName = (name: string) => name === '__init__' || name === 'constructor';
+    const isCtorNode = (node: SlateNode) => {
+        const adapter = getLanguageAdapter(tryNormalizeLanguage(node.language) ?? DEFAULT_NODE_LANGUAGE);
+        return node.name === adapter.constructorLeafName;
+    };
     for (const item of items) {
-        if (item.target.node.classOwner && isCtorName(item.target.node.name)) {
+        if (item.target.node.classOwner && isCtorNode(item.target.node)) {
             initTargetByOwner.set(item.target.node.classOwner, item.target.nodeId);
         }
     }
@@ -247,7 +248,7 @@ export function partitionTargetsIntoWaves<T extends { target: { nodeId: string; 
                 internalDeps.add(depId);
             }
         }
-        if (item.target.node.classOwner && !isCtorName(item.target.node.name)) {
+        if (item.target.node.classOwner && !isCtorNode(item.target.node)) {
             const initId = initTargetByOwner.get(item.target.node.classOwner);
             if (initId && initId !== item.target.nodeId) {
                 const initClosure = explicitClosureById.get(initId);
@@ -451,11 +452,11 @@ function buildBoundedForgePacket(
     sources: ReadonlyMap<string, string>,
     nodeId: string,
     retryFeedback?: string,
-    language?: BatchForgeLanguage,
+    language?: CanonicalLanguage,
     inputBudgetTokens?: number,
     stubifyTarget?: boolean,
 ): GenerationPacket {
-    const baseOpts: { language?: BatchForgeLanguage; inputBudgetTokens?: number; stubifyTarget?: boolean } = {
+    const baseOpts: { language?: CanonicalLanguage; inputBudgetTokens?: number; stubifyTarget?: boolean } = {
         ...(language ? { language } : {}),
         ...(inputBudgetTokens !== undefined ? { inputBudgetTokens } : {}),
         ...(stubifyTarget ? { stubifyTarget: true } : {}),
@@ -557,7 +558,7 @@ async function forgeSingleTarget(
                     outputTokens: llm.outputTokens,
                     timeoutMs: llm.timeoutMs,
                     apiKey: llm.apiKey,
-                    system: target.language === 'python' ? BATCH_FORGE_SYSTEM_PROMPT : TS_BATCH_FORGE_SYSTEM_PROMPT,
+                    system: getLanguageAdapter(target.language).forgeSystemPrompt,
                     onFinishReason: reason => { finishReason = reason; },
                 },
                 options.signal ?? new AbortController().signal,
@@ -945,7 +946,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
             }
 
             const nodeLang = node.language ?? config.language;
-            const canonicalLang = batchForgeLanguage(nodeLang);
+            const canonicalLang = forgeLanguageFor(nodeLang);
             if (node.kind) {
                 results.push({
                     nodeId: req.nodeId,
@@ -1041,7 +1042,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
             const node = nodesById.get(nodeId)!;
             const doc = docById.get(nodeId)!;
             const nodeLang = node.language ?? config.language;
-            const canonicalLang = batchForgeLanguage(nodeLang);
+            const canonicalLang = forgeLanguageFor(nodeLang);
             if (node.kind || !canonicalLang || node.locked) continue;
             if (node.extra?.intentionalNotImplemented === true) continue;
             if (node.verification?.state === 'passed' && node.verification.sourceHash === doc.sourceHash) continue;
@@ -1094,7 +1095,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                     const depResult = resultById.get(depId);
                     if (depResult && depResult.status !== 'forged') {
                         const depNode = nodesById.get(depId);
-                        const depLang = depNode ? batchForgeLanguage(depNode.language ?? config.language) : null;
+                        const depLang = depNode ? forgeLanguageFor(depNode.language ?? config.language) : null;
                         if (!depNode || !depLang || validateNodeStub(depNode, depLang).valid) {
                             blockedBy = depId;
                             break;

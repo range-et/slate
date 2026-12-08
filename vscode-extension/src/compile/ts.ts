@@ -18,7 +18,7 @@ import {
     normalizeLanguage,
     type CanonicalLanguage,
 } from '../language_types';
-import type { SlateConfig, SlateNode } from '../slate_folder';
+import type { SlateConfig, SlateNode } from '../slate_model';
 import {
     assembleTsClassLines,
     checkTsNodeCode,

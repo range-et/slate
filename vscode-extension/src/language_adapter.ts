@@ -1,13 +1,17 @@
+import { CppLanguageAdapter } from './adapters/cpp_language_adapter';
+import { CSharpLanguageAdapter } from './adapters/csharp_language_adapter';
+import { ProseLanguageAdapter } from './adapters/prose_language_adapter';
+import { PythonLanguageAdapter } from './adapters/python_language_adapter';
+import { TypeScriptLanguageAdapter } from './adapters/ts_language_adapter';
 import { compileArduino, compileCpp } from './compile/cpp';
 import { compileCSharp } from './compile/csharp';
 import { compileProse } from './compile/prose';
 import { compilePython, type CompileResult } from './compile/python';
 import { compileTypeScript } from './compile/ts';
-import { checkCppNodeCode, createCppStub, parseCppModule, replaceCppUnit } from './cpp_adapter';
-import { checkCSharpNodeCode, createCSharpStub, parseCSharpModule, replaceCSharpUnit } from './csharp_adapter';
 import type { CallableSignature } from './flow';
-import type { ParseModuleResult, SlateFlow, SourceProposal, UnitParam } from './harness_protocol';
+import type { SlateFlow } from './harness_protocol';
 import {
+    BaseLanguageAdapter,
     formatGeneratedHeaderForLanguage,
     GENERATED_HASH_HEADER,
     GENERATED_HASH_PREFIX,
@@ -20,22 +24,33 @@ import {
     normalizeCompileOutputPath,
     normalizeLanguage,
     tryNormalizeLanguage,
+    type AdapterCapabilities,
+    type BuildStubNodeOptions,
+    type BuildStubNodeResult,
+    type CandidateHoistResult,
     type CanonicalLanguage,
     type CheckNodeCodeOptions,
+    type ClassFrameOptions,
     type CreateStubOptions,
+    type Jpl60CheckResult,
     type LanguageAdapter,
+    type SemanticCheckInput,
+    type SemanticCheckResult,
+    type SemanticDiagnostic,
+    type SemanticProvider,
+    type StubValidationResult,
+    type UnitMetrics,
 } from './language_types';
 import { portArduinoProject, portCppProject } from './port/cpp_importer';
 import { portCSharpProject } from './port/csharp_importer';
 import { portProseProject } from './port/prose_importer';
 import { portPythonProject, type PortReport } from './port/python_importer';
 import { portTsProject } from './port/ts_importer';
-import { parseProseModule, parseProseNode, verifyProseNode } from './prose_adapter';
-import { parseModule, PythonAdapter } from './python_adapter';
-import { checkJpl60, codeLines, type Jpl60CheckResult, type SlateConfig, type SlateNode } from './slate_folder';
-import { TypeScriptAdapter } from './ts_adapter';
+export { sourceHash } from './python_adapter';
+import type { SlateConfig, SlateNode } from './slate_model';
 
 export {
+    BaseLanguageAdapter,
     formatGeneratedHeaderForLanguage,
     GENERATED_HASH_HEADER,
     GENERATED_HASH_PREFIX,
@@ -48,301 +63,76 @@ export {
     normalizeCompileOutputPath,
     normalizeLanguage,
     tryNormalizeLanguage,
+    type AdapterCapabilities,
+    type BuildStubNodeOptions,
+    type BuildStubNodeResult,
+    type CandidateHoistResult,
     type CanonicalLanguage,
     type CheckNodeCodeOptions,
+    type ClassFrameOptions,
     type CreateStubOptions,
+    type Jpl60CheckResult,
     type LanguageAdapter,
+    type SemanticCheckInput,
+    type SemanticCheckResult,
+    type SemanticDiagnostic,
+    type SemanticProvider,
+    type StubValidationResult,
+    type UnitMetrics,
 };
 
-class PythonLanguageAdapter implements LanguageAdapter {
-    readonly language = 'python' as const;
-    private readonly inner = new PythonAdapter();
+const BUILTIN_ADAPTER_FACTORIES: Readonly<Record<CanonicalLanguage, () => LanguageAdapter>> = {
+    python: () => new PythonLanguageAdapter(),
+    typescript: () => new TypeScriptLanguageAdapter('typescript'),
+    javascript: () => new TypeScriptLanguageAdapter('javascript'),
+    csharp: () => new CSharpLanguageAdapter(),
+    cpp: () => new CppLanguageAdapter('cpp'),
+    arduino: () => new CppLanguageAdapter('arduino'),
+    prose: () => new ProseLanguageAdapter(),
+};
 
-    parseModule(source: string, documentPath = '<memory>.py', nodeId?: string): Promise<ParseModuleResult> {
-        return this.inner.parseModule(source, documentPath, nodeId);
-    }
+const customAdapters = new Map<string, LanguageAdapter>();
 
-    replaceUnit(params: Record<string, unknown>): Promise<SourceProposal> {
-        return this.inner.replaceUnit(params);
-    }
-
-    createStub(
-        name: string,
-        params: ReadonlyArray<UnitParam | { name: string; annotation?: string | null; default?: string | null; kind?: UnitParam['kind'] }>,
-        returnType: string | null,
-        kind: 'function' | 'arrow' | 'method' | 'class' | 'component' | 'operator' = 'function',
-        options?: CreateStubOptions,
-    ): string {
-        if (kind === 'class') {
-            return `class ${name}:\n    pass\n`;
-        }
-        const formattedParams = params
-            .map(p => {
-                const ann = p.annotation?.trim() ? `: ${p.annotation.trim()}` : '';
-                const def = p.default?.trim() ? ` = ${p.default.trim()}` : '';
-                return `${p.name}${ann}${def}`;
-            })
-            .join(', ');
-        const ret = returnType?.trim() ? ` -> ${returnType.trim()}` : '';
-        const prefix = options?.async ? 'async def' : 'def';
-        return `${prefix} ${name}(${formattedParams})${ret}:\n    raise NotImplementedError\n`;
-    }
-
-    checkNodeCode(
-        code: string | readonly string[],
-        expectedName: string,
-        options?: CheckNodeCodeOptions,
-    ): Jpl60CheckResult {
-        const lines = typeof code === 'string' ? codeLines(code) : [...code];
-        const syntheticNode: SlateNode = {
-            name: expectedName,
-            language: 'python',
-            intent: '',
-            contract: options?.contract ?? 'contract',
-            context: [],
-            examples: [],
-            locked: false,
-            imports: [],
-            uses: [],
-            code: lines,
-            extra: {},
-        };
-        return checkJpl60(syntheticNode, lines.join('\n'));
-    }
-
-    formatGeneratedHeader(path?: string): string {
-        return formatGeneratedHeaderForLanguage(path ?? 'python');
-    }
-
-    isGeneratedFile(content: string): boolean {
-        return isSlateGeneratedContent(content);
-    }
-
-    dispose(): void {
-        this.inner.dispose();
-    }
+/** Register a custom `LanguageAdapter` for a language key (returns an unregister callback). */
+export function registerLanguageAdapter(languageKey: string, adapter: LanguageAdapter): () => void {
+    const key = languageKey.trim().toLowerCase();
+    const prev = customAdapters.get(key);
+    customAdapters.set(key, adapter);
+    return () => {
+        if (prev !== undefined) customAdapters.set(key, prev);
+        else customAdapters.delete(key);
+    };
 }
 
-class CSharpLanguageAdapter implements LanguageAdapter {
-    readonly language = 'csharp' as const;
-
-    parseModule(source: string, documentPath = '<memory>.cs', nodeId?: string): ParseModuleResult {
-        return parseCSharpModule(source, documentPath, nodeId);
-    }
-
-    replaceUnit(params: Record<string, unknown>): SourceProposal {
-        return replaceCSharpUnit(params);
-    }
-
-    createStub(
-        name: string,
-        params: ReadonlyArray<UnitParam | { name: string; annotation?: string | null; default?: string | null; kind?: UnitParam['kind'] }>,
-        returnType: string | null,
-        kind: 'function' | 'arrow' | 'method' | 'class' | 'component' | 'operator' = 'method',
-        options?: CreateStubOptions,
-    ): string {
-        if (kind === 'class') {
-            const visibility = options?.visibility ?? 'public';
-            return `${visibility} class ${name}\n{\n}\n`;
-        }
-        return createCSharpStub(name, params, returnType, {
-            visibility: options?.visibility ?? 'public',
-            isStatic: options?.static ?? true,
-            async: options?.async ?? false,
-        });
-    }
-
-    checkNodeCode(
-        code: string | readonly string[],
-        expectedName: string,
-        options?: CheckNodeCodeOptions,
-    ): Jpl60CheckResult {
-        return checkCSharpNodeCode(
-            typeof code === 'string' ? code : [...code],
-            expectedName,
-            {
-                enforceJpl60: options?.enforceJpl60,
-                contract: options?.contract,
-                requireContract: options?.contract !== undefined,
-            },
-        );
-    }
-
-    formatGeneratedHeader(path?: string): string {
-        return formatGeneratedHeaderForLanguage(path ?? 'csharp');
-    }
-
-    isGeneratedFile(content: string): boolean {
-        return isSlateGeneratedContent(content);
-    }
-
-    dispose(): void {}
+/** Return canonical registered built-in and custom language keys. */
+export function listRegisteredLanguages(): string[] {
+    return Array.from(new Set([...Object.keys(BUILTIN_ADAPTER_FACTORIES), ...customAdapters.keys()]));
 }
 
-class CppLanguageAdapter implements LanguageAdapter {
-    readonly language: 'cpp' | 'arduino';
-
-    constructor(language: 'cpp' | 'arduino' = 'cpp') {
-        this.language = language;
-    }
-
-    parseModule(source: string, documentPath = '<memory>.cpp', nodeId?: string): ParseModuleResult {
-        return parseCppModule(source, documentPath, nodeId);
-    }
-
-    replaceUnit(params: Record<string, unknown>): SourceProposal {
-        return replaceCppUnit(params);
-    }
-
-    createStub(
-        name: string,
-        params: ReadonlyArray<UnitParam | { name: string; annotation?: string | null; default?: string | null; kind?: UnitParam['kind'] }>,
-        returnType: string | null,
-        kind: 'function' | 'arrow' | 'method' | 'class' | 'component' | 'operator' = 'function',
-    ): string {
-        const unitParams: UnitParam[] = params.map(p => ({
-            name: p.name,
-            annotation: p.annotation ?? null,
-            default: p.default ?? null,
-            kind: p.kind ?? 'keyword',
-        }));
-        return createCppStub(name, unitParams, returnType, kind === 'class' ? 'class' : 'function');
-    }
-
-    checkNodeCode(
-        code: string | readonly string[],
-        expectedName: string,
-        options?: CheckNodeCodeOptions,
-    ): Jpl60CheckResult {
-        const text = typeof code === 'string' ? code : code.join('\n');
-        return checkCppNodeCode(text, expectedName, {
-            strictTypes: options?.strictTypes,
-            enforceJpl60: options?.enforceJpl60,
-            contract: options?.contract,
-            requireContract: options?.contract !== undefined,
-        });
-    }
-
-    formatGeneratedHeader(path?: string): string {
-        return formatGeneratedHeaderForLanguage(path ?? this.language);
-    }
-
-    isGeneratedFile(content: string): boolean {
-        return isSlateGeneratedContent(content);
-    }
-
-    dispose(): void {}
-}
-
-class ProseLanguageAdapter implements LanguageAdapter {
-    readonly language = 'prose' as const;
-
-    parseModule(source: string, documentPath = '<memory>.md', nodeId?: string): ParseModuleResult {
-        const lines = codeLines(source);
-        const name = (nodeId ?? documentPath.replace(/\.(?:md|tex)$/i, '')).split('/').pop() || 'passage';
-        const node: SlateNode = {
-            name,
-            language: 'prose',
-            intent: '',
-            contract: '',
-            context: [],
-            examples: [],
-            locked: false,
-            imports: [],
-            uses: [],
-            code: lines,
-            extra: {},
-        };
-        return parseProseModule(source, documentPath, nodeId ?? name, node);
-    }
-
-    replaceUnit(params: Record<string, unknown>): SourceProposal {
-        const replacement = typeof params.replacement === 'string' ? params.replacement : '';
-        const rawExpected = typeof params.expectedHash === 'string' ? params.expectedHash : '';
-        const baseSourceHash: `sha256:${string}` = rawExpected.startsWith('sha256:')
-            ? (rawExpected as `sha256:${string}`)
-            : 'sha256:prose-base';
-        return {
-            baseSourceHash,
-            proposedSourceHash: 'sha256:prose-replaced',
-            edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: replacement }],
-            proposedSource: replacement,
-            parsed: this.parseModule(replacement, String(params.path ?? '<memory>.md')),
-        };
-    }
-
-    createStub(
-        name: string,
-        params: ReadonlyArray<UnitParam | { name: string; annotation?: string | null; default?: string | null; kind?: UnitParam['kind'] }>,
-        returnType: string | null,
-    ): string {
-        const formattedParams = params
-            .map(p => `${p.name}: ${p.annotation?.trim() || 'passage'}`)
-            .join(', ');
-        const ret = returnType?.trim() || 'passage';
-        return `operator ${name}(${formattedParams}) -> ${ret}:\n    `;
-    }
-
-    checkNodeCode(
-        code: string | readonly string[],
-        expectedName: string,
-        options?: CheckNodeCodeOptions,
-    ): Jpl60CheckResult {
-        const lines = typeof code === 'string' ? codeLines(code) : [...code];
-        const node: SlateNode = {
-            name: expectedName,
-            language: 'prose',
-            intent: '',
-            contract: options?.contract ?? '',
-            context: [],
-            examples: [],
-            locked: false,
-            imports: [],
-            uses: [],
-            code: lines,
-            extra: {},
-        };
-        const verified = verifyProseNode(node, { nodeId: expectedName });
-        return {
-            valid: verified.valid,
-            lineCount: lines.length,
-            executableLines: lines.filter(l => l.trim().length > 0).length,
-            diagnostics: verified.diagnostics
-                .filter(d => d.severity === 'error')
-                .map(d => ({ code: d.code, message: d.message })),
-        };
-    }
-
-    formatGeneratedHeader(path?: string): string {
-        return formatGeneratedHeaderForLanguage(path ?? 'prose');
-    }
-
-    isGeneratedFile(content: string): boolean {
-        return isSlateGeneratedContent(content);
-    }
-
-    dispose(): void {}
+/**
+ * Try resolving a `LanguageAdapter` for any registered custom or canonical built-in language or file path.
+ * Returns null when unknown.
+ */
+export function tryGetLanguageAdapter(languageOrPath: string | undefined | null): LanguageAdapter | null {
+    if (!languageOrPath || typeof languageOrPath !== 'string') return null;
+    const clean = languageOrPath.trim().toLowerCase();
+    const customDirect = customAdapters.get(clean);
+    if (customDirect) return customDirect;
+    const lang = inferLanguageFromPath(languageOrPath) ?? tryNormalizeLanguage(languageOrPath);
+    if (!lang) return null;
+    return customAdapters.get(lang) ?? BUILTIN_ADAPTER_FACTORIES[lang]();
 }
 
 /**
  * Resolve a `LanguageAdapter` instance for any supported Slate language or file path.
  */
 export function getLanguageAdapter(languageOrPath: string): LanguageAdapter {
-    const lang = inferLanguageFromPath(languageOrPath) ?? normalizeLanguage(languageOrPath);
-    switch (lang) {
-        case 'python':
-            return new PythonLanguageAdapter();
-        case 'typescript':
-        case 'javascript':
-            return new TypeScriptAdapter(lang);
-        case 'csharp':
-            return new CSharpLanguageAdapter();
-        case 'cpp':
-        case 'arduino':
-            return new CppLanguageAdapter(lang);
-        case 'prose':
-            return new ProseLanguageAdapter();
+    const resolved = tryGetLanguageAdapter(languageOrPath);
+    if (!resolved) {
+        normalizeLanguage(languageOrPath);
+        throw new Error(`Unsupported language "${languageOrPath}".`);
     }
+    return resolved;
 }
 
 /**
@@ -456,4 +246,3 @@ export function compileProjectForLanguage(
             return compileProse(nodes, config, flows, undefined, { existingFiles });
     }
 }
-

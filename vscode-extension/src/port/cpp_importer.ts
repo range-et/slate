@@ -7,7 +7,7 @@ import {
     type CppInclude,
 } from '../cpp_adapter';
 import { codeLines, FORMAT_VERSION } from '../language_types';
-import type { NodeKind, SlateConfig, SlateNode } from '../slate_folder';
+import type { NodeKind, SlateConfig, SlateNode } from '../slate_model';
 import { EPILOGUE, formatPortReport, PRELUDE, type PortReport } from './python_importer';
 
 export { EPILOGUE, formatPortReport, PRELUDE, type PortReport };

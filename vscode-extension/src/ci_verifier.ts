@@ -2,19 +2,11 @@ import Ajv, { type ValidateFunction } from 'ajv';
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { compilePython } from './compile/python';
 import { EMBEDDED_FLOW_SCHEMA, EMBEDDED_NODE_SCHEMA } from './contract_schemas';
 import { parseFlow, unitSignature, type CallableSignature } from './flow';
 import type { ParsedUnit, SlateFlow } from './harness_protocol';
-import { compileProjectForLanguage, tryNormalizeLanguage } from './language_adapter';
-import { parseModule } from './python_adapter';
-import { extractClassFrameMetadata, isMethodReceiverParam, parseConfig, parseNode, type SlateCiConfig, type SlateConfig, type SlateNode } from './slate_folder';
-import {
-    classifyTsDeclaration,
-    extractTsMethodModifiers,
-    parseTsMethodNode,
-    parseTsModule,
-} from './ts_adapter';
+import { compileProjectForLanguage, getLanguageAdapter, tryGetLanguageAdapter, tryNormalizeLanguage, type LanguageAdapter } from './language_adapter';
+import { DEFAULT_NODE_LANGUAGE, parseConfig, parseNode, type SlateCiConfig, type SlateConfig, type SlateNode } from './slate_folder';
 
 export interface ResolvedCiConfig {
     srcRoots: string[];
@@ -264,160 +256,23 @@ export function validateFlowSchema(data: unknown, sourceLabel = '<flow>'): Schem
     return { valid: errors.length === 0, errors };
 }
 
-function isTsLikeLanguage(lang: string | undefined): 'typescript' | 'javascript' | null {
-    const norm = lang ? tryNormalizeLanguage(lang) : null;
-    if (norm === 'typescript' || norm === 'javascript') return norm;
-    return null;
-}
-
-/** Validate node AST via Lezer (Python) or TypeScript compiler: strict typing, JPL-60, and single definition match. */
+/** Validate node AST via the resolved LanguageAdapter: strict typing, JPL-60, and single definition match. */
 export function validateNodeAst(
     node: Partial<SlateNode> & { name?: string; kind?: string; code?: unknown[]; language?: string },
     relativePath = '<node>',
     defaultLanguage?: string,
 ): AstCheckResult {
-    const errors: string[] = [];
-    const warnings: string[] = [];
-    const rawLines = Array.isArray(node.code) ? node.code : [];
-    const codeLines = rawLines.flatMap(line => String(line).split(/\r?\n/));
-    const codeText = `${codeLines.join('\n')}\n`;
-    const nodeName = typeof node.name === 'string' ? node.name : '';
-    const tsLang = isTsLikeLanguage(node.language ?? defaultLanguage);
-
-    const tsDocPath = tsLang
-        ? relativePath.replace(/\.json$/, tsLang === 'javascript' ? '.js' : '.ts')
-        : relativePath;
-
-    if (node.kind === 'prelude' || node.kind === 'epilogue') {
-        const parsed = tsLang
-            ? parseTsModule(codeText, tsDocPath)
-            : parseModule(codeText, relativePath);
-        if (!parsed.valid) {
-            const label = tsLang ? 'TypeScript/JavaScript' : 'Python';
-            errors.push(`${relativePath}: ${label} syntax error in module ${node.kind}: ${parsed.diagnostics.map(d => d.message).join('; ')}`);
-        }
-        return { valid: errors.length === 0, errors, warnings, unit: null };
+    const rawLang = node.language ?? defaultLanguage ?? DEFAULT_NODE_LANGUAGE;
+    const adapter = tryGetLanguageAdapter(rawLang);
+    if (!adapter) {
+        return {
+            valid: false,
+            errors: [`${relativePath}: Unsupported language "${rawLang}".`],
+            warnings: [],
+            unit: null,
+        };
     }
-
-    if (node.kind === 'type') {
-        if (!tsLang || tsLang === 'javascript') {
-            errors.push(`${relativePath}: kind "type" is only supported for TypeScript interface or type alias nodes.`);
-            return { valid: false, errors, warnings, unit: null };
-        }
-        const parsedType = parseTsModule(codeText, tsDocPath, nodeName);
-        if (!parsedType.valid) {
-            errors.push(`${relativePath}: TypeScript syntax error in type declaration "${nodeName}": ${parsedType.diagnostics.map(d => d.message).join('; ')}`);
-            return { valid: false, errors, warnings, unit: null };
-        }
-        const topLevelType = parsedType.units.filter(u => u.parentId === null);
-        const declKind = classifyTsDeclaration(codeText, tsDocPath);
-        if (topLevelType.length !== 1 || topLevelType[0].name !== nodeName || (declKind !== 'interface' && declKind !== 'type')) {
-            errors.push(`${relativePath}: type node "${nodeName}" must contain a single TypeScript interface or type alias named "${nodeName}".`);
-            return { valid: false, errors, warnings, unit: null };
-        }
-        return { valid: true, errors, warnings, unit: topLevelType[0] };
-    }
-
-    if (node.kind === 'class') {
-        const parsedClass = tsLang
-            ? parseTsModule(codeText, tsDocPath, nodeName)
-            : parseModule(codeText, relativePath, nodeName);
-        if (!parsedClass.valid) {
-            const label = tsLang ? 'TypeScript/JavaScript' : 'Python';
-            errors.push(`${relativePath}: ${label} syntax error in class frame "${nodeName}": ${parsedClass.diagnostics.map(d => d.message).join('; ')}`);
-            return { valid: false, errors, warnings, unit: null };
-        }
-        const topLevelClass = parsedClass.units.filter(u => u.parentId === null);
-        const isValidTsClass = !tsLang || classifyTsDeclaration(codeText, tsDocPath) === 'class';
-        if (topLevelClass.length !== 1 || topLevelClass[0].name !== nodeName || topLevelClass[0].kind !== 'class' || !isValidTsClass) {
-            errors.push(`${relativePath}: class frame "${nodeName}" must contain exactly one class definition named "${nodeName}".`);
-            return { valid: false, errors, warnings, unit: null };
-        }
-        const classMeta = extractClassFrameMetadata(codeLines, tsLang ?? 'python');
-        if (classMeta.hasMethods) {
-            errors.push(`${relativePath}: [CLASS_FRAME_METHOD] Class frame "${nodeName}" cannot embed methods; define methods as owned nodes instead.`);
-        }
-        return { valid: errors.length === 0, errors, warnings, unit: topLevelClass[0] };
-    }
-
-    const isOwnedMethod = typeof node.classOwner === 'string' && node.classOwner.trim().length > 0;
-    const parsed = tsLang
-        ? (isOwnedMethod
-            ? parseTsMethodNode(codeText, tsDocPath, nodeName)
-            : parseTsModule(codeText, tsDocPath, nodeName))
-        : parseModule(codeText, relativePath, nodeName);
-
-    if (!parsed.valid) {
-        const label = tsLang ? 'TypeScript/JavaScript' : 'Python';
-        errors.push(`${relativePath}: ${label} syntax error: ${parsed.diagnostics.map(d => d.message).join('; ')}`);
-        return { valid: false, errors, warnings, unit: null };
-    }
-
-    const topLevel = parsed.units.filter(unit => unit.parentId === null);
-    if (topLevel.length !== 1 || topLevel[0].name !== nodeName) {
-        errors.push(`${relativePath}: code must contain exactly one definition named "${nodeName}" (found ${topLevel.length}: ${topLevel.map(u => u.name).join(', ') || 'none'})`);
-        return { valid: false, errors, warnings, unit: null };
-    }
-
-    const definition = topLevel[0];
-    if (definition.kind !== 'function' && !(isOwnedMethod && definition.kind === 'method')) {
-        errors.push(`${relativePath}: atomic unit "${nodeName}" must be a function, but is "${definition.kind}"`);
-    }
-
-    if (isOwnedMethod && !tsLang && definition.params) {
-        const isStatic = definition.decorators.some(d => d === 'staticmethod' || d.endsWith('.staticmethod'));
-        if (!isStatic && (definition.params.length === 0 || (definition.params[0].name !== 'self' && definition.params[0].name !== 'cls'))) {
-            errors.push(`${relativePath}: [METHOD_RECEIVER] Owned method "${nodeName}" must accept "self" or "cls" as its first parameter unless decorated with @staticmethod`);
-        }
-    }
-
-    if (definition.params) {
-        definition.params.forEach((param, idx) => {
-            if (!tsLang && isMethodReceiverParam(param.name, idx, definition.decorators, isOwnedMethod)) {
-                return;
-            }
-            if (!param.annotation || param.annotation.trim().length === 0) {
-                errors.push(`${relativePath}: [STRICT_TYPING] Parameter "${param.name}" in function "${nodeName}" is missing a type annotation`);
-            }
-        });
-    }
-
-    const tsMethodMods = isOwnedMethod && tsLang ? extractTsMethodModifiers(codeText, tsDocPath) : null;
-    const exemptReturnType = Boolean(
-        tsLang
-        && isOwnedMethod
-        && (nodeName === 'constructor' || tsMethodMods?.isConstructor || tsMethodMods?.accessor === 'set'),
-    );
-    if (!exemptReturnType && (!definition.returnAnnotation || definition.returnAnnotation.trim().length === 0)) {
-        errors.push(`${relativePath}: [STRICT_TYPING] Function "${nodeName}" is missing a return type annotation (-> ReturnType)`);
-    }
-
-    if (codeLines.length > 60) {
-        errors.push(`${relativePath}: [JPL-60] Function "${nodeName}" exceeds 60 total lines (${codeLines.length} lines > 60). Split or refactor into stubs and a flow.`);
-    }
-
-    const executableLines = codeLines.filter(line => {
-        const trimmed = line.trim();
-        if (!trimmed) return false;
-        return tsLang ? !trimmed.startsWith('//') : !trimmed.startsWith('#');
-    });
-    if (executableLines.length > 60) {
-        errors.push(`${relativePath}: [JPL-60] Function "${nodeName}" exceeds 60 executable lines (${executableLines.length} lines > 60). Split or refactor into stubs and a flow.`);
-    }
-
-    return {
-        valid: errors.length === 0,
-        errors,
-        warnings,
-        unit: definition,
-    };
-}
-
-function isSupportedLibraryFile(filePath: string, tsMode: boolean): boolean {
-    if (tsMode) {
-        return /\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(filePath);
-    }
-    return filePath.endsWith('.py');
+    return adapter.validateNodeAst(node, relativePath);
 }
 
 /** Read and index all library documents and files declared in `config.library`. */
@@ -425,7 +280,7 @@ export function readProjectLibrary(projectDir: string, config: SlateConfig): Lib
     const documents: Array<{ path: string; units: ParsedUnit[]; valid: boolean }> = [];
     const libraryFiles = new Set<string>();
     const libraryUnits = new Set<string>();
-    const tsMode = isTsLikeLanguage(config.language) !== null;
+    const adapter = getLanguageAdapter(tryNormalizeLanguage(config.language) ?? DEFAULT_NODE_LANGUAGE);
 
     function visit(relativePath: string): void {
         const fullPath = path.join(projectDir, relativePath);
@@ -435,17 +290,17 @@ export function readProjectLibrary(projectDir: string, config: SlateConfig): Lib
             for (const entry of fs.readdirSync(fullPath, { withFileTypes: true })) {
                 if (entry.name.startsWith('.') || entry.name === '__pycache__' || entry.name === 'node_modules') continue;
                 const childRel = `${relativePath.replace(/\/+$/, '')}/${entry.name}`;
-                if (entry.isDirectory() || (entry.isFile() && isSupportedLibraryFile(entry.name, tsMode))) {
+                if (entry.isDirectory() || (entry.isFile() && adapter.isSupportedSourceFile(entry.name))) {
                     visit(childRel);
                 }
             }
             return;
         }
-        if (!isSupportedLibraryFile(relativePath, tsMode)) return;
+        if (!adapter.isSupportedSourceFile(relativePath)) return;
         const normalizedRel = path.normalize(relativePath).replace(/\\/g, '/');
         libraryFiles.add(normalizedRel);
         const text = fs.readFileSync(fullPath, 'utf8');
-        const parsed = tsMode ? parseTsModule(text, relativePath) : parseModule(text, relativePath);
+        const parsed = adapter.parseModule(text, relativePath);
         documents.push({
             path: normalizedRel,
             units: parsed.units,
@@ -474,12 +329,6 @@ function listJsonFiles(dir: string): string[] {
 
 const SKIP_PARITY_DIRS = new Set(['tests', 'test', 'vendor', '__pycache__', '.venv', 'venv', 'env', 'node_modules', '.git', 'slate', '.slate']);
 
-function isParityTestFilename(name: string): boolean {
-    return name.startsWith('test_')
-        || name.endsWith('_test.py')
-        || /\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(name);
-}
-
 /**
  * Scan configured `srcRoots` (not the whole repo) to ensure 100% of defined functions
  * originate from and map to a documented `slate/nodes/`, `slate/flows/`, or `slate.json` library unit.
@@ -493,7 +342,7 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
 
     const config = parseConfig(fs.readFileSync(configPath, 'utf8'));
     const resolvedCi = resolveCiConfig(config, options?.srcRoots ? { srcRoots: options.srcRoots } : undefined);
-    const tsMode = isTsLikeLanguage(config.language) !== null;
+    const projectAdapter = getLanguageAdapter(tryNormalizeLanguage(config.language) ?? DEFAULT_NODE_LANGUAGE);
     const nodesDir = path.join(projectDir, 'slate', 'nodes');
     const flowsDir = path.join(projectDir, 'slate', 'flows');
     const documentedUnits = new Set<string>();
@@ -549,7 +398,7 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
         const stat = fs.statSync(dir);
         if (stat.isFile()) {
             const normalizedRel = path.normalize(relativeTo).replace(/\\/g, '/');
-            if (!isParityTestFilename(path.basename(normalizedRel))
+            if (!projectAdapter.isTestFile(path.basename(normalizedRel), false)
                 && !libraryFiles.has(normalizedRel)
                 && !seenFiles.has(normalizedRel)) {
                 seenFiles.add(normalizedRel);
@@ -563,8 +412,8 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
             if (entry.isDirectory()) {
                 if (SKIP_PARITY_DIRS.has(entry.name)) continue;
                 collectSourceFiles(path.join(dir, entry.name), entryRel);
-            } else if (entry.isFile() && isSupportedLibraryFile(entry.name, tsMode)) {
-                if (isParityTestFilename(entry.name)) continue;
+            } else if (entry.isFile() && projectAdapter.isSupportedSourceFile(entry.name)) {
+                if (projectAdapter.isTestFile(entry.name, false)) continue;
                 if (libraryFiles.has(normalizedRel)) continue;
                 if (!seenFiles.has(normalizedRel)) {
                     seenFiles.add(normalizedRel);
@@ -584,7 +433,7 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
     for (const relativePath of scannedFiles.sort()) {
         const fullPath = path.resolve(projectDir, relativePath);
         const content = fs.readFileSync(fullPath, 'utf8');
-        const parsed = tsMode ? parseTsModule(content, relativePath) : parseModule(content, relativePath);
+        const parsed = projectAdapter.parseModule(content, relativePath);
         if (!parsed.valid) continue;
 
         for (const unit of parsed.units) {
@@ -595,12 +444,12 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
                     );
                 }
             } else if (unit.parentId === null && unit.kind === 'class') {
-                const isTsTypeDecl = Boolean(unit.signature?.startsWith('interface ') || unit.signature?.startsWith('type '));
+                const isTypeDecl = Boolean(unit.signature?.startsWith('interface ') || unit.signature?.startsWith('type '));
                 if (!documentedUnits.has(unit.name)) {
                     errors.push(
-                        `[ROGUE_CLASS] Undocumented ${isTsTypeDecl ? 'type' : 'class'} "${unit.name}" found at ${relativePath}:${unit.ranges.name.start.line + 1}. Every defined ${isTsTypeDecl ? 'type/interface' : 'class'} must originate from and map to a documented slate/nodes/ unit.`,
+                        `[ROGUE_CLASS] Undocumented ${isTypeDecl ? 'type' : 'class'} "${unit.name}" found at ${relativePath}:${unit.ranges.name.start.line + 1}. Every defined ${isTypeDecl ? 'type/interface' : 'class'} must originate from and map to a documented slate/nodes/ unit.`,
                     );
-                } else if (!isTsTypeDecl) {
+                } else if (!isTypeDecl) {
                     const frameMethods = classFrameMethods.get(unit.name);
                     if (frameMethods && !libraryUnits.has(unit.name)) {
                         for (const member of parsed.units) {
@@ -641,6 +490,7 @@ export function checkProjectDrift(projectDir: string, options?: { allowLibraryIn
         return { valid: true, errors: [], warnings: [], filesChecked, skippedLibraryFiles };
     }
 
+    const projectAdapter = getLanguageAdapter(tryNormalizeLanguage(config.language) ?? DEFAULT_NODE_LANGUAGE);
     const { allowLibraryInOutDir } = resolveCiConfig(config, options);
     const outDirRel = (config.compile.outDir ?? 'src').replace(/\\/g, '/').replace(/\/+$/, '');
     const outDir = path.resolve(projectDir, outDirRel);
@@ -670,10 +520,7 @@ export function checkProjectDrift(projectDir: string, options?: { allowLibraryIn
         }
     }
 
-    const tsMode = isTsLikeLanguage(config.language);
-    const result = tsMode
-        ? compileProjectForLanguage(nodes, config, flows, library)
-        : compilePython(nodes, config, flows, library);
+    const result = compileProjectForLanguage(nodes, config, flows, library);
 
     for (const diag of result.diagnostics) {
         if (diag.severity === 'error') {
@@ -703,7 +550,7 @@ export function checkProjectDrift(projectDir: string, options?: { allowLibraryIn
         const cleanOutPrefix = outDirRel.replace(/^\.\//, '');
         const diskFiles = fs.readdirSync(outDir, { recursive: true })
             .map(String)
-            .filter(name => (tsMode ? /\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(name) : name.endsWith('.py')))
+            .filter(name => projectAdapter.isSupportedSourceFile(name))
             .map(name => name.replace(/\\/g, '/'));
 
         for (const diskRel of diskFiles) {
@@ -738,7 +585,7 @@ function escapeRegExp(text: string): string {
     return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function collectTestFilesUnderRoots(projectDir: string, testRoots: readonly string[], tsMode: boolean): string[] {
+function collectTestFilesUnderRoots(projectDir: string, testRoots: readonly string[], adapter: LanguageAdapter): string[] {
     const files: string[] = [];
     const seen = new Set<string>();
 
@@ -747,10 +594,7 @@ function collectTestFilesUnderRoots(projectDir: string, testRoots: readonly stri
         const stat = fs.statSync(fullPath);
         if (stat.isFile()) {
             const base = path.basename(relPath);
-            const isTest = tsMode
-                ? /\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(base)
-                : (base.endsWith('.py') && base !== '__init__.py' && base !== 'conftest.py');
-            if (isTest && !seen.has(relPath)) {
+            if (adapter.isTestFile(base, true) && !seen.has(relPath)) {
                 seen.add(relPath);
                 files.push(relPath);
             }
@@ -767,113 +611,6 @@ function collectTestFilesUnderRoots(projectDir: string, testRoots: readonly stri
         visit(path.resolve(projectDir, rootRel), rootRel);
     }
     return files.sort();
-}
-
-function extractTestBodyText(content: string, relativePath: string, tsMode: boolean): { hasExecutableTests: boolean; text: string } {
-    if (tsMode) {
-        const stripped = content
-            .replace(/\/\*[\s\S]*?\*\//g, '')
-            .replace(/\/\/.*$/gm, '');
-        const hasTests = /\b(?:test|it)\s*\(/.test(stripped);
-        return { hasExecutableTests: hasTests, text: stripped };
-    }
-    const parsed = parseModule(content, relativePath);
-    if (parsed.valid) {
-        const lines = content.replace(/\r\n?/g, '\n').split('\n');
-        const classesWithInit = new Set<string>();
-        for (const unit of parsed.units) {
-            if (unit.kind === 'method' && unit.name === '__init__' && unit.parentId !== null) {
-                classesWithInit.add(unit.parentId);
-            }
-        }
-        const collectableClassIds = new Set<string>();
-        for (const unit of parsed.units) {
-            if (
-                unit.kind === 'class'
-                && unit.parentId === null
-                && unit.name.startsWith('Test')
-                && !classesWithInit.has(unit.id)
-            ) {
-                collectableClassIds.add(unit.id);
-            }
-        }
-        const testChunks: string[] = [];
-        for (const unit of parsed.units) {
-            const isTopTestFn = unit.kind === 'function' && unit.parentId === null && unit.name.startsWith('test_');
-            const isCollectableTestMethod = unit.kind === 'method'
-                && unit.parentId !== null
-                && unit.name.startsWith('test_')
-                && collectableClassIds.has(unit.parentId);
-            if (isTopTestFn || isCollectableTestMethod) {
-                const start = Math.max(0, unit.ranges.declaration.start.line);
-                const end = Math.min(lines.length - 1, unit.ranges.declaration.end.line);
-                testChunks.push(lines.slice(start, end + 1).join('\n'));
-            }
-        }
-        return { hasExecutableTests: testChunks.length > 0, text: testChunks.join('\n') };
-    }
-    const hasPyTests = /^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]*\s*\(/m.test(content);
-    return { hasExecutableTests: hasPyTests, text: content };
-}
-
-const CI_CASE_METADATA_KEYS = new Set([
-    'name',
-    'id',
-    'description',
-    'error',
-    'expectedError',
-    'expected',
-    'return',
-    'output',
-    'approx',
-    'init',
-]);
-
-function hasExecutableCodeContent(raw: string, tsMode: boolean): boolean {
-    if (tsMode) {
-        const stripped = raw
-            .replace(/\/\*[\s\S]*?\*\//g, '')
-            .replace(/\/\/.*$/gm, '');
-        return stripped.trim().length > 0;
-    }
-    const lines = raw.replace(/\r\n?/g, '\n').split('\n');
-    return lines.some(line => {
-        const trimmed = line.trim();
-        return trimmed.length > 0 && !trimmed.startsWith('#') && trimmed !== 'pass' && trimmed !== '...';
-    });
-}
-
-function hasUsableStructuredCase(cases: unknown, tsMode: boolean): boolean {
-    if (!Array.isArray(cases) || cases.length === 0) return false;
-    return cases.some(c => {
-        if (!c || typeof c !== 'object') {
-            const raw = String(c);
-            if (/[\r\n]/.test(raw)) return false;
-            return hasExecutableCodeContent(raw, tsMode);
-        }
-        if (Array.isArray(c)) return false;
-        const rec = c as Record<string, unknown>;
-        if (typeof rec.code === 'string') {
-            return hasExecutableCodeContent(rec.code, tsMode);
-        }
-        const inputs = rec.inputs ?? rec.input ?? rec.args ?? rec.params;
-        const hasInlineParams = Object.keys(rec).some(k => !CI_CASE_METADATA_KEYS.has(k));
-        if (tsMode) {
-            return inputs !== undefined || hasInlineParams;
-        }
-        return (inputs !== null && typeof inputs === 'object') || hasInlineParams;
-    });
-}
-
-function hasExecutableNodeCheck(node: SlateNode, tsMode: boolean): boolean {
-    if (!Array.isArray(node.check) || node.check.length === 0) return false;
-    const checkText = node.check.join('\n');
-    if (checkText.trim().length === 0) return false;
-    if (!tsMode) {
-        const parsed = parseModule(checkText, '<node.check>');
-        if (!parsed.valid) return false;
-    }
-    return extractTestBodyText(checkText, '<node.check>', tsMode).hasExecutableTests;
 }
 
 /**
@@ -901,7 +638,7 @@ export function checkProjectTests(
 
     const config = parseConfig(fs.readFileSync(configPath, 'utf8'));
     const resolvedCi = resolveCiConfig(config, options);
-    const tsMode = isTsLikeLanguage(config.language) !== null;
+    const projectAdapter = getLanguageAdapter(tryNormalizeLanguage(config.language) ?? DEFAULT_NODE_LANGUAGE);
 
     const nodesById = new Map<string, SlateNode>();
     const atomicNodes: Array<{ nodeId: string; node: SlateNode; ownerClassName?: string }> = [];
@@ -934,10 +671,10 @@ export function checkProjectTests(
         }
     }
 
-    const testFilesScanned = collectTestFilesUnderRoots(projectDir, resolvedCi.testRoots, tsMode);
+    const testFilesScanned = collectTestFilesUnderRoots(projectDir, resolvedCi.testRoots, projectAdapter);
     const parsedTests = testFilesScanned.map(relPath => {
         const content = fs.readFileSync(path.resolve(projectDir, relPath), 'utf8');
-        const extracted = extractTestBodyText(content, relPath, tsMode);
+        const extracted = projectAdapter.extractTestBodyText(content, relPath);
         return { relPath, ...extracted };
     });
 
@@ -951,17 +688,16 @@ export function checkProjectTests(
         }
         let mappedAny = false;
         for (const { nodeId, node, ownerClassName } of atomicNodes) {
+            const nodeAdapter = getLanguageAdapter(tryNormalizeLanguage(node.language ?? config.language) ?? DEFAULT_NODE_LANGUAGE);
             const namePattern = new RegExp(`\\b${escapeRegExp(node.name)}\\b`);
-            const isCtor = node.name === '__init__' || node.name === 'constructor';
             const initMatch = Boolean(
                 ownerClassName
-                && isCtor
-                && new RegExp(`\\b(?:new\\s+)?${escapeRegExp(ownerClassName)}(?:\\s*<[^>]*>)?\\s*\\(`).test(testEntry.text),
+                && nodeAdapter.matchesConstructorInvocation(ownerClassName, node.name, testEntry.text),
             );
             const methodOnClassMatch = Boolean(
                 ownerClassName
                 && new RegExp(`\\b${escapeRegExp(ownerClassName)}\\b`).test(testEntry.text)
-                && (isCtor || namePattern.test(testEntry.text)),
+                && (node.name === nodeAdapter.constructorLeafName || namePattern.test(testEntry.text)),
             );
             if (namePattern.test(testEntry.text) || initMatch || methodOnClassMatch) {
                 coveredByExternalTests.add(nodeId);
@@ -995,9 +731,9 @@ export function checkProjectTests(
     const warnings: string[] = [];
 
     for (const { nodeId, node } of atomicNodes) {
-        const nodeTsMode = node.language ? isTsLikeLanguage(node.language) !== null : tsMode;
-        const hasCases = hasUsableStructuredCase(node.cases, nodeTsMode);
-        const hasCheck = hasExecutableNodeCheck(node, nodeTsMode);
+        const nodeAdapter = getLanguageAdapter(tryNormalizeLanguage(node.language ?? config.language) ?? DEFAULT_NODE_LANGUAGE);
+        const hasCases = nodeAdapter.hasUsableStructuredCase(node.cases);
+        const hasCheck = nodeAdapter.hasExecutableNodeCheck(node);
         const hasExternal = coveredByExternalTests.has(nodeId);
         if (hasCases || hasCheck || hasExternal) {
             coveredNodes.push(nodeId);
