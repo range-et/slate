@@ -40,7 +40,7 @@ import { checkNodeCode, codeLines, codeText, CONFIG_PATH, LAYOUT_PATH, nodeFromS
 import { SlateFolderHost } from './slate_folder_host';
 import { collectExpandedDependencies, runNodeVerification, runRevisionLoop, isVerificationStale, resolvePythonPath } from './verification_runner';
 import { buildUsageIndex } from './usage_index';
-import { analyzeProjectGraph, computeClassCohesion } from './graph_analytics';
+import { analyzeProjectGraph, computeClassCohesion, computeGraphDigest } from './graph_analytics';
 import { runFlow } from './flow_runner';
 import { runNodeGuardrails } from './guardrails_runner';
 
@@ -361,7 +361,7 @@ export class HarnessPanel implements vscode.Disposable {
             }
 
             const usages = buildUsageIndex(index.documents, index.flows, folder.layout.refs);
-            const graphDigest = `${index.documents.map(d => `${d.path}:${d.sourceHash}:${(d.uses ?? []).join(',')}`).join('|')}#${index.flows.map(f => `${f.id}:${f.flow?.instances.length ?? 0}`).join('|')}`;
+            const graphDigest = computeGraphDigest(index.documents, index.flows);
             const graphAnalytics = folder.indexCache.getOrComputeAnalytics(
                 graphDigest,
                 () => analyzeProjectGraph(

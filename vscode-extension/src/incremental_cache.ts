@@ -11,6 +11,21 @@ export const CACHE_SCHEMA_VERSION = 1;
 export const CACHE_DIR_RELATIVE = '.slate/cache';
 export const CACHE_INDEX_FILENAME = 'index-v1.json';
 
+function getPrivateCacheBaseDir(): string {
+    if (process.platform === 'win32') {
+        return path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'slate', 'workspace-cache');
+    }
+    if (process.env.XDG_CACHE_HOME && process.env.XDG_CACHE_HOME.trim()) {
+        return path.join(path.resolve(process.env.XDG_CACHE_HOME), 'slate', 'workspace-cache');
+    }
+    const home = os.homedir();
+    if (home) {
+        return path.join(home, '.cache', 'slate', 'workspace-cache');
+    }
+    const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+    return path.join(os.tmpdir(), `slate-workspace-cache-${uid}`);
+}
+
 /**
  * Resolve a user-private cache root outside the cloned repository so untrusted workspace
  * files (e.g. a committed `.slate/cache/`) can never poison production indexing or CI (#77).
@@ -25,7 +40,7 @@ export function getUserCacheStorageDir(workspaceRoot: string, namespace: 'ci' | 
     }
     const hash = createHash('sha256').update(realRoot, 'utf8').digest('hex').slice(0, 24);
     const leaf = namespace === 'ci' ? hash : `${hash}-${namespace}`;
-    return path.join(os.tmpdir(), 'slate-workspace-cache', leaf);
+    return path.join(getPrivateCacheBaseDir(), leaf);
 }
 
 export interface DiskCacheOptions {
@@ -256,29 +271,42 @@ export class IncrementalWorkspaceCache {
         return report;
     }
 
+    private isOwnedPrivateStat(stat: fs.Stats, expectedModeMask: number): boolean {
+        if (typeof process.getuid === 'function') {
+            if (stat.uid !== process.getuid()) return false;
+            if ((stat.mode & expectedModeMask) !== 0) return false;
+        }
+        return true;
+    }
+
     private resolveSafeCachePaths(
         workspaceRoot: string,
         options?: DiskCacheOptions & { createOverrideDir?: boolean },
     ): { cacheDir: string; indexPath: string } | null {
         if (options?.cacheDirOverride) {
             const overrideDir = path.resolve(options.cacheDirOverride);
-            const parentDir = path.dirname(overrideDir);
-            try {
-                if (fs.existsSync(parentDir) && fs.lstatSync(parentDir).isSymbolicLink()) return null;
-            } catch {
-                return null;
-            }
             let realCacheDir: string;
             if (fs.existsSync(overrideDir)) {
                 try {
-                    if (fs.lstatSync(overrideDir).isSymbolicLink()) return null;
+                    const dirStat = fs.lstatSync(overrideDir);
+                    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+                    if (!this.isOwnedPrivateStat(dirStat, 0o077)) return null;
                     realCacheDir = fs.realpathSync(overrideDir);
                 } catch {
                     return null;
                 }
             } else if (options.createOverrideDir) {
                 try {
-                    fs.mkdirSync(overrideDir, { recursive: true });
+                    fs.mkdirSync(overrideDir, { recursive: true, mode: 0o700 });
+                    const dirStat = fs.lstatSync(overrideDir);
+                    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+                    if (typeof process.getuid === 'function') {
+                        if (dirStat.uid !== process.getuid()) return null;
+                        if ((dirStat.mode & 0o077) !== 0) {
+                            fs.chmodSync(overrideDir, 0o700);
+                        }
+                        if ((fs.lstatSync(overrideDir).mode & 0o077) !== 0) return null;
+                    }
                     realCacheDir = fs.realpathSync(overrideDir);
                 } catch {
                     return null;
@@ -289,7 +317,9 @@ export class IncrementalWorkspaceCache {
             const indexPath = path.join(realCacheDir, CACHE_INDEX_FILENAME);
             if (fs.existsSync(indexPath)) {
                 try {
-                    if (fs.lstatSync(indexPath).isSymbolicLink()) return null;
+                    const fileStat = fs.lstatSync(indexPath);
+                    if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;
+                    if (!this.isOwnedPrivateStat(fileStat, 0o077)) return null;
                     const realIdx = fs.realpathSync(indexPath);
                     if (!isPathInsideBase(realCacheDir, realIdx, false)) return null;
                 } catch {
@@ -369,7 +399,7 @@ export class IncrementalWorkspaceCache {
     saveToDisk(workspaceRoot: string, options?: DiskCacheOptions): boolean {
         const paths = this.resolveSafeCachePaths(workspaceRoot, { ...options, createOverrideDir: true });
         if (!paths) return false;
-        fs.mkdirSync(paths.cacheDir, { recursive: true });
+        fs.mkdirSync(paths.cacheDir, { recursive: true, mode: 0o700 });
         const payload: SerializedCacheFile = {
             version: CACHE_SCHEMA_VERSION,
             entries: Object.fromEntries(
@@ -377,7 +407,14 @@ export class IncrementalWorkspaceCache {
             ),
         };
         const tmpPath = path.join(paths.cacheDir, `index-v1.tmp-${process.pid}-${Math.random().toString(16).slice(2)}.json`);
-        fs.writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, 'utf8');
+        fs.writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', mode: 0o600 });
+        if (typeof process.getuid === 'function') {
+            try {
+                fs.chmodSync(tmpPath, 0o600);
+            } catch {
+                // Best-effort permission tightening
+            }
+        }
         fs.renameSync(tmpPath, paths.indexPath);
         return true;
     }

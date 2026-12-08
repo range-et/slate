@@ -162,11 +162,18 @@ describe('Incremental Content-Hash Cache (#75)', () => {
     it('isolates verifyProjectCi disk cache outside untrusted workspace roots and validates nested astResult/document fields', async () => {
         const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-inc-userdir-'));
         const userCacheDir = getUserCacheStorageDir(tmpDir);
-        tempDirs.push(tmpDir, userCacheDir);
+        const hostCacheDir = getUserCacheStorageDir(tmpDir, 'host');
+        expect(hostCacheDir).not.toBe(userCacheDir);
+        tempDirs.push(tmpDir, userCacheDir, hostCacheDir);
 
         const resolvedUser = path.resolve(userCacheDir);
         const resolvedWork = path.resolve(tmpDir);
         expect(resolvedUser.startsWith(resolvedWork + path.sep)).toBe(false);
+        if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+            expect(resolvedUser.startsWith(path.resolve(process.env.LOCALAPPDATA))).toBe(true);
+        } else if (process.platform !== 'win32') {
+            expect(resolvedUser).not.toContain(`${path.sep}slate-workspace-cache${path.sep}`);
+        }
 
         await fs.mkdir(path.join(tmpDir, 'slate', 'nodes'), { recursive: true });
         await fs.mkdir(path.join(tmpDir, 'slate', 'flows'), { recursive: true });
@@ -216,5 +223,36 @@ describe('Incremental Content-Hash Cache (#75)', () => {
         const checkReload = new IncrementalWorkspaceCache();
         expect(checkReload.loadFromDisk(tmpDir, { cacheDirOverride: userCacheDir })).toBe(false);
         expect(checkReload.stats.corruptRecoveries).toBe(1);
+
+        if (process.platform !== 'win32') {
+            const privDir = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-inc-priv-'));
+            tempDirs.push(privDir);
+            await fs.chmod(privDir, 0o700);
+            const privCache = new IncrementalWorkspaceCache();
+            privCache.setNodeRecord({
+                nodeId: 'ok',
+                key: 'k-priv',
+                adapterVersion: 'v1:python',
+                configDigest: 'cfg',
+                contentHash: 'h',
+                directDeps: [],
+                directDependencySignature: 'sig',
+                signatureHash: 'sh',
+                astResult: { valid: true, errors: [], warnings: [] },
+            });
+            expect(privCache.saveToDisk(tmpDir, { cacheDirOverride: privDir })).toBe(true);
+            const privIdx = path.join(privDir, CACHE_INDEX_FILENAME);
+            const idxStat = await fs.stat(privIdx);
+            expect(idxStat.mode & 0o077).toBe(0);
+
+            await fs.chmod(privIdx, 0o644);
+            const rejectedFileCache = new IncrementalWorkspaceCache();
+            expect(rejectedFileCache.loadFromDisk(tmpDir, { cacheDirOverride: privDir })).toBe(false);
+            await fs.chmod(privIdx, 0o600);
+
+            await fs.chmod(privDir, 0o777);
+            expect(rejectedFileCache.loadFromDisk(tmpDir, { cacheDirOverride: privDir })).toBe(false);
+            await fs.chmod(privDir, 0o700);
+        }
     });
 });

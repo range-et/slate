@@ -12,13 +12,17 @@ import { nodeIdForPath } from './slate_model';
 
 /** Cap above which O(N^2) all-pairs impact sets & percolation curves are skipped automatically (#77 Security P1). */
 export const DEFAULT_GRAPH_QUADRATIC_NODE_LIMIT = 1500;
+/** Edge cap above which O(V*E) all-pairs traversal & percolation are skipped automatically (#77 Security P2). */
+export const DEFAULT_GRAPH_QUADRATIC_EDGE_LIMIT = 20_000;
 
 export interface AnalyzeGraphOptions {
     /** Maximum node count for precomputing O(N^2) all-pairs `impactedUnits` & `percolationCurve` (default 1500). */
     maxNodesForFullImpact?: number;
-    /** Explicit toggle for `percolationCurve` calculation (defaults to `nodeCount <= maxNodesForFullImpact`). */
+    /** Maximum edge count for precomputing O(V*E) all-pairs `impactedUnits` & `percolationCurve` (default 20000). */
+    maxEdgesForFullImpact?: number;
+    /** Explicit toggle for `percolationCurve` calculation (defaults to `withinLimit`). */
     includePercolation?: boolean;
-    /** Explicit toggle for precomputing all-pairs `impactedUnits` (defaults to `nodeCount <= maxNodesForFullImpact`). */
+    /** Explicit toggle for precomputing all-pairs `impactedUnits` arrays (defaults to `withinLimit`; `blastRadius` stays exact when within limits). */
     includeImpactSets?: boolean;
 }
 
@@ -39,6 +43,8 @@ export interface UnitNodeReport extends UnitAnalytics {
     impactedUnits: string[];
     flowCallers: string[];
     impactedFlows: string[];
+    /** True when exact transitive blast-radius traversal was skipped due to graph size/edge limits. */
+    blastRadiusApproximate?: boolean;
 }
 
 export interface CycleGroup {
@@ -156,41 +162,53 @@ function findStronglyConnectedCycles(
     const stack: string[] = [];
     const sccs: string[][] = [];
 
-    const strongConnect = (v: string) => {
-        indices.set(v, index);
-        lowlink.set(v, index);
+    type DfsFrame = { v: string; neighbors: readonly string[]; nextIdx: number };
+
+    for (const start of [...nodes].sort((a, b) => a.localeCompare(b))) {
+        if (indices.has(start)) continue;
+        indices.set(start, index);
+        lowlink.set(start, index);
         index++;
-        stack.push(v);
-        onStack.add(v);
+        stack.push(start);
+        onStack.add(start);
+        const dfs: DfsFrame[] = [{ v: start, neighbors: adjacency.get(start) ?? [], nextIdx: 0 }];
 
-        const neighbors = adjacency.get(v) ?? [];
-        for (const w of neighbors) {
-            if (!indices.has(w)) {
-                strongConnect(w);
-                lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
-            } else if (onStack.has(w)) {
-                lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
+        while (dfs.length > 0) {
+            const frame = dfs[dfs.length - 1];
+            if (frame.nextIdx < frame.neighbors.length) {
+                const w = frame.neighbors[frame.nextIdx++];
+                if (!indices.has(w)) {
+                    indices.set(w, index);
+                    lowlink.set(w, index);
+                    index++;
+                    stack.push(w);
+                    onStack.add(w);
+                    dfs.push({ v: w, neighbors: adjacency.get(w) ?? [], nextIdx: 0 });
+                } else if (onStack.has(w)) {
+                    lowlink.set(frame.v, Math.min(lowlink.get(frame.v)!, indices.get(w)!));
+                }
+            } else {
+                dfs.pop();
+                if (dfs.length > 0) {
+                    const parent = dfs[dfs.length - 1];
+                    lowlink.set(parent.v, Math.min(lowlink.get(parent.v)!, lowlink.get(frame.v)!));
+                }
+                if (lowlink.get(frame.v) === indices.get(frame.v)) {
+                    const component: string[] = [];
+                    while (stack.length > 0) {
+                        const w = stack.pop()!;
+                        onStack.delete(w);
+                        component.push(w);
+                        if (w === frame.v) break;
+                    }
+                    const hasSelfLoop = component.length === 1 && (adjacency.get(frame.v) ?? []).includes(frame.v);
+                    if (component.length > 1 || hasSelfLoop) {
+                        component.sort((a, b) => a.localeCompare(b));
+                        sccs.push(component);
+                    }
+                }
             }
         }
-
-        if (lowlink.get(v) === indices.get(v)) {
-            const component: string[] = [];
-            while (stack.length > 0) {
-                const w = stack.pop()!;
-                onStack.delete(w);
-                component.push(w);
-                if (w === v) break;
-            }
-            const hasSelfLoop = component.length === 1 && (adjacency.get(v) ?? []).includes(v);
-            if (component.length > 1 || hasSelfLoop) {
-                component.sort((a, b) => a.localeCompare(b));
-                sccs.push(component);
-            }
-        }
-    };
-
-    for (const node of [...nodes].sort((a, b) => a.localeCompare(b))) {
-        if (!indices.has(node)) strongConnect(node);
     }
 
     sccs.sort((a, b) => a[0].localeCompare(b[0]) || a.length - b.length);
@@ -215,8 +233,8 @@ function largestUndirectedComponentShare(
         let size = 0;
         const queue = [start];
         visited.add(start);
-        while (queue.length > 0) {
-            const cur = queue.shift()!;
+        for (let head = 0; head < queue.length; head++) {
+            const cur = queue[head];
             size++;
             for (const next of undirectedAdj.get(cur) ?? []) {
                 if (activeNodes.has(next) && !visited.has(next)) {
@@ -246,8 +264,8 @@ function expandFlowAncestors(
     const visited = new Set<string>();
     const queue = [...directFlows];
     for (const f of queue) visited.add(f);
-    while (queue.length > 0) {
-        const cur = queue.shift()!;
+    for (let head = 0; head < queue.length; head++) {
+        const cur = queue[head];
         const parents = flowToParents instanceof Map
             ? flowToParents.get(cur)
             : (flowToParents as Record<string, readonly string[]>)[cur];
@@ -442,20 +460,21 @@ export function analyzeProjectGraph(
     );
 
     const maxNodesForFullImpact = options?.maxNodesForFullImpact ?? DEFAULT_GRAPH_QUADRATIC_NODE_LIMIT;
-    const withinLimit = allNodeIds.length <= maxNodesForFullImpact;
-    const computeAllImpact = options?.includeImpactSets ?? withinLimit;
-    const computePercolation = options?.includePercolation ?? withinLimit;
+    const maxEdgesForFullImpact = options?.maxEdgesForFullImpact ?? DEFAULT_GRAPH_QUADRATIC_EDGE_LIMIT;
+    const withinLimit = allNodeIds.length <= maxNodesForFullImpact && edges.length <= maxEdgesForFullImpact;
+    const retainImpactSets = withinLimit && (options?.includeImpactSets ?? true);
+    const computePercolation = withinLimit && (options?.includePercolation ?? true);
 
     const impactedByNode = new Map<string, string[]>();
     const impactedFlowsByNode = new Map<string, string[]>();
     const blastRadiusByNode = new Map<string, number>();
 
-    if (computeAllImpact) {
+    if (withinLimit) {
         for (const startId of allNodeIds) {
             const visited = new Set<string>([startId]);
             const queue = [startId];
-            while (queue.length > 0) {
-                const cur = queue.shift()!;
+            for (let head = 0; head < queue.length; head++) {
+                const cur = queue[head];
                 for (const dependent of impactIncoming.get(cur) ?? []) {
                     if (!visited.has(dependent)) {
                         visited.add(dependent);
@@ -464,18 +483,21 @@ export function analyzeProjectGraph(
                 }
             }
             visited.delete(startId);
-            const impactedUnits = [...visited].sort((a, b) => a.localeCompare(b));
-            impactedByNode.set(startId, impactedUnits);
-            const directFlows = flowCallersByUnit.get(startId) ?? [];
-            const unitAndCallerFlows = new Set<string>(directFlows);
-            for (const unitId of impactedUnits) {
+            const unitAndCallerFlows = new Set<string>(flowCallersByUnit.get(startId) ?? []);
+            for (const unitId of visited) {
                 for (const fc of flowCallersByUnit.get(unitId) ?? []) {
                     unitAndCallerFlows.add(fc);
                 }
             }
             const totalFlows = expandFlowAncestors(unitAndCallerFlows, flowToParents);
-            impactedFlowsByNode.set(startId, totalFlows);
-            blastRadiusByNode.set(startId, impactedUnits.length + totalFlows.length);
+            if (retainImpactSets) {
+                impactedByNode.set(startId, [...visited].sort((a, b) => a.localeCompare(b)));
+                impactedFlowsByNode.set(startId, totalFlows);
+            } else {
+                impactedByNode.set(startId, []);
+                impactedFlowsByNode.set(startId, []);
+            }
+            blastRadiusByNode.set(startId, visited.size + totalFlows.length);
         }
     } else {
         for (const id of allNodeIds) {
@@ -513,6 +535,7 @@ export function analyzeProjectGraph(
             fanIn,
             fanOut,
             blastRadius,
+            ...(withinLimit ? {} : { blastRadiusApproximate: true }),
             visibility,
             inCycle: cycleMemberIds.has(id),
             cycleIds: cycleIdsByNode.get(id) ?? [],
@@ -589,8 +612,8 @@ function collectSeedReverseReachable(
 
     const visited = new Set<string>(seedIds);
     const queue = [...seedIds];
-    while (queue.length > 0) {
-        const cur = queue.shift()!;
+    for (let head = 0; head < queue.length; head++) {
+        const cur = queue[head];
         const entry = report.nodes[cur];
         if (!entry) continue;
         for (const inc of entry.incoming) {
@@ -910,4 +933,38 @@ export function computeClassCohesion(
         };
     }
     return result;
+}
+
+/**
+ * Deterministic browser-safe digest covering all graph-relevant document dependencies and
+ * flow instance/region call targets (#77 PR review P1).
+ */
+export function computeGraphDigest(
+    documents: readonly HarnessDocument[],
+    flows: readonly HarnessFlow[] = [],
+): string {
+    const docKeys = [...documents]
+        .sort((a, b) => a.path.localeCompare(b.path))
+        .map(d => {
+            const uses = [...(d.uses ?? [])].sort((a, b) => a.localeCompare(b)).join(',');
+            const bases = [...(d.classMeta?.bases ?? [])].sort((a, b) => a.localeCompare(b)).join(',');
+            return `${d.path}:${d.sourceHash}:${d.nodeKind ?? ''}:${d.classOwner ?? ''}:${uses}:${bases}`;
+        });
+    const flowKeys = [...flows]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map(f => {
+            if (!f.flow) return `${f.id}:err:${f.problem ?? ''}`;
+            const instances = [...f.flow.instances]
+                .sort((a, b) => a.id.localeCompare(b.id))
+                .map(i => `${i.id}:${i.kind ?? ''}:${i.node}`)
+                .join(',');
+            const regions = [...(f.flow.regions ?? [])]
+                .sort((a, b) => a.id.localeCompare(b.id))
+                .map(r => (r.kind === 'branch'
+                    ? `${r.id}:branch:${r.thenFlow ?? ''}:${r.elseFlow ?? ''}`
+                    : `${r.id}:${r.kind}:${r.bodyFlow ?? ''}`))
+                .join(',');
+            return `${f.id}:${instances}#${regions}`;
+        });
+    return `${docKeys.join('|')}||${flowKeys.join('|')}`;
 }

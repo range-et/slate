@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
     analyzeProjectGraph,
+    computeGraphDigest,
     queryBlastRadius,
     rankHotspots,
 } from '../vscode-extension/src/graph_analytics';
@@ -286,5 +287,74 @@ describe('Core Graph Analytics & MCP Tools (#71)', () => {
         const methodBlast = queryBlastRadius(boundedReport, 'models/Widget/compute')!;
         expect(methodBlast.transitiveImpactedUnits).toEqual(['api/use_widget', 'models/Widget']);
         expect(methodBlast.impactedFlows).toEqual(['flow:branch_flow', 'flow:leaf_region_flow', 'flow:root_pipeline']);
+    });
+
+    it('enforces edge limits, keeps exact transitive blastRadius when includeImpactSets=false, runs iterative Tarjan on deep chains, and updates computeGraphDigest on flow edits', () => {
+        // 1. includeImpactSets: false still computes exact transitive blastRadius counts (A -> B -> C gives blastRadius=2 on C)
+        const chainDocs = [
+            makeDoc('a', { uses: ['b'] }),
+            makeDoc('b', { uses: ['c'] }),
+            makeDoc('c'),
+        ];
+        const noSetReport = analyzeProjectGraph(
+            { documents: chainDocs },
+            { includeImpactSets: false, includePercolation: false },
+        );
+        expect(noSetReport.truncatedQuadratic).toBeUndefined();
+        expect(noSetReport.nodes.c.impactedUnits).toEqual([]);
+        expect(noSetReport.nodes.c.blastRadius).toBe(2);
+        expect(noSetReport.nodes.c.blastRadiusApproximate).toBeUndefined();
+
+        // 2. Dense edge cap triggers truncation + blastRadiusApproximate even with small node count
+        const denseDocs = [
+            makeDoc('n1', { uses: ['n2', 'n3', 'n4'] }),
+            makeDoc('n2', { uses: ['n3', 'n4'] }),
+            makeDoc('n3', { uses: ['n4'] }),
+            makeDoc('n4'),
+        ];
+        const edgeCapped = analyzeProjectGraph(
+            { documents: denseDocs },
+            { maxNodesForFullImpact: 100, maxEdgesForFullImpact: 4 },
+        );
+        expect(edgeCapped.truncatedQuadratic).toBe(true);
+        expect(edgeCapped.percolationCurve).toEqual([]);
+        expect(edgeCapped.nodes.n4.blastRadiusApproximate).toBe(true);
+        expect(queryBlastRadius(edgeCapped, 'n4')?.transitiveImpactedUnits).toEqual(['n1', 'n2', 'n3']);
+
+        // 3. Iterative Tarjan handles 15,000-node chain without call stack overflow
+        const deepCount = 15_000;
+        const deepDocs: HarnessDocument[] = [];
+        for (let i = 0; i < deepCount; i++) {
+            const next = i + 1 < deepCount ? [`u_${i + 1}`] : ['u_14998'];
+            deepDocs.push(makeDoc(`u_${i}`, { uses: next }));
+        }
+        const deepReport = analyzeProjectGraph({ documents: deepDocs });
+        expect(deepReport.truncatedQuadratic).toBe(true);
+        expect(deepReport.unitCycles).toHaveLength(1);
+        expect(deepReport.unitCycles[0].members).toEqual(['u_14998', 'u_14999']);
+
+        // 4. computeGraphDigest changes when flow instance target or region target changes without changing counts
+        const f1: HarnessFlow = {
+            id: 'main',
+            flow: {
+                name: 'main',
+                inputs: [],
+                outputs: [],
+                extra: {},
+                instances: [{ id: 'i1', node: 'a' }],
+                wires: [],
+                regions: [{ kind: 'branch', id: 'r1', thenFlow: 'f_a' }],
+            },
+        };
+        const f2InstChanged: HarnessFlow = {
+            ...f1,
+            flow: { ...f1.flow!, instances: [{ id: 'i1', node: 'b' }] },
+        };
+        const f3RegionChanged: HarnessFlow = {
+            ...f1,
+            flow: { ...f1.flow!, regions: [{ kind: 'branch', id: 'r1', thenFlow: 'f_b' }] },
+        };
+        expect(computeGraphDigest(chainDocs, [f1])).not.toBe(computeGraphDigest(chainDocs, [f2InstChanged]));
+        expect(computeGraphDigest(chainDocs, [f1])).not.toBe(computeGraphDigest(chainDocs, [f3RegionChanged]));
     });
 });
