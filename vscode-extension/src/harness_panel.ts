@@ -40,6 +40,7 @@ import { checkNodeCode, codeLines, codeText, CONFIG_PATH, LAYOUT_PATH, nodeFromS
 import { SlateFolderHost } from './slate_folder_host';
 import { collectExpandedDependencies, runNodeVerification, runRevisionLoop, isVerificationStale, resolvePythonPath } from './verification_runner';
 import { buildUsageIndex } from './usage_index';
+import { analyzeProjectGraph, computeClassCohesion } from './graph_analytics';
 import { runFlow } from './flow_runner';
 import { runNodeGuardrails } from './guardrails_runner';
 
@@ -358,6 +359,8 @@ export class HarnessPanel implements vscode.Disposable {
             }
 
             const usages = buildUsageIndex(index.documents, index.flows, folder.layout.refs);
+            const graphAnalytics = analyzeProjectGraph({ documents: index.documents, flows: index.flows });
+            const classCohesion = computeClassCohesion(index.documents);
 
             this.snapshot = {
                 revision: ++this.revision,
@@ -366,11 +369,23 @@ export class HarnessPanel implements vscode.Disposable {
                     const nodeId = nodeIdForPath(document.path);
                     const v = nodeId ? (verifications[nodeId] ?? document.verification) : document.verification;
                     const u = nodeId ? usages[nodeId] : undefined;
+                    const analytics = nodeId ? graphAnalytics.nodes[nodeId] : undefined;
+                    const cohesion = nodeId ? classCohesion[nodeId] : undefined;
                     return {
                         ...document,
                         source: index.sources.get(document.path),
                         verification: v,
                         usage: u,
+                        ...(analytics ? { analytics: {
+                            nodeId: analytics.nodeId,
+                            fanIn: analytics.fanIn,
+                            fanOut: analytics.fanOut,
+                            blastRadius: analytics.blastRadius,
+                            visibility: analytics.visibility,
+                            inCycle: analytics.inCycle,
+                            cycleIds: analytics.cycleIds,
+                        } } : {}),
+                        ...(cohesion ? { classCohesion: cohesion } : {}),
                     };
                 }),
                 notes: folder.layout.notes,
@@ -384,6 +399,7 @@ export class HarnessPanel implements vscode.Disposable {
                 library: index.library,
                 verifications,
                 usages,
+                ...(Object.keys(classCohesion).length > 0 ? { classCohesion } : {}),
                 execution: this.currentExecution,
                 guardrails: this.snapshot?.guardrails,
                 liveMode: { ...this.liveMode },

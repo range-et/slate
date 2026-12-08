@@ -12,12 +12,18 @@ const CORE_ENGINE_FILES = [
     'vscode-extension/src/batch_forge.ts',
     'vscode-extension/src/mcp/slate_mcp_server.ts',
     'vscode-extension/src/usage_index.ts',
+    'vscode-extension/src/graph_analytics.ts',
+    'vscode-extension/src/ci_baseline.ts',
+    'vscode-extension/src/diagram_export.ts',
+    'vscode-extension/src/incremental_cache.ts',
 ] as const;
 
 const BROWSER_CONTRACT_FILES = [
     'vscode-extension/src/harness_protocol.ts',
     'vscode-extension/src/language_types.ts',
     'vscode-extension/src/slate_model.ts',
+    'vscode-extension/src/graph_analytics.ts',
+    'vscode-extension/src/diagram_export.ts',
 ] as const;
 
 const FORBIDDEN_CORE_ADAPTER_IMPORTS = [

@@ -1,9 +1,11 @@
 import type {
+    ClassCohesionMetrics,
     ClassFrameMeta,
     HarnessDocument,
     ParsedUnit,
     ParseModuleResult,
     SourceProposal,
+    UnitMetrics,
     UnitParam,
 } from './harness_protocol';
 import type { NodeKind, SlateNode } from './slate_model';
@@ -94,13 +96,7 @@ export interface MethodModifierSummary {
     isConstructor: boolean;
 }
 
-export interface UnitMetrics {
-    loc: number;
-    executableLines: number;
-    cyclomatic?: number;
-    maxNesting?: number;
-    fieldAccesses?: readonly string[];
-}
+export type { ClassCohesionMetrics, UnitMetrics } from './harness_protocol';
 
 export interface SemanticDiagnostic {
     file: string;
@@ -284,7 +280,7 @@ export interface LanguageAdapter {
     matchesConstructorInvocation(className: string, methodName: string, text: string): boolean;
 
     // Metrics & Semantic/LSP
-    computeUnitMetrics(node: Pick<SlateNode, 'code'>): UnitMetrics;
+    computeUnitMetrics(node: Pick<SlateNode, 'code'> & Partial<Pick<SlateNode, 'name' | 'kind' | 'classOwner' | 'language'>>): UnitMetrics;
     getSemanticProvider(): SemanticProvider | null;
 
     // Generated headers & expression validation
@@ -582,13 +578,19 @@ export abstract class BaseLanguageAdapter implements LanguageAdapter {
             && new RegExp(`\\b${className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`).test(text);
     }
 
-    computeUnitMetrics(node: Pick<SlateNode, 'code'>): UnitMetrics {
+    computeUnitMetrics(node: Pick<SlateNode, 'code'> & Partial<Pick<SlateNode, 'name' | 'kind' | 'classOwner' | 'language'>>): UnitMetrics {
         const lines = Array.isArray(node.code) ? node.code.flatMap(l => String(l).split(/\r?\n/)) : [];
         const executableLines = lines.filter(l => {
             const trimmed = l.trim();
             return trimmed.length > 0 && !trimmed.startsWith(this.lineCommentPrefix);
         }).length;
-        return { loc: lines.length, executableLines };
+        return {
+            loc: lines.length,
+            executableLines,
+            cyclomatic: 1,
+            maxNesting: 0,
+            isConstructor: Boolean(node.classOwner && node.name === this.constructorLeafName),
+        };
     }
 
     getSemanticProvider(): SemanticProvider | null {

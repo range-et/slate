@@ -69,6 +69,40 @@ export interface ClassFrameMeta {
     hasMethods?: boolean;
 }
 
+export interface UnitMetrics {
+    loc: number;
+    executableLines: number;
+    cyclomatic?: number;
+    maxNesting?: number;
+    fieldAccesses?: string[];
+    siblingCalls?: string[];
+    externalTypes?: string[];
+    isConstructor?: boolean;
+}
+
+export interface ClassCohesionMetrics {
+    classId: string;
+    methodCount: number;
+    lcom4: number;
+    cbo: number;
+    components: string[][];
+    advisory?: string;
+}
+
+export type VisibilityTier = 'core' | 'shared' | 'control' | 'periphery';
+
+export type SemanticGraphEdgeKind = 'uses' | 'extends' | 'type' | 'flow' | 'ownership';
+
+export interface UnitAnalytics {
+    nodeId: string;
+    fanIn: number;
+    fanOut: number;
+    blastRadius: number;
+    visibility: VisibilityTier;
+    inCycle: boolean;
+    cycleIds: string[];
+}
+
 export interface HarnessDocument extends ParseModuleResult {
     id: string;
     version: number | null;
@@ -85,6 +119,12 @@ export interface HarnessDocument extends ParseModuleResult {
     imports?: string[];
     /** Explicit node dependencies declared in the node JSON (`uses`). */
     uses?: string[];
+    /** Complexity, nesting, and member-access metrics computed by the language adapter (#72). */
+    metrics?: UnitMetrics;
+    /** Derived graph topology metrics and visibility tier (#71). */
+    analytics?: UnitAnalytics;
+    /** Class cohesion/coupling metrics (LCOM4 / CBO) when `nodeKind === 'class'` (#72). */
+    classCohesion?: ClassCohesionMetrics;
     /** Per-node verification status badge (S-513). */
     verification?: NodeVerificationResult;
     /** Derived usage info across instances and dependencies (S-502). */
@@ -227,6 +267,8 @@ export interface HarnessSnapshot {
     verifications?: Record<string, NodeVerificationResult>;
     /** Derived usage index for node definitions (S-502). */
     usages?: Record<string, NodeUsageInfo>;
+    /** Class cohesion & coupling metrics keyed by class frame node ID (#72). */
+    classCohesion?: Record<string, ClassCohesionMetrics>;
     /** Active or latest flow execution snapshot (S-600). */
     execution?: FlowExecutionSnapshot;
     /** Guardrails reports by node id (S-602). */

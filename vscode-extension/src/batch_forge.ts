@@ -21,6 +21,7 @@ import {
     type LlmConfigInput,
 } from './llama_transport';
 import { getLanguageAdapter, sourceHash, tryGetLanguageAdapter } from './language_adapter';
+import { computeClassCohesion } from './graph_analytics';
 import { DEFAULT_NODE_LANGUAGE } from './slate_model';
 import {
     assertSafeNodeId as assertSafeRelativeNodeId,
@@ -106,6 +107,7 @@ export interface BatchForgeResult {
     totalAttempts: number;
     totalDurationMs: number;
     results: BatchForgeNodeResult[];
+    advisories?: string[];
 }
 
 interface IndexedTarget {
@@ -1205,6 +1207,29 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
     const totalAttempts = results.reduce((sum, r) => sum + r.attempts, 0);
     const totalDurationMs = Date.now() - batchStartMs;
 
+    const advisories: string[] = [];
+    for (const item of activeTargets) {
+        const doc = docById.get(item.target.nodeId);
+        const cyc = doc?.metrics?.cyclomatic ?? 1;
+        const nest = doc?.metrics?.maxNesting ?? 0;
+        if (cyc >= 10 || nest >= 4) {
+            advisories.push(
+                `Target "${item.target.nodeId}" has high complexity (cyclomatic=${cyc}, maxNesting=${nest}); consider decomposing before forging.`,
+            );
+        }
+    }
+    const touchedOwners = new Set<string>();
+    for (const item of activeTargets) {
+        if (item.target.node.classOwner) touchedOwners.add(item.target.node.classOwner);
+    }
+    if (touchedOwners.size > 0) {
+        const cohesion = computeClassCohesion(documents);
+        for (const ownerId of [...touchedOwners].sort()) {
+            const cls = cohesion[ownerId];
+            if (cls?.advisory) advisories.push(cls.advisory);
+        }
+    }
+
     return {
         ok: failedCount === 0,
         provider: llm.provider,
@@ -1220,5 +1245,6 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
         totalAttempts,
         totalDurationMs,
         results,
+        ...(advisories.length > 0 ? { advisories } : {}),
     };
 }

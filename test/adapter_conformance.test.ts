@@ -270,7 +270,7 @@ describe('LanguageAdapter Conformance Suite (#70)', () => {
 
             const astResult = validateNodeAst(toyNode, 'slate/nodes/greet.json', 'python');
             expect(astResult.valid).toBe(true);
-            expect(resolved.computeUnitMetrics(toyNode)).toEqual({ loc: 3, executableLines: 2 });
+            expect(resolved.computeUnitMetrics(toyNode)).toMatchObject({ loc: 3, executableLines: 2 });
 
             const codeResult = checkNodeCode(toyNode, 'greet', 'fn greet() -> Int:\n    1', { language: 'toy' });
             expect(codeResult.valid).toBe(true);

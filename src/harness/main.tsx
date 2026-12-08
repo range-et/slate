@@ -23,6 +23,12 @@ import { tags } from '@lezer/highlight';
 import { demoSnapshot } from './demo';
 import { buildGraph, callables, nodeIdOf, ROOT_SCOPE, typeColor, typesMismatch, type CanvasScope, type SlateEdgeData, type SlateNodeData } from './graph';
 import { buildNodeHealthReport, diffNodeCode } from './health';
+import {
+    buildClassDiagramModel,
+    buildNodeAiContextMarkdown,
+    renderClassDiagramMermaid,
+    renderClassDiagramSvg,
+} from '../../vscode-extension/src/diagram_export';
 import { compileValueToPython, inferValueType, inputPorts, outputPorts, parseValueLiteral, type Port } from '../../vscode-extension/src/flow';
 import { buildOpenRouterConfig, clampForgeConcurrency, formatConcurrencyBadge } from '../../vscode-extension/src/forge_concurrency';
 import { rankPalette, type Rankable } from './palette';
@@ -289,6 +295,12 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
             style={colorStyle}
         >
             {data.contextPorts && !data.container && <Handle type="target" position={Position.Top} id="ctx-in" className="slate-node__ctx" title="Context in" />}
+            {!data.contextPorts && !data.container && !plainHandles && data.kind !== 'folder' && (data.inputs?.length ?? 0) === 0 && (data.outputs?.length ?? 0) === 0 && (
+                <>
+                    <Handle type="target" position={Position.Left} id="sem-in" className="slate-node__semhandle" />
+                    <Handle type="source" position={Position.Right} id="sem-out" className="slate-node__semhandle" />
+                </>
+            )}
             {plainHandles && <Handle type="source" position={Position.Right} className="slate-node__handle" />}
             {data.kind !== 'folder' && <div className="slate-node__kind">
                 <span data-testid={data.kind === 'region' && data.region ? `region-badge-${data.region.kind}` : undefined}>
@@ -299,6 +311,24 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
                     {data.broken && <span className="slate-node__problem" title="The target no longer exists">BROKEN&nbsp;</span>}
                     {data.unit?.annotation?.locked === true && data.kind !== 'ref' && data.kind !== 'instance' && <span title="Generation is locked">LOCKED&nbsp;</span>}
                     {data.identity === 'provisional' && <span title="Nested unit">◇</span>}
+                    {data.analytics && (data.analytics.visibility === 'core' || data.analytics.visibility === 'shared') && data.kind !== 'ref' && data.kind !== 'instance' && (
+                        <span
+                            className={`slate-node__hubbadge slate-node__hubbadge--${data.analytics.visibility}`}
+                            data-testid="node-hub-badge"
+                            title={`Visibility: ${data.analytics.visibility} (fanIn=${data.analytics.fanIn}, fanOut=${data.analytics.fanOut}, blastRadius=${data.analytics.blastRadius})`}
+                        >
+                            {data.analytics.visibility.toUpperCase()}
+                        </span>
+                    )}
+                    {data.analytics?.inCycle && data.kind !== 'ref' && data.kind !== 'instance' && (
+                        <span
+                            className="slate-node__cyclebadge"
+                            data-testid="node-cycle-badge"
+                            title={`Participates in dependency cycle(s): ${data.analytics.cycleIds.join(', ')}`}
+                        >
+                            CYCLE
+                        </span>
+                    )}
                     {data.usage && data.usage.totalUses > 0 && data.kind !== 'ref' && data.kind !== 'instance' && (
                         <span
                             className="slate-node__ubadge"
@@ -503,8 +533,13 @@ function Inspector({
         }
     }
     const iterationKey = iterations.has(iteration) ? iteration : iterations.keys().next().value ?? '';
+    const [copiedAiContext, setCopiedAiContext] = useState<string | null>(null);
+    useEffect(() => setCopiedAiContext(null), [node.id]);
     useEffect(() => setIteration(''), [snapshot.execution?.runId]);
     const usage = node.data.usage ?? document?.usage ?? (node.data.path ? snapshot.usages?.[node.data.path] : undefined);
+    const metrics = node.data.metrics ?? document?.metrics;
+    const analytics = node.data.analytics ?? document?.analytics;
+    const classCohesion = node.data.classCohesion ?? document?.classCohesion ?? (node.data.path ? snapshot.classCohesion?.[node.data.path] : undefined);
     useEffect(() => { setCodeDraft(nodeCode ?? ''); }, [unit?.id, document?.sourceHash]);
     useEffect(() => { setCandidateCode(proposal?.candidate ?? ''); }, [proposal?.id, proposal?.candidate]);
     useEffect(() => { setIntentDraft(intent); setContractDraft(contract); }, [unit?.id, intent, contract]);
@@ -551,6 +586,33 @@ function Inspector({
             <div className="harness-inspector__eyebrow">{node.data.kind.replace('_', ' ')}</div>
             <h2>{node.data.label}</h2>
             {node.data.path && <code className="harness-inspector__path">{node.data.path}</code>}
+            {node.data.path && (
+                <div className="harness-inspector__ai-context-row">
+                    <button
+                        type="button"
+                        className="secondary small"
+                        data-testid="copy-ai-context-btn"
+                        onClick={() => {
+                            const md = buildNodeAiContextMarkdown(snapshot, node.data.path);
+                            setCopiedAiContext(md);
+                            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                                void navigator.clipboard.writeText(md).catch(() => undefined);
+                            }
+                        }}
+                    >
+                        Copy AI Context
+                    </button>
+                    {copiedAiContext && (
+                        <span
+                            className="harness-inspector__copy-status"
+                            data-testid="copy-ai-context-status"
+                            data-context-markdown={copiedAiContext}
+                        >
+                            Copied AI context
+                        </span>
+                    )}
+                </div>
+            )}
             {!['function', 'class', 'method', 'nested_function', 'nested_class', 'note', 'module', 'document'].includes(node.data.kind) && <section className="canvas-item">
                 <p>{node.data.kind === 'ref' ? `Reference to ${node.data.target}. Edits below change the definition.`
                     : node.data.kind === 'instance' ? `Calls ${node.data.target}.`
@@ -740,6 +802,38 @@ function Inspector({
                         <div className="harness-inspector__split-prompt" data-testid="jpl60-split-prompt">
                             <p><strong>JPL-60 Notice:</strong> Function exceeds 60 lines. Atomic library nodes must be &le;60 lines. Decompose into stubs and a flow composition.</p>
                         </div>
+                    )}
+                    {(metrics || analytics || classCohesion) && (
+                        <section className="harness-inspector__metrics" data-testid="inspector-metrics-section">
+                            <h3>Metrics &amp; Architecture</h3>
+                            <dl>
+                                {metrics && (
+                                    <>
+                                        <dt>Lines / Exec</dt>
+                                        <dd><code>{metrics.loc} LOC / {metrics.executableLines} exec</code></dd>
+                                        <dt>Complexity / Nesting</dt>
+                                        <dd><code>cyclomatic={metrics.cyclomatic ?? 1}, maxNesting={metrics.maxNesting ?? 0}</code></dd>
+                                    </>
+                                )}
+                                {analytics && (
+                                    <>
+                                        <dt>Graph Topology</dt>
+                                        <dd><code>{analytics.visibility} · blastRadius={analytics.blastRadius} · in={analytics.fanIn}/out={analytics.fanOut}{analytics.inCycle ? ' · CYCLE' : ''}</code></dd>
+                                    </>
+                                )}
+                                {classCohesion && (
+                                    <>
+                                        <dt>Class Cohesion</dt>
+                                        <dd><code>LCOM4={classCohesion.lcom4}, CBO={classCohesion.cbo} ({classCohesion.methodCount} methods)</code></dd>
+                                    </>
+                                )}
+                            </dl>
+                            {classCohesion?.advisory && (
+                                <div className="harness-inspector__lcom-advisory" data-testid="lcom4-advisory-banner">
+                                    {classCohesion.advisory}
+                                </div>
+                            )}
+                        </section>
                     )}
                     {usage && usage.totalUses > 1 && (
                         <div className="harness-inspector__shared-banner" data-testid="shared-edit-banner">
@@ -1626,6 +1720,37 @@ function NodeHealthReport({ snapshot, onNavigate, onClose }: {
                             ))}
                         </ul>}
                     </section>
+                    <section className="health-report__section" aria-label="Architecture hubs and cycles" data-testid="health-architecture-section">
+                        <h3>Architecture Hubs &amp; Cycles</h3>
+                        <p>
+                            Core/Shared hubs: <strong>{report.hubs.length}</strong> · Unit cycles: <strong>{report.unitCycles.length}</strong> · Module cycles: <strong>{report.moduleCycles.length}</strong> · Critical hub share: <strong>{Math.round(report.criticalHubShare * 100)}%</strong>
+                        </p>
+                        {report.hubs.length > 0 && (
+                            <ul className="health-report__list">
+                                {report.hubs.slice(0, 10).map(hub => (
+                                    <li key={hub.nodeId} className="health-report__item">
+                                        <div>
+                                            <strong>{hub.nodeId}</strong>
+                                            <code>{hub.visibility.toUpperCase()} · blastRadius={hub.blastRadius} · fanIn={hub.fanIn}</code>
+                                        </div>
+                                        <button className="secondary" onClick={() => { onNavigate(hub.nodeId); onClose(); }}>Go to {hub.nodeId}</button>
+                                    </li>
+                                ))}
+                            </ul>
+                        )}
+                        {(report.unitCycles.length > 0 || report.moduleCycles.length > 0) && (
+                            <ul className="health-report__list">
+                                {[...report.unitCycles, ...report.moduleCycles].map(c => (
+                                    <li key={c.id} className="health-report__item">
+                                        <div>
+                                            <strong>{c.scope} cycle</strong>
+                                            <code>{c.members.join(' ↔ ')}</code>
+                                        </div>
+                                    </li>
+                                ))}
+                            </ul>
+                        )}
+                    </section>
                     <section className="health-report__section" aria-label="Near duplicates">
                         <h3>Near duplicates ({report.nearDuplicates.length})</h3>
                         <p>Heuristic structural similarity across multi-line definitions.</p>
@@ -1707,6 +1832,7 @@ function HarnessApp() {
     const [flowStack, setFlowStack] = useState<string[]>([]);
     const [libraryOpen, setLibraryOpen] = useState(true);
     const [healthOpen, setHealthOpen] = useState(false);
+    const [diagramExport, setDiagramExport] = useState<{ format: 'mermaid' | 'svg'; content: string } | null>(null);
     const [liveConsentOpen, setLiveConsentOpen] = useState(false);
     const [showAllContext, setShowAllContext] = useState(false);
     const [activeContextNodes, setActiveContextNodes] = useState<string[]>([]);
@@ -2543,6 +2669,32 @@ function HarnessApp() {
                         <button aria-pressed={view === 'compose'} onClick={() => setView('compose')}>Compose</button>
                         <button aria-pressed={view === 'map'} onClick={() => setView('map')}>Map</button>
                     </span>}
+                    {!scope.flow && view === 'map' && (
+                        <span className="harness-toggle" role="group" aria-label="Export diagram">
+                            <button
+                                type="button"
+                                className="secondary"
+                                data-testid="export-mermaid-btn"
+                                onClick={() => {
+                                    const model = buildClassDiagramModel(snapshot);
+                                    setDiagramExport({ format: 'mermaid', content: renderClassDiagramMermaid(model) });
+                                }}
+                            >
+                                Export Mermaid
+                            </button>
+                            <button
+                                type="button"
+                                className="secondary"
+                                data-testid="export-svg-btn"
+                                onClick={() => {
+                                    const model = buildClassDiagramModel(snapshot);
+                                    setDiagramExport({ format: 'svg', content: renderClassDiagramSvg(model) });
+                                }}
+                            >
+                                Export SVG
+                            </button>
+                        </span>
+                    )}
                     <button className="harness-library-toggle" aria-pressed={libraryOpen} onClick={() => setLibraryOpen(open => !open)}>Library</button>
                     <button className="harness-health-toggle" aria-pressed={healthOpen} onClick={() => setHealthOpen(open => !open)}>Health</button>
                     <div className="harness-flow-controls">
@@ -2909,6 +3061,41 @@ function HarnessApp() {
                 onNavigate={goTo}
                 onClose={() => setHealthOpen(false)}
             />}
+            {diagramExport && (
+                <div className="health-backdrop" onMouseDown={() => setDiagramExport(null)}>
+                    <section
+                        className="diagram-export-modal"
+                        data-testid="diagram-export-dialog"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label={`Export ${diagramExport.format.toUpperCase()} class diagram`}
+                        onMouseDown={e => e.stopPropagation()}
+                    >
+                        <header className="health-report__header">
+                            <div>
+                                <h2>Class Diagram Export ({diagramExport.format.toUpperCase()})</h2>
+                            </div>
+                            <div className="health-report__item-actions">
+                                <button
+                                    type="button"
+                                    className="secondary"
+                                    data-testid="diagram-export-copy-btn"
+                                    onClick={() => {
+                                        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                                            void navigator.clipboard.writeText(diagramExport.content).catch(() => undefined);
+                                        }
+                                        setCommandResult(`Copied ${diagramExport.format.toUpperCase()} class diagram`);
+                                    }}
+                                >
+                                    Copy
+                                </button>
+                                <button type="button" aria-label="Close export preview" onClick={() => setDiagramExport(null)}>×</button>
+                            </div>
+                        </header>
+                        <pre className="diagram-export-modal__output" data-testid="diagram-export-output">{diagramExport.content}</pre>
+                    </section>
+                </div>
+            )}
             {liveConsentOpen && (
                 <div className="live-consent-modal-backdrop" data-testid="live-consent-modal-backdrop" onClick={cancelLiveConsent}>
                     <div className="live-consent-modal" data-testid="live-consent-modal" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true">

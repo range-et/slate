@@ -1622,5 +1622,112 @@ button, input, textarea, select { font: inherit; }
     background: #2ea043;
 }
 
+/* #71/#72/#74 Architecture analytics, metrics, semantic Map edges & diagram export */
+.slate-node__hubbadge,
+.slate-node__cyclebadge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    margin-left: 4px;
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+.slate-node__hubbadge--core {
+    background: rgba(56, 189, 248, 0.2);
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.5);
+}
+.slate-node__hubbadge--shared {
+    background: rgba(167, 139, 250, 0.2);
+    color: #c4b5fd;
+    border: 1px solid rgba(167, 139, 250, 0.5);
+}
+.slate-node__cyclebadge {
+    background: rgba(239, 68, 68, 0.22);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.65);
+}
+
+.slate-edge--semantic .react-flow__edge-path {
+    fill: none;
+}
+.slate-node__semhandle {
+    width: 6px;
+    height: 6px;
+    opacity: 0.55;
+    border: none;
+    background: #64748b;
+    pointer-events: none;
+}
+.slate-edge--extends .react-flow__edge-path {
+    stroke: #38bdf8;
+    stroke-width: 2.8px;
+}
+.slate-edge--type .react-flow__edge-path {
+    stroke: #a78bfa;
+    stroke-width: 1.8px;
+    stroke-dasharray: 6 4;
+}
+.slate-edge--uses .react-flow__edge-path {
+    stroke: #94a3b8;
+    stroke-width: 1.8px;
+}
+.slate-edge--cycle .react-flow__edge-path {
+    stroke: #ef4444;
+    filter: drop-shadow(0 0 4px rgba(239, 68, 68, 0.7));
+}
+
+.harness-inspector__metrics {
+    margin: 10px 0;
+    padding: 10px 12px;
+    border: 1px solid var(--strata-border, #30363d);
+    border-radius: 6px;
+    background: rgba(15, 23, 42, 0.35);
+}
+.harness-inspector__metrics h3 {
+    margin: 0 0 6px;
+    font-size: 12px;
+}
+.harness-inspector__lcom-advisory {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(245, 158, 11, 0.5);
+    background: rgba(245, 158, 11, 0.12);
+    color: #fcd34d;
+    font-size: 12px;
+}
+.harness-inspector__ai-context-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 0 4px;
+    flex-wrap: wrap;
+}
+.diagram-export-modal {
+    width: min(760px, 92vw);
+    max-height: 82vh;
+    background: var(--strata-surface, #161b22);
+    border: 1px solid var(--strata-border, #30363d);
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.diagram-export-modal__output {
+    margin: 0;
+    padding: 14px;
+    max-height: 55vh;
+    overflow: auto;
+    font-size: 12px;
+    line-height: 1.45;
+    background: #0d1117;
+    color: #e6edf3;
+    user-select: all;
+}
+
+
 
 

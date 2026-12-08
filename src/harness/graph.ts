@@ -3,7 +3,8 @@ import type { Edge, Node } from '@xyflow/react';
 import {
     flowSignature, inputPorts, MAIN_FLOW, outputPorts, parseEndpoint, regionPorts, unitSignature, type CallableSignature, type Port,
 } from '../../vscode-extension/src/flow';
-import type { BoardNote, ClassFrameField, FlowRegion, HarnessDocument, HarnessSnapshot, HarnessUnit, InstanceRunObservation, NodeGuardrailsReport, NodeUsageInfo, NodeVerificationResult, ObservedValue, Placeholder, SlateFlow, TestCase } from './types';
+import { analyzeProjectGraph, type GraphAnalyticsReport } from '../../vscode-extension/src/graph_analytics';
+import type { BoardNote, ClassCohesionMetrics, ClassFrameField, FlowRegion, HarnessDocument, HarnessSnapshot, HarnessUnit, InstanceRunObservation, NodeGuardrailsReport, NodeUsageInfo, NodeVerificationResult, ObservedValue, Placeholder, SemanticGraphEdgeKind, SlateFlow, TestCase, UnitAnalytics, UnitMetrics } from './types';
 
 const GROUP_COLORS = ['#3ecff5', '#a78bfa', '#f59e72', '#5ee0a0'];
 
@@ -20,6 +21,8 @@ export type SlateEdgeData = {
     warning?: string;
     observedValue?: ObservedValue;
     status?: 'executed' | 'failed' | 'not_executed';
+    semanticKind?: SemanticGraphEdgeKind;
+    inCycle?: boolean;
 };
 
 export interface BuildGraphOptions {
@@ -98,6 +101,12 @@ export type SlateNodeData = {
     classOwner?: string;
     /** Number of owned method nodes inside this class frame. */
     methodCount?: number;
+    /** Unit complexity/nesting/access metrics (#72). */
+    metrics?: UnitMetrics;
+    /** Derived graph topology & visibility tier (#71). */
+    analytics?: UnitAnalytics;
+    /** Class cohesion & coupling metrics for Class-as-Frame nodes (#72). */
+    classCohesion?: ClassCohesionMetrics;
 };
 
 function compactOutsideStrings(text: string): string {
@@ -387,7 +396,12 @@ function directChildren(units: HarnessUnit[], parentId: string): HarnessUnit[] {
 }
 
 /** Root canvas definitions: functions, class frame containers + nested owned methods, and legacy classes. */
-function buildDefinitionNodes(snapshot: HarnessSnapshot, nodes: Node<SlateNodeData>[], map: boolean): void {
+function buildDefinitionNodes(
+    snapshot: HarnessSnapshot,
+    nodes: Node<SlateNodeData>[],
+    map: boolean,
+    analyticsReport?: GraphAnalyticsReport,
+): void {
     const folders = [...new Set(snapshot.documents.map(document => folderOf(nodeIdOf(document.path))))].sort();
     const rows = new Map<string, number>();
     const positions = map ? snapshot.mapPositions ?? {} : snapshot.layout ?? {};
@@ -494,6 +508,9 @@ function buildDefinitionNodes(snapshot: HarnessSnapshot, nodes: Node<SlateNodeDa
                 problem: document.diagnostics[0]?.message,
                 verification: snapshot.verifications?.[nodeId] ?? document.verification,
                 usage: snapshot.usages?.[nodeId] ?? document.usage,
+                metrics: document.metrics,
+                analytics: document.analytics ?? analyticsReport?.nodes[nodeId],
+                classCohesion: document.classCohesion ?? snapshot.classCohesion?.[nodeId],
                 cases: document.cases,
                 guardrails: snapshot.guardrails?.[nodeId] ?? document.guardrails,
                 execution: snapshot.execution?.observations.find(obs => obs.instanceId === nodeId || obs.instanceId === id),
@@ -530,6 +547,8 @@ function buildDefinitionNodes(snapshot: HarnessSnapshot, nodes: Node<SlateNodeDa
                     problem: ownedDoc.diagnostics[0]?.message,
                     verification: snapshot.verifications?.[mId] ?? ownedDoc.verification,
                     usage: snapshot.usages?.[mId] ?? ownedDoc.usage,
+                    metrics: ownedDoc.metrics,
+                    analytics: ownedDoc.analytics ?? analyticsReport?.nodes[mId],
                     cases: ownedDoc.cases,
                     guardrails: snapshot.guardrails?.[mId] ?? ownedDoc.guardrails,
                     execution: mObs,
@@ -878,10 +897,59 @@ export function buildGraph(
         return { nodes, edges };
     }
     if (scope.view === 'map') {
-        buildDefinitionNodes(snapshot, nodes, true);
+        const analytics = analyzeProjectGraph({ documents: snapshot.documents, flows: snapshot.flows });
+        buildDefinitionNodes(snapshot, nodes, true, analytics);
+        const rfIdByNodeId = new Map<string, string>();
+        for (const n of nodes) {
+            if (n.data.path) rfIdByNodeId.set(n.data.path, n.id);
+        }
+        for (const edge of analytics.edges) {
+            if (edge.kind !== 'extends' && edge.kind !== 'type' && edge.kind !== 'uses') continue;
+            const srcId = rfIdByNodeId.get(edge.source);
+            const dstId = rfIdByNodeId.get(edge.target);
+            if (!srcId || !dstId || srcId === dstId) continue;
+            const stroke = edge.inCycle
+                ? '#ef4444'
+                : edge.kind === 'extends'
+                    ? '#38bdf8'
+                    : edge.kind === 'type'
+                        ? '#a78bfa'
+                        : '#94a3b8';
+            edges.push({
+                id: `semantic:${edge.kind}:${edge.source}:${edge.target}`,
+                source: srcId,
+                sourceHandle: 'sem-out',
+                target: dstId,
+                targetHandle: 'sem-in',
+                type: 'smoothstep',
+                className: `slate-edge slate-edge--semantic slate-edge--${edge.kind}${edge.inCycle ? ' slate-edge--cycle' : ''}`,
+                style: {
+                    stroke,
+                    strokeWidth: edge.kind === 'extends' ? 2.8 : 1.8,
+                    ...(edge.kind === 'type' ? { strokeDasharray: '6 4' } : {}),
+                },
+                data: {
+                    from: edge.source,
+                    to: edge.target,
+                    sourceAnnotation: null,
+                    targetAnnotation: null,
+                    mismatch: false,
+                    semanticKind: edge.kind,
+                    inCycle: edge.inCycle,
+                } satisfies SlateEdgeData,
+            });
+        }
         return { nodes, edges };
     }
+    const composeAnalytics = analyzeProjectGraph({ documents: snapshot.documents, flows: snapshot.flows });
     buildRoot(snapshot, nodes, edges);
+    for (const n of nodes) {
+        if (!n.data.path) continue;
+        const doc = snapshot.documents.find(d => nodeIdOf(d.path) === n.data.path);
+        if (doc?.metrics) n.data.metrics = doc.metrics;
+        n.data.analytics = doc?.analytics ?? composeAnalytics.nodes[n.data.path];
+        n.data.classCohesion = doc?.classCohesion ?? snapshot.classCohesion?.[n.data.path];
+    }
     const totalContextEdges = addNotesAndEdges(snapshot, nodes, edges, options?.contextFilter ?? 'all');
     return { nodes, edges, ...(options?.contextFilter && options.contextFilter !== 'all' ? { totalContextEdges } : {}) };
 }

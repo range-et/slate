@@ -6,6 +6,7 @@ import { EMBEDDED_FLOW_SCHEMA, EMBEDDED_NODE_SCHEMA } from './contract_schemas';
 import { parseFlow, unitSignature, type CallableSignature } from './flow';
 import type { ParsedUnit, SlateFlow } from './harness_protocol';
 import { compileProjectForLanguage, getLanguageAdapter, tryGetLanguageAdapter, type LanguageAdapter } from './language_adapter';
+import { computeContentHash, type IncrementalWorkspaceCache } from './incremental_cache';
 import { DEFAULT_NODE_LANGUAGE, parseConfig, parseNode, type SlateCiConfig, type SlateConfig, type SlateNode } from './slate_folder';
 
 export interface ResolvedCiConfig {
@@ -20,6 +21,8 @@ export interface CiVerifyOptions {
     testRoots?: string[];
     requireTests?: boolean;
     allowLibraryInOutDir?: boolean;
+    cache?: IncrementalWorkspaceCache;
+    dirtyBuffers?: ReadonlyMap<string, string>;
 }
 
 export interface SchemaCheckResult {
@@ -795,16 +798,28 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
 
     const nodesDir = path.join(resolvedProjectDir, 'slate', 'nodes');
     const parsedNodeRecords = new Map<string, Record<string, unknown>>();
-    for (const file of listJsonFiles(nodesDir)) {
+    const nodeFiles = listJsonFiles(nodesDir);
+    const cache = options?.cache;
+    const dirtyBuffers = options?.dirtyBuffers;
+    const rawByNodeId = new Map<string, { file: string; raw: string; isDirty: boolean; contentHash: string }>();
+    for (const file of nodeFiles) {
         nodesCount++;
         const nodeId = file.slice(0, -'.json'.length);
+        const relPath = `slate/nodes/${file}`;
         const fullPath = path.join(nodesDir, file);
         let raw: string;
-        try {
-            raw = fs.readFileSync(fullPath, 'utf8');
-        } catch (err) {
-            schemaErrors.push(`${file}: read failure: ${err instanceof Error ? err.message : String(err)}`);
-            continue;
+        let isDirty = false;
+        const dirtyText = dirtyBuffers?.get(relPath) ?? dirtyBuffers?.get(file);
+        if (dirtyText !== undefined) {
+            raw = dirtyText;
+            isDirty = true;
+        } else {
+            try {
+                raw = fs.readFileSync(fullPath, 'utf8');
+            } catch (err) {
+                schemaErrors.push(`${file}: read failure: ${err instanceof Error ? err.message : String(err)}`);
+                continue;
+            }
         }
         let data: Record<string, unknown>;
         try {
@@ -814,20 +829,73 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
             continue;
         }
         parsedNodeRecords.set(nodeId, data);
+        rawByNodeId.set(nodeId, { file, raw, isDirty, contentHash: computeContentHash(raw) });
+    }
+
+    const signatureHashes = new Map<string, string>();
+    for (const [nodeId, data] of parsedNodeRecords) {
+        const sigCode = Array.isArray(data.code) ? String(data.code[0] ?? '') : '';
+        signatureHashes.set(nodeId, computeContentHash(`${String(data.kind ?? '')}\0${String(data.name ?? '')}\0${sigCode}`));
+    }
+
+    const configDigest = computeContentHash(JSON.stringify({ language: config.language, ci: resolvedCi }));
+    for (const [nodeId, meta] of rawByNodeId) {
+        const data = parsedNodeRecords.get(nodeId)!;
         if (data.kind !== 'prelude' && data.kind !== 'epilogue' && data.kind !== 'class' && data.kind !== 'type') {
             atomicNodesCount++;
         }
 
-        const schemaRes = validateNodeSchema(data, file);
+        const schemaRes = validateNodeSchema(data, meta.file);
         if (!schemaRes.valid) {
             schemaErrors.push(...schemaRes.errors);
         }
 
-        const astRes = validateNodeAst(data as Partial<SlateNode>, file, config.language);
+        const directDeps = [
+            ...(Array.isArray(data.uses) ? data.uses.filter((u): u is string => typeof u === 'string') : []),
+            ...(typeof data.classOwner === 'string' && data.classOwner ? [data.classOwner] : []),
+        ];
+        const rawLang = (typeof data.language === 'string' ? data.language : config.language) ?? DEFAULT_NODE_LANGUAGE;
+        const adapterVersion = `v1:${rawLang}`;
+        const cacheLookup = cache?.getNodeRecord({
+            nodeId,
+            isDirty: meta.isDirty,
+            adapterVersion,
+            configDigest,
+            contentHash: meta.contentHash,
+            directDeps,
+            depSignatureHashes: signatureHashes,
+        });
+        if (cacheLookup?.hit && cacheLookup.entry.astResult) {
+            if (!cacheLookup.entry.astResult.valid) {
+                stubErrors.push(...cacheLookup.entry.astResult.errors);
+            }
+            stubWarnings.push(...cacheLookup.entry.astResult.warnings);
+            continue;
+        }
+
+        const astRes = validateNodeAst(data as Partial<SlateNode>, meta.file, config.language);
         if (!astRes.valid) {
             stubErrors.push(...astRes.errors);
         }
         stubWarnings.push(...astRes.warnings);
+
+        if (cache && cacheLookup && !cacheLookup.hit) {
+            cache.setNodeRecord({
+                nodeId,
+                key: cacheLookup.key,
+                adapterVersion,
+                configDigest,
+                contentHash: meta.contentHash,
+                directDeps,
+                directDependencySignature: cacheLookup.directDependencySignature,
+                signatureHash: signatureHashes.get(nodeId) ?? '',
+                astResult: {
+                    valid: astRes.valid,
+                    errors: [...astRes.errors],
+                    warnings: [...astRes.warnings],
+                },
+            }, { isDirty: meta.isDirty });
+        }
     }
 
     for (const [nodeId, data] of parsedNodeRecords) {

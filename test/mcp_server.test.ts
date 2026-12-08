@@ -112,7 +112,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             });
         });
 
-        it('tools/list enumerates all 12 required frontier architect tools', async () => {
+        it('tools/list enumerates all 14 required frontier architect tools', async () => {
             const resp = await server.handleRequest({
                 jsonrpc: '2.0',
                 id: 3,
@@ -120,7 +120,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             });
             expect(resp).not.toBeNull();
             const tools = (resp as any).result.tools;
-            expect(tools).toHaveLength(12);
+            expect(tools).toHaveLength(14);
             const toolNames = tools.map((t: any) => t.name);
             expect(toolNames).toEqual([
                 'slate_find',
@@ -135,6 +135,8 @@ describe('Frontier Architect MCP Server (S-510)', () => {
                 'slate_references',
                 'slate_compile',
                 'slate_verify_ci',
+                'slate_blast_radius',
+                'slate_hotspots',
             ]);
             for (const tool of tools) {
                 expect(tool.description).toBeTruthy();
