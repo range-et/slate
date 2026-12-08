@@ -1,4 +1,12 @@
-import type { ParseModuleResult, SourceProposal, UnitParam } from './harness_protocol';
+import type {
+    ClassFrameMeta,
+    HarnessDocument,
+    ParsedUnit,
+    ParseModuleResult,
+    SourceProposal,
+    UnitParam,
+} from './harness_protocol';
+import type { NodeKind, SlateNode } from './slate_model';
 
 export const FORMAT_VERSION = 3;
 
@@ -35,6 +43,7 @@ export interface CheckNodeCodeOptions {
     enforceJpl60?: boolean;
     contract?: string;
     language?: string;
+    isMethod?: boolean;
 }
 
 export interface CreateStubOptions {
@@ -45,9 +54,135 @@ export interface CreateStubOptions {
     visibility?: 'public' | 'private' | 'protected' | 'internal';
 }
 
+export interface AdapterCapabilities {
+    readonly classFrames: boolean;
+    readonly typeNodes: boolean;
+    readonly ownedMethods: boolean;
+    readonly stubs: boolean;
+    readonly forge: boolean;
+    readonly lspSemantic: boolean;
+    readonly mutationTesting: boolean;
+}
+
+export interface ClassFrameOptions {
+    language?: string;
+    exported?: boolean;
+    defaultExport?: boolean;
+    extension?: string;
+    modulePath?: string;
+}
+
+export interface StubValidationResult {
+    valid: boolean;
+    reason?: string;
+}
+
+export interface CandidateHoistResult {
+    implementation: string;
+    imports: string[];
+    forbiddenImports: string[];
+}
+
+export interface MethodModifierSummary {
+    valid: boolean;
+    accessibility: 'public' | 'private' | 'protected' | null;
+    isStatic: boolean;
+    isAsync: boolean;
+    isReadonly: boolean;
+    isOverride: boolean;
+    accessor: 'get' | 'set' | null;
+    isConstructor: boolean;
+}
+
+export interface UnitMetrics {
+    loc: number;
+    executableLines: number;
+    cyclomatic?: number;
+    maxNesting?: number;
+    fieldAccesses?: readonly string[];
+}
+
+export interface SemanticDiagnostic {
+    file: string;
+    line: number;
+    character: number;
+    severity: 'error' | 'warning' | 'info';
+    code?: string | number;
+    message: string;
+    source: string;
+}
+
+export interface SemanticCheckInput {
+    workspaceRoot?: string;
+    files: ReadonlyMap<string, string>;
+    entryFiles?: readonly string[];
+    compilerOptions?: Record<string, unknown>;
+    timeoutMs?: number;
+}
+
+export interface SemanticCheckResult {
+    available: boolean;
+    provider: string;
+    diagnostics: SemanticDiagnostic[];
+    unavailableReason?: string;
+}
+
+export interface SemanticProvider {
+    readonly name: string;
+    checkFiles(input: SemanticCheckInput): Promise<SemanticCheckResult>;
+    dispose?(): void;
+}
+
+export interface BuildStubNodeOptions {
+    name: string;
+    signature: string;
+    intent: string;
+    body?: string;
+    ownerId?: string;
+    existingNode?: SlateNode | null;
+    ownerNode?: SlateNode | null;
+    modulePath?: string;
+    extension?: string;
+    exported?: boolean;
+    defaultExport?: boolean;
+    isTypeDecl?: boolean;
+}
+
+export interface BuildStubNodeResult {
+    node: SlateNode;
+    code: string[];
+    kind?: NodeKind;
+    extra: Record<string, unknown>;
+}
+
+export interface ForgeCandidateInput {
+    implementation: string;
+    check?: string;
+}
+
+export interface NodeDocumentRefContext {
+    node: SlateNode;
+    nodeId: string;
+    relativePath: string;
+    code: string;
+}
+
 export interface LanguageAdapter {
     readonly language: CanonicalLanguage;
-    parseModule(source: string, documentPath?: string, nodeId?: string): ParseModuleResult | Promise<ParseModuleResult>;
+    readonly displayName: string;
+    readonly defaultExtension: string;
+    readonly lineCommentPrefix: string;
+    readonly identifierPattern: RegExp;
+    readonly constructorLeafName: string;
+    readonly capabilities: AdapterCapabilities;
+    readonly forgeSystemPrompt: string;
+    readonly forgeLanguageLabel: string;
+    readonly forgeCodeFenceTag: string;
+
+    // Core AST parsing & indexing
+    parseModule(source: string, documentPath?: string, nodeId?: string): ParseModuleResult;
+    parseNode(node: SlateNode, relativePath: string, nodeId: string, code: string): ParseModuleResult;
+    documentPathForNode(node: SlateNode, nodeId: string, relativePath: string): string;
     replaceUnit(params: Record<string, unknown>): SourceProposal | Promise<SourceProposal>;
     createStub(
         name: string,
@@ -61,9 +196,418 @@ export interface LanguageAdapter {
         expectedName: string,
         options?: CheckNodeCodeOptions,
     ): Jpl60CheckResult;
+    validateEditedNodeCode(node: SlateNode, nodeId: string, code: string, options?: { enforceJpl60?: boolean }): Jpl60CheckResult;
+    validateNodeAst(
+        node: Partial<SlateNode> & { name?: string; kind?: string; code?: unknown[]; language?: string; classOwner?: string },
+        relativePath: string,
+    ): { valid: boolean; errors: string[]; warnings: string[]; unit: ParsedUnit | null };
+    validateIndexedNode(
+        ctx: NodeDocumentRefContext,
+        parsed: ParseModuleResult,
+        topLevel: readonly ParsedUnit[],
+        diagnostics: HarnessDocument['diagnostics'],
+        classMeta?: ClassFrameMeta & { name: string },
+    ): void;
+    validateIndexedJpl60(ctx: NodeDocumentRefContext): Jpl60CheckResult | null;
+    isValidLeafId(node: SlateNode, leafId: string, code: string, docPath: string): boolean;
+
+    // Class-as-Frame
+    extractClassFrameMetadata(code: string | readonly string[]): ClassFrameMeta & { name: string };
+    createClassFrame(
+        signature: string,
+        intent: string,
+        fields?: readonly string[],
+        decorators?: readonly string[],
+        contract?: string,
+        options?: ClassFrameOptions,
+    ): SlateNode;
+    assertSafeClassFrameImports(imports: readonly string[], nodeId: string): void;
+    validateMemberReceiver(paramName: string, index: number, decorators?: readonly string[], isOwnedMethod?: boolean): boolean;
+
+    // MCP stub & case hygiene
+    validateNodeStub(node: Pick<SlateNode, 'code' | 'language' | 'classOwner'>): StubValidationResult;
+    validateStubText(
+        fullCode: string,
+        options?: { extension?: string; minBodyStart?: number; expectedHeaderLength?: number; isMethod?: boolean; allowDecorators?: boolean; signature?: string; bodyText?: string },
+    ): StubValidationResult;
+    createSignatureStubNode(
+        signature: string,
+        intent: string,
+        options?: { classOwner?: string; extension?: string; modulePath?: string; exported?: boolean; defaultExport?: boolean; contract?: string; kind?: 'function' | 'type' },
+    ): SlateNode;
+    normalizeStubImport(entry: string, nodeId: string): string[];
+    validateStubCaseCode(rawCode: string, nodeId: string, singleLineOnly: boolean, allowedCallables?: readonly string[]): void;
+    buildStubNode(options: BuildStubNodeOptions): BuildStubNodeResult;
+    isTypeDeclarationSignature(signature: string, requestedKind?: string): boolean;
+    extractIdentifiers(code: string): Set<string>;
+
+    // Forge packet & candidate validation
+    stubifyTargetSource(rawSource: string, unit: ParsedUnit): string;
+    formatNeighborFallbackSignature(unit: ParsedUnit, includeSuffix?: boolean): string;
+    formatForgeInstructions(params: {
+        ownerClassName?: string;
+        targetName: string;
+        intent: string;
+        contract: string;
+        targetImports: readonly string[];
+        casesFormatted: string;
+        feedbackFormatted: string;
+        ownerFrameSection: string;
+        siblingSection: string;
+        neighborSection: string;
+        signatureOnlySection: string;
+        promptTargetSource: string;
+        targetUnit: ParsedUnit;
+    }): string;
+    buildCompactedOwnerFrame(ownerSource: string, ownerClassName: string, relevanceText: string, maxBodyLines?: number): string;
+    isForgeReturnAnnotationOptional(unit: ParsedUnit): boolean;
+    stripModelEnvelope(value: string): string;
+    parseForgeCandidate(raw: string): ForgeCandidateInput;
+    validateForgeCandidate(targetUnit: ParsedUnit, candidate: ForgeCandidateInput): {
+        valid: boolean;
+        lineCount: number;
+        checkLineCount?: number;
+        diagnostics: string[];
+        hoistedImports?: string[];
+        normalizedImplementation?: string;
+    };
+    hoistCandidateImports(implementation: string, check?: string): CandidateHoistResult;
+    findNestedDefinitions(code: string, options?: { asClassMember?: boolean; docPath?: string }): string[];
+
+    // CI discovery & test inspection
+    isSupportedSourceFile(filePath: string): boolean;
+    isTestFile(fileName: string, inTestRoot?: boolean): boolean;
+    extractTestBodyText(content: string, relativePath: string): { hasExecutableTests: boolean; text: string };
+    hasExecutableCodeContent(raw: string): boolean;
+    hasUsableStructuredCase(cases: unknown): boolean;
+    hasExecutableNodeCheck(node: SlateNode): boolean;
+    matchesConstructorInvocation(className: string, methodName: string, text: string): boolean;
+
+    // Metrics & Semantic/LSP
+    computeUnitMetrics(node: Pick<SlateNode, 'code'>): UnitMetrics;
+    getSemanticProvider(): SemanticProvider | null;
+
+    // Generated headers & expression validation
+    isValidSingleLineExpr(expr: string): boolean;
     formatGeneratedHeader(path?: string): string;
     isGeneratedFile(content: string): boolean;
     dispose?(): void;
+}
+
+export abstract class BaseLanguageAdapter implements LanguageAdapter {
+    abstract readonly language: CanonicalLanguage;
+    abstract readonly displayName: string;
+    abstract readonly defaultExtension: string;
+    abstract readonly lineCommentPrefix: string;
+    readonly identifierPattern: RegExp = /^[A-Za-z_][A-Za-z0-9_]*$/;
+    readonly constructorLeafName: string = '__init__';
+    readonly capabilities: AdapterCapabilities = {
+        classFrames: false,
+        typeNodes: false,
+        ownedMethods: false,
+        stubs: false,
+        forge: false,
+        lspSemantic: false,
+        mutationTesting: false,
+    };
+    get forgeSystemPrompt(): string {
+        return `You are a constrained local ${this.displayName} component forge engine. Follow JPL-60 rules strictly and provide concise typed implementation and unit check.`;
+    }
+    get forgeLanguageLabel(): string {
+        return this.displayName;
+    }
+    get forgeCodeFenceTag(): string {
+        return this.language;
+    }
+
+    abstract parseModule(source: string, documentPath?: string, nodeId?: string): ParseModuleResult;
+    parseNode(node: SlateNode, relativePath: string, nodeId: string, code: string): ParseModuleResult {
+        return this.parseModule(code, this.documentPathForNode(node, nodeId, relativePath), nodeId);
+    }
+    documentPathForNode(_node: SlateNode, _nodeId: string, relativePath: string): string {
+        return relativePath;
+    }
+    abstract replaceUnit(params: Record<string, unknown>): SourceProposal | Promise<SourceProposal>;
+    abstract createStub(
+        name: string,
+        params: ReadonlyArray<UnitParam | { name: string; annotation?: string | null; default?: string | null; kind?: UnitParam['kind'] }>,
+        returnType: string | null,
+        kind?: 'function' | 'arrow' | 'method' | 'class' | 'component' | 'operator',
+        options?: CreateStubOptions,
+    ): string;
+    abstract checkNodeCode(
+        code: string | readonly string[],
+        expectedName: string,
+        options?: CheckNodeCodeOptions,
+    ): Jpl60CheckResult;
+
+    validateEditedNodeCode(node: SlateNode, nodeId: string, code: string, options?: { enforceJpl60?: boolean }): Jpl60CheckResult {
+        const result = this.checkNodeCode(code, node.name, {
+            contract: options?.enforceJpl60 ? node.contract : undefined,
+            enforceJpl60: options?.enforceJpl60,
+            language: this.language,
+            isMethod: Boolean(node.classOwner),
+        });
+        if (options?.enforceJpl60 && !result.valid) {
+            throw new SlateFormatError(result.diagnostics[0]?.message ?? `Invalid ${this.displayName} node code for "${nodeId}".`);
+        }
+        return result;
+    }
+
+    validateNodeAst(
+        node: Partial<SlateNode> & { name?: string; kind?: string; code?: unknown[]; language?: string; classOwner?: string },
+        relativePath: string,
+    ): { valid: boolean; errors: string[]; warnings: string[]; unit: ParsedUnit | null } {
+        const rawLines = Array.isArray(node.code) ? node.code : [];
+        const lines = rawLines.flatMap(line => String(line).split(/\r?\n/));
+        const text = `${lines.join('\n')}\n`;
+        const nodeName = typeof node.name === 'string' ? node.name : '';
+        if (node.kind === 'prelude' || node.kind === 'epilogue') {
+            return { valid: true, errors: [], warnings: [], unit: null };
+        }
+        const jpl = this.checkNodeCode(text, nodeName, {
+            contract: node.contract,
+            enforceJpl60: true,
+            language: this.language,
+            isMethod: Boolean(node.classOwner),
+        });
+        const errors = jpl.diagnostics.map(d => `${relativePath}: ${d.message}`);
+        return { valid: errors.length === 0, errors, warnings: [], unit: null };
+    }
+
+    validateIndexedNode(
+        ctx: NodeDocumentRefContext,
+        _parsed: ParseModuleResult,
+        topLevel: readonly ParsedUnit[],
+        diagnostics: HarnessDocument['diagnostics'],
+        _classMeta?: ClassFrameMeta & { name: string },
+    ): void {
+        if (topLevel.length > 1) {
+            diagnostics.push({
+                code: 'node-extra-statements',
+                message: 'code must contain exactly one top-level definition; put imports/directives in "imports" and other definitions in their own nodes.',
+                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+            });
+        }
+        void ctx;
+    }
+
+    validateIndexedJpl60(ctx: NodeDocumentRefContext): Jpl60CheckResult | null {
+        if (ctx.node.kind) return null;
+        return this.checkNodeCode(ctx.code, ctx.node.name, {
+            contract: ctx.node.contract,
+            language: this.language,
+            isMethod: Boolean(ctx.node.classOwner),
+        });
+    }
+
+    isValidLeafId(node: SlateNode, leafId: string, _code: string, _docPath: string): boolean {
+        return leafId === node.name;
+    }
+
+    extractClassFrameMetadata(_code: string | readonly string[]): ClassFrameMeta & { name: string } {
+        return { name: '', decorators: [], bases: [], fields: [], hasMethods: false };
+    }
+
+    createClassFrame(
+        _signature: string,
+        _intent: string,
+        _fields?: readonly string[],
+        _decorators?: readonly string[],
+        _contract?: string,
+        options?: ClassFrameOptions,
+    ): SlateNode {
+        throw new SlateFormatError(`Unsupported language "${options?.language ?? this.language}" for class frame.`);
+    }
+
+    assertSafeClassFrameImports(_imports: readonly string[], _nodeId: string): void {
+        throw new Error(`Class-frame import safety validation is not implemented for language "${this.language}".`);
+    }
+
+    validateMemberReceiver(
+        _paramName: string,
+        _index: number,
+        _decorators?: readonly string[],
+        _isOwnedMethod?: boolean,
+    ): boolean {
+        return false;
+    }
+
+    validateNodeStub(_node: Pick<SlateNode, 'code' | 'language' | 'classOwner'>): StubValidationResult {
+        return {
+            valid: false,
+            reason: `Stub validation is not implemented for language "${this.language}".`,
+        };
+    }
+
+    validateStubText(
+        _fullCode: string,
+        _options?: { extension?: string; minBodyStart?: number; expectedHeaderLength?: number; isMethod?: boolean; allowDecorators?: boolean; signature?: string; bodyText?: string },
+    ): StubValidationResult {
+        return {
+            valid: false,
+            reason: `Stub text validation is not implemented for language "${this.language}".`,
+        };
+    }
+
+    createSignatureStubNode(
+        signature: string,
+        _intent: string,
+        _options?: { classOwner?: string; extension?: string; modulePath?: string; exported?: boolean; defaultExport?: boolean; contract?: string; kind?: 'function' | 'type' },
+    ): SlateNode {
+        throw new SlateFormatError(`Signature stub creation is not implemented for language "${this.language}" (${signature}).`);
+    }
+
+    normalizeStubImport(_entry: string, _nodeId: string): string[] {
+        throw new Error(`Import normalization is not implemented for language "${this.language}".`);
+    }
+
+    validateStubCaseCode(_rawCode: string, _nodeId: string, _singleLineOnly: boolean, _allowedCallables?: readonly string[]): void {
+        throw new Error(`Stub case validation is not implemented for language "${this.language}".`);
+    }
+
+    buildStubNode(options: BuildStubNodeOptions): BuildStubNodeResult {
+        throw new SlateFormatError(`Stub creation is not implemented for language "${this.language}" (${options.name}).`);
+    }
+
+    isTypeDeclarationSignature(_signature: string, _requestedKind?: string): boolean {
+        return false;
+    }
+
+    extractIdentifiers(code: string): Set<string> {
+        return new Set(code.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) ?? []);
+    }
+
+    stubifyTargetSource(rawSource: string, _unit: ParsedUnit): string {
+        return rawSource;
+    }
+
+    formatNeighborFallbackSignature(unit: ParsedUnit, _includeSuffix?: boolean): string {
+        return unit.signature ?? `${unit.name}(...)`;
+    }
+
+    formatForgeInstructions(params: {
+        ownerClassName?: string;
+        targetName: string;
+        intent: string;
+        contract: string;
+        targetImports: readonly string[];
+        casesFormatted: string;
+        feedbackFormatted: string;
+        ownerFrameSection: string;
+        siblingSection: string;
+        neighborSection: string;
+        signatureOnlySection: string;
+        promptTargetSource: string;
+        targetUnit: ParsedUnit;
+    }): string {
+        return `### Target stub: ${params.targetUnit.qualifiedName}\n\`\`\`${this.forgeCodeFenceTag}\n${params.promptTargetSource}\n\`\`\``;
+    }
+
+    buildCompactedOwnerFrame(
+        ownerSource: string,
+        ownerClassName: string,
+        _relevanceText: string,
+        _maxBodyLines?: number,
+    ): string {
+        return `### Owning class frame: ${ownerClassName}\n\`\`\`${this.forgeCodeFenceTag}\n${ownerSource}\n\`\`\``;
+    }
+
+    isForgeReturnAnnotationOptional(_unit: ParsedUnit): boolean {
+        return false;
+    }
+
+    stripModelEnvelope(value: string): string {
+        const trimmed = value.trim();
+        const fenced = trimmed.match(/^```[A-Za-z0-9_+-]*\s*\n([\s\S]*?)\n```$/i);
+        return (fenced?.[1] ?? trimmed).trim();
+    }
+
+    parseForgeCandidate(raw: string): ForgeCandidateInput {
+        return { implementation: this.stripModelEnvelope(raw) };
+    }
+
+    validateForgeCandidate(_targetUnit: ParsedUnit, _candidate: ForgeCandidateInput): {
+        valid: boolean;
+        lineCount: number;
+        checkLineCount?: number;
+        diagnostics: string[];
+        hoistedImports?: string[];
+        normalizedImplementation?: string;
+    } {
+        return {
+            valid: false,
+            lineCount: 0,
+            diagnostics: [`Forge candidate validation is not supported for language "${this.language}".`],
+        };
+    }
+
+    hoistCandidateImports(implementation: string, _check?: string): CandidateHoistResult {
+        return { implementation, imports: [], forbiddenImports: [] };
+    }
+
+    findNestedDefinitions(_code: string, _options?: { asClassMember?: boolean; docPath?: string }): string[] {
+        return [];
+    }
+
+    isSupportedSourceFile(filePath: string): boolean {
+        return filePath.endsWith(this.defaultExtension);
+    }
+
+    isTestFile(_fileName: string, _inTestRoot?: boolean): boolean {
+        return false;
+    }
+
+    extractTestBodyText(content: string, _relativePath: string): { hasExecutableTests: boolean; text: string } {
+        return { hasExecutableTests: false, text: content };
+    }
+
+    hasExecutableCodeContent(raw: string): boolean {
+        return raw
+            .replace(/\r\n?/g, '\n')
+            .split('\n')
+            .some(l => l.trim().length > 0 && !l.trim().startsWith(this.lineCommentPrefix));
+    }
+
+    hasUsableStructuredCase(cases: unknown): boolean {
+        return Array.isArray(cases) && cases.length > 0;
+    }
+
+    hasExecutableNodeCheck(node: SlateNode): boolean {
+        return Array.isArray(node.check) && node.check.join('\n').trim().length > 0;
+    }
+
+    matchesConstructorInvocation(className: string, methodName: string, text: string): boolean {
+        return methodName === this.constructorLeafName
+            && new RegExp(`\\b${className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`).test(text);
+    }
+
+    computeUnitMetrics(node: Pick<SlateNode, 'code'>): UnitMetrics {
+        const lines = Array.isArray(node.code) ? node.code.flatMap(l => String(l).split(/\r?\n/)) : [];
+        const executableLines = lines.filter(l => {
+            const trimmed = l.trim();
+            return trimmed.length > 0 && !trimmed.startsWith(this.lineCommentPrefix);
+        }).length;
+        return { loc: lines.length, executableLines };
+    }
+
+    getSemanticProvider(): SemanticProvider | null {
+        return null;
+    }
+
+    isValidSingleLineExpr(expr: string): boolean {
+        return typeof expr === 'string' && expr.trim().length > 0 && !/[\r\n]/.test(expr);
+    }
+
+    formatGeneratedHeader(path?: string): string {
+        return formatGeneratedHeaderForLanguage(path ?? this.language);
+    }
+
+    isGeneratedFile(content: string): boolean {
+        return isSlateGeneratedContent(content);
+    }
+
+    dispose(): void {}
 }
 
 const LANGUAGE_ALIASES: Readonly<Record<string, CanonicalLanguage>> = {
@@ -106,6 +650,15 @@ export const GENERATED_HASH_PREFIX = '# Generated by Slate';
 export const GENERATED_MD_HEADER = '<!-- Generated by Slate Prose Mode -->';
 export const GENERATED_TEX_HEADER = '% Generated by Slate Prose Mode';
 export const RESERVED_OUTPUT_ROOTS = new Set(['slate', '.slate', '.git', '.vscode']);
+
+export const FORBIDDEN_DECORATOR_IDENTIFIERS: ReadonlySet<string> = new Set([
+    'eval', 'exec', 'execfile', '__import__', 'compile', 'open',
+    'Function', 'AsyncFunction', 'GeneratorFunction',
+    'fetch', 'XMLHttpRequest', 'WebSocket',
+    'setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask',
+    'require', 'process', 'globalThis', 'global', 'window', 'Reflect', 'Proxy',
+    'fs', 'child_process', 'os', 'subprocess', 'sys', 'shutil', 'ctypes', 'builtins', 'importlib', 'runpy', 'pty',
+]);
 
 /**
  * Normalize a language identifier or file extension alias into a canonical Slate language.

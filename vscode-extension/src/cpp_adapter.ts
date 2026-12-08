@@ -3,7 +3,7 @@ import { createHash } from 'crypto';
 import type { ParseModuleResult, ParsedUnit, SourcePosition, SourceProposal, SourceRange, UnitParam } from './harness_protocol';
 import { codeLines, SlateFormatError, type Jpl60CheckResult } from './language_types';
 import { AdapterError, sourceHash } from './python_adapter';
-import type { SlateNode } from './slate_folder';
+import type { SlateNode } from './slate_model';
 
 export { AdapterError, sourceHash };
 

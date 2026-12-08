@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 
 import { inputPorts, outputPorts, parseEndpoint, type CallableSignature, type Port } from './flow';
 import type { ParseModuleResult, ParsedUnit, SlateFlow, SourceRange, UnitParam } from './harness_protocol';
-import type { SlateNode } from './slate_folder';
+import type { SlateNode } from './slate_model';
 
 // Phase 8.5 (S-850): Prose / Grant & Research Mode ("ComfyUI for text", `language: "prose"`).
 // Supports structured Prose port/wire types (`passage`, `citation`, `section`, `rubric`),

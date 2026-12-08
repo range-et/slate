@@ -119,6 +119,7 @@ test.describe('Landing Page (src/index.html) Monad & STE E2E', () => {
             const desktopShot = await page.screenshot({
                 path: `test-results/landing-${theme}-desktop.png`,
                 fullPage: true,
+                animations: 'disabled',
             });
             expect(desktopShot.byteLength).toBeGreaterThan(1000);
 
@@ -144,6 +145,7 @@ test.describe('Landing Page (src/index.html) Monad & STE E2E', () => {
 
             const mobileShot = await page.screenshot({
                 path: `test-results/landing-${theme}-mobile-drawer.png`,
+                animations: 'disabled',
             });
             expect(mobileShot.byteLength).toBeGreaterThan(1000);
         });

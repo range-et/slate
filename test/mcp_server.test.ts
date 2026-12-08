@@ -1649,5 +1649,37 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             expect(badFlag.isError).toBe(true);
             expect(badFlag.content[0].text).toContain('allowLibraryInOutDir must be a boolean');
         });
+
+        it('slate_define_stub fails closed and refuses to overwrite an existing implemented C++ node', async () => {
+            await fs.writeFile(
+                path.join(tmpDir, 'slate', 'slate.json'),
+                JSON.stringify({ slate: 3, name: 'cpp_guard', language: 'python' }, null, 2),
+                'utf8',
+            );
+            await fs.writeFile(
+                path.join(tmpDir, 'slate', 'nodes', 'native_add.json'),
+                JSON.stringify({
+                    slate: 3,
+                    name: 'native_add',
+                    language: 'cpp',
+                    intent: 'Existing C++ add',
+                    contract: 'Returns a + b',
+                    code: ['int native_add(int a, int b) {', '    return a + b;', '}'],
+                }, null, 2),
+                'utf8',
+            );
+
+            const res = await server.callTool('slate_define_stub', {
+                name: 'native_add',
+                language: 'python',
+                signature: 'def native_add(a: int, b: int) -> int',
+                intent: 'Attempt overwrite',
+            });
+            expect(res.isError).toBe(true);
+            expect(res.content[0].text).toContain('cannot be overwritten with a stub');
+            const disk = JSON.parse(await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'native_add.json'), 'utf8'));
+            expect(disk.language).toBe('cpp');
+            expect(disk.code[1]).toBe('    return a + b;');
+        });
     });
 });

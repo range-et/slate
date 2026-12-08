@@ -3,6 +3,7 @@ import * as ts from 'typescript';
 
 import type { ParseModuleResult, ParsedUnit, SourcePosition, SourceProposal, SourceRange, UnitParam } from './harness_protocol';
 import {
+    BaseLanguageAdapter,
     codeLines,
     formatGeneratedHeaderForLanguage,
     GENERATED_SLASH_HEADER,
@@ -11,7 +12,6 @@ import {
     type CheckNodeCodeOptions,
     type CreateStubOptions,
     type Jpl60CheckResult,
-    type LanguageAdapter,
 } from './language_types';
 import { AdapterError, sourceHash } from './python_adapter';
 
@@ -1416,11 +1416,17 @@ export function containsJsxSyntax(source: string, extHint?: string): boolean {
     return true;
 }
 
-export class TypeScriptAdapter implements LanguageAdapter {
+export class TypeScriptAdapter extends BaseLanguageAdapter {
     readonly language: CanonicalLanguage;
+    readonly displayName: string;
+    readonly defaultExtension: string;
+    readonly lineCommentPrefix = '//';
 
     constructor(language: 'typescript' | 'javascript' = 'typescript') {
+        super();
         this.language = language;
+        this.displayName = language === 'javascript' ? 'JavaScript' : 'TypeScript';
+        this.defaultExtension = language === 'javascript' ? '.js' : '.ts';
     }
 
     parseModule(source: string, documentPath = '<memory>.tsx', nodeId?: string): ParseModuleResult {

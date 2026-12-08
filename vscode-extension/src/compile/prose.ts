@@ -12,7 +12,7 @@ import {
     type ProseContractSpec,
     type ProseDiagnostic,
 } from '../prose_adapter';
-import type { SlateConfig, SlateNode } from '../slate_folder';
+import type { SlateConfig, SlateNode } from '../slate_model';
 import type { CompileDiagnostic } from './python';
 
 // Phase 8.5 (S-850): Deterministic Prose Compiler (`language: "prose"`).

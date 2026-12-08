@@ -18,7 +18,7 @@ import {
 } from '../flow';
 import type { FlowRegion, SlateFlow } from '../harness_protocol';
 import { normalizeCompileOutputPath } from '../language_types';
-import type { SlateConfig, SlateNode } from '../slate_folder';
+import type { SlateConfig, SlateNode } from '../slate_model';
 import { projectModuleName, type CompileDiagnostic, type CompileResult } from './python';
 
 export { CPP_GENERATED_HEADER, type CompileDiagnostic, type CompileResult };

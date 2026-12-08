@@ -5,7 +5,8 @@ import { assertSafeFlowId, branchOutputsMatch, compileValueToPython, flowSignatu
 import type { FlowRegion, SlateFlow } from '../harness_protocol';
 import { isSlateGeneratedContent, normalizeCompileOutputPath, normalizeExistingFiles } from '../language_types';
 import { identifierNames, parseModule, splitImport, topLevelBindings } from '../python_adapter';
-import { assertSafeNodeId, checkJpl60, type SlateConfig, type SlateNode } from '../slate_folder';
+import { checkPythonJpl60 as checkJpl60 } from '../adapters/python_language_adapter';
+import { assertSafeNodeId, type SlateConfig, type SlateNode } from '../slate_model';
 import { SLATE_TRACE_PY } from './slate_trace';
 
 // Compile slate/ nodes into Python modules. Each node folder becomes one module

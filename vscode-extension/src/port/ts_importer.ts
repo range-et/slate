@@ -2,8 +2,8 @@ import * as ts from 'typescript';
 
 import { codeLines, normalizeLanguage, type CanonicalLanguage } from '../language_types';
 import { EPILOGUE, PRELUDE, type PortReport } from './python_importer';
-import type { NodeKind, SlateNode } from '../slate_folder';
-import { extractClassFrameMetadata } from '../slate_folder';
+import { extractTsClassFrameMetadata } from '../adapters/ts_language_adapter';
+import type { NodeKind, SlateNode } from '../slate_model';
 import {
     parseTsModule,
     scriptKindForPath,
@@ -192,7 +192,7 @@ function splitTsClassNode(
     // Collapse `class Foo {\n}` cleanly
     frameCode = frameCode.replace(/\{\n[ \t]*\}$/, '{}');
     const frameLang = filePath.endsWith('.js') || filePath.endsWith('.jsx') ? 'javascript' : 'typescript';
-    if (extractClassFrameMetadata(frameCode, frameLang).hasMethods) {
+    if (extractTsClassFrameMetadata(frameCode, frameLang).hasMethods) {
         warnings.push(`${filePath}: class ${className} kept monolithic (frame contains method-like members).`);
         return null;
     }

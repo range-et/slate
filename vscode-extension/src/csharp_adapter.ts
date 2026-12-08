@@ -10,7 +10,7 @@ import type {
     UnitParam,
 } from './harness_protocol';
 import type { Jpl60CheckResult } from './language_types';
-import type { SlateNode } from './slate_folder';
+import type { SlateNode } from './slate_model';
 
 export class AdapterError extends Error {}
 

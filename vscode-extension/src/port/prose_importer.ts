@@ -15,7 +15,7 @@ import {
     type ProseContractSpec,
 } from '../prose_adapter';
 import { codeLines, FORMAT_VERSION } from '../language_types';
-import type { SlateConfig, SlateNode } from '../slate_folder';
+import type { SlateConfig, SlateNode } from '../slate_model';
 import type { PortReport } from './python_importer';
 
 // Phase 8.5 (S-850): Markdown & LaTeX Prose Importer (`language: "prose"`).

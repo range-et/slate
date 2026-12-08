@@ -3,8 +3,6 @@ import * as http from 'http';
 import * as path from 'path';
 import * as readline from 'readline';
 import { randomUUID } from 'crypto';
-import { parser as pythonParser } from '@lezer/python';
-import * as ts from 'typescript';
 
 import { batchForgeWorkspace, compactBatchForgeResult } from '../batch_forge';
 import { verifyProjectCi } from '../ci_verifier';
@@ -13,66 +11,20 @@ import {
     parseEndpoint, pathForFlowId, removeInstances, serializeFlow, parseFlow
 } from '../flow';
 import {
-    assertSafeNodeId, classFrameFromHeader, codeLines, CONFIG_PATH, emptyLayout, extractClassFrameMetadata, indexNode, isValidTsAccessorLeafId, LAYOUT_PATH, NODES_DIR,
-    nodeFromSignature, nodeIdForPath, parseConfig, parseLayout, parseNode,
+    assertSafeNodeId, classFrameFromHeader, CONFIG_PATH, DEFAULT_NODE_LANGUAGE, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, NODES_DIR,
+    nodeIdForPath, parseConfig, parseLayout, parseNode,
     pathForNodeId, serializeConfig, serializeLayout, serializeNode,
-    tsNodeFromSignature, tsTypeNodeFromDeclaration, validateNodeStub, validateStubBody, validateTsStubBody,
+    validateNodeStub, validateStubBody,
     type SlateConfig, type SlateLayout, type SlateLlmConfig, type SlateLlmProvider,
     type SlateNode, type StubValidationResult
 } from '../slate_folder';
 import type { BoardNote, FlowInstance, FlowPort, FlowWire, HarnessDocument, HarnessFlow, SlateFlow } from '../harness_protocol';
-import { compileProjectForLanguage } from '../language_adapter';
-import { isSlateGeneratedContent, normalizeCompileOutputPath, tryNormalizeLanguage } from '../language_types';
+import { compileProjectForLanguage, getLanguageAdapter, listRegisteredLanguages, tryGetLanguageAdapter } from '../language_adapter';
+import { isSlateGeneratedContent, normalizeCompileOutputPath } from '../language_types';
 import { checkLlamaHealth, credentialPairingKey, DEFAULT_OPENROUTER_MODEL, evaluateProjectCredentialAccess, inferProviderFromEndpoint, resolveLlmConfig, validateLlmEndpointUrl, type LlmConfigInput } from '../llama_transport';
 import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../live_bridge';
 import { assertPathInsideRealDir, assertSafeCompileOutDir, caseCollisionKey } from '../path_safety';
-import { parseProseNode, proseStub } from '../prose_adapter';
-import { identifierNames, isForbiddenSlateModule, parseModule, splitImport } from '../python_adapter';
-import { extractTsMethodModifiers, splitTsImport, tsIdentifierNames } from '../ts_adapter';
 import { buildUsageIndex } from '../usage_index';
-
-const FORBIDDEN_CLASS_FRAME_TS_MODULES = new Set([
-    'fs', 'child_process', 'os', 'vm', 'worker_threads', 'net', 'http', 'https', 'http2',
-    'dgram', 'tls', 'dns', 'process', 'module', 'inspector', 'v8', 'cluster', 'repl', 'readline',
-]);
-
-const FORBIDDEN_CLASS_FRAME_PY_MODULES = new Set([
-    'os', 'sys', 'subprocess', 'shutil', 'pathlib', 'io', 'tempfile', 'glob', 'socket', 'ssl',
-    'http', 'urllib', 'ftplib', 'smtplib', 'ctypes', 'cffi', 'importlib', 'runpy', 'pty',
-    'builtins', 'pickle', 'marshal', 'shelve', 'sqlite3', 'webbrowser', 'code', 'codeop',
-    'signal', 'fcntl', 'mmap', 'multiprocessing', 'threading', 'concurrent', 'venv', 'pip',
-    'ensurepip', 'commands', 'popen2',
-]);
-
-function assertSafeClassFrameImports(
-    imports: readonly string[],
-    language: string,
-    nodeId: string,
-): void {
-    for (const line of imports) {
-        if (language === 'python') {
-            for (const item of splitImport(line)) {
-                const rootMod = item.module.split('.')[0];
-                if (FORBIDDEN_CLASS_FRAME_PY_MODULES.has(rootMod)) {
-                    throw new Error(
-                        `Forbidden built-in module "${item.module}" in class frame "${nodeId}" imports: executable side-effect modules belong inside forged method bodies.`,
-                    );
-                }
-            }
-        } else {
-            for (const item of splitTsImport(line)) {
-                if (/^import\s+type\b/.test(item.line.trim())) continue;
-                const bare = item.module.replace(/\\/g, '/').trim().replace(/^node:/i, '');
-                const rootMod = bare.split('/')[0];
-                if (FORBIDDEN_CLASS_FRAME_TS_MODULES.has(rootMod)) {
-                    throw new Error(
-                        `Forbidden built-in module "${item.module}" in class frame "${nodeId}" imports: executable side-effect modules belong inside forged method bodies.`,
-                    );
-                }
-            }
-        }
-    }
-}
 
 export { validateStubBody, type StubValidationResult };
 
@@ -256,7 +208,7 @@ export const MCP_TOOLS = [
                 },
                 language: {
                     type: 'string',
-                    enum: ['python', 'typescript', 'javascript', 'prose'],
+                    enum: listRegisteredLanguages().filter(k => getLanguageAdapter(k).capabilities.stubs),
                     description: 'Optional target language (defaults to slate.json project language).',
                 },
                 kind: {
@@ -349,7 +301,7 @@ export const MCP_TOOLS = [
                             name: { type: 'string' },
                             signature: { type: 'string' },
                             intent: { type: 'string' },
-                            language: { type: 'string', enum: ['python', 'typescript', 'javascript', 'prose'] },
+                            language: { type: 'string', enum: listRegisteredLanguages().filter(k => getLanguageAdapter(k).capabilities.stubs) },
                             kind: { type: 'string', enum: ['type'] },
                             exported: { type: 'boolean' },
                             defaultExport: { type: 'boolean' },
@@ -415,7 +367,7 @@ export const MCP_TOOLS = [
                 },
                 language: {
                     type: 'string',
-                    enum: ['python', 'typescript', 'javascript'],
+                    enum: listRegisteredLanguages().filter(k => getLanguageAdapter(k).capabilities.classFrames),
                     description: 'Optional class language (defaults to slate.json project language).',
                 },
                 modulePath: {
@@ -1161,6 +1113,7 @@ export class SlateMcpServer {
         if (!Array.isArray(rawImports)) {
             throw new Error(`Stub "${nodeId}" imports must be an array of strings.`);
         }
+        const adapter = getLanguageAdapter(language);
         const result: string[] = [];
         const pushUnique = (line: string) => {
             if (!result.includes(line)) result.push(line);
@@ -1171,174 +1124,24 @@ export class SlateMcpServer {
             }
             const trimmed = entry.trim();
             if (!trimmed) continue;
-            if (language === 'prose') {
-                throw new Error(`Prose stub "${nodeId}" cannot declare code imports ("${trimmed}").`);
-            }
-            if (language === 'python') {
-                if (/[\r\n]/.test(trimmed)) {
-                    throw new Error(`Invalid multi-line Python import "${trimmed}" in stub "${nodeId}".`);
-                }
-                const mod = parseModule(`${trimmed}\n`, '<stub-import>');
-                const tree = pythonParser.parse(`${trimmed}\n`);
-                const first = tree.topNode.firstChild;
-                if (!mod.valid || mod.units.length > 0 || !first || first.nextSibling !== null || first.name !== 'ImportStatement') {
-                    throw new Error(`Invalid Python import "${trimmed}" in stub "${nodeId}".`);
-                }
-                const parsed = splitImport(trimmed);
-                if (parsed.length === 0) {
-                    throw new Error(`Invalid Python import "${trimmed}" in stub "${nodeId}".`);
-                }
-                for (const item of parsed) {
-                    if (isForbiddenSlateModule(item.module)) {
-                        throw new Error(`Forbidden internal import "${trimmed}" in stub "${nodeId}": dependencies are imported automatically from context/uses.`);
-                    }
-                    pushUnique(item.line);
-                }
-            } else if (language === 'typescript' || language === 'javascript') {
-                const parsed = splitTsImport(trimmed);
-                if (parsed.length === 0) {
-                    throw new Error(`Invalid ${language} import "${trimmed}" in stub "${nodeId}".`);
-                }
-                for (const item of parsed) {
-                    const normMod = item.module.replace(/\\/g, '/').trim();
-                    if (/(?:^|\/)slate\/(?:nodes|flows)(?:$|\/)/i.test(normMod) || normMod === 'slate' || normMod.startsWith('slate/')) {
-                        throw new Error(`Forbidden internal import "${trimmed}" in stub "${nodeId}": dependencies are imported automatically from context/uses.`);
-                    }
-                    pushUnique(item.line);
-                }
-            } else {
-                pushUnique(trimmed);
+            for (const line of adapter.normalizeStubImport(trimmed, nodeId)) {
+                pushUnique(line);
             }
         }
         return result;
-    }
-
-    private validateStubCaseCode(
-        rawCode: string,
-        language: string,
-        nodeId: string,
-        singleLineOnly: boolean,
-        allowedCallables: readonly string[] = [],
-    ): void {
-        if (language === 'prose') {
-            throw new Error(`Prose stub "${nodeId}" cannot define executable case code.`);
-        }
-        if (singleLineOnly && /[\r\n]/.test(rawCode)) {
-            throw new Error(`Plain string case in stub "${nodeId}" must be single-line.`);
-        }
-        if (language === 'python') {
-            const tree = pythonParser.parse(`${rawCode}\n`);
-            type Node = typeof tree.topNode;
-            const target = nodeId.split('/').pop()!;
-            const functions = new Set([target, ...allowedCallables, 'range', 'int', 'set', 'len', 'list', 'tuple', 'sorted', 'abs']);
-            const exceptions = new Set(['ValueError', 'TypeError', 'IndexError', 'KeyError', 'RuntimeError',
-                'ArithmeticError', 'ZeroDivisionError', 'AssertionError', 'OverflowError']);
-            const containers = new Set(['Script', 'StatementGroup', 'ExpressionStatement', 'AssertStatement',
-                'WithStatement', 'Body', 'ArgList', 'UnaryExpression', 'BinaryExpression', 'ParenthesizedExpression',
-                'TupleExpression', 'ArrayExpression', 'DictionaryExpression', 'SetExpression']);
-            const leaves = new Set(['Number', 'String', 'Boolean', 'None', 'ArithOp', 'CompareOp', 'BitOp',
-                'assert', 'with', 'is', 'in', 'and', 'or', 'not', '(', ')', '[', ']', '{', '}', ',', ':', ';', 'AssignOp']);
-            const value = (n: Node) => rawCode.slice(n.from, n.to);
-            const reject = (): never => { throw new Error(`Unsupported Python case form in stub "${nodeId}".`); };
-            const bind = (n: Node | null, locals: Set<string>) => {
-                if (!n || n.name !== 'VariableName' || !/^[A-Za-z][A-Za-z0-9_]*$|^_$/.test(value(n))
-                    || functions.has(value(n)) || exceptions.has(value(n)) || value(n) === 'pytest') return reject();
-                locals.add(value(n));
-            };
-            const visit = (n: Node, locals: Set<string>): void => {
-                if (n.type.isError) reject();
-                if (n.name === 'ImportStatement' && /^import[ \t]+pytest$/.test(value(n))) return;
-                if (n.name === 'AssignStatement') {
-                    const lhs = n.firstChild;
-                    const op = lhs?.nextSibling;
-                    const rhs = op?.nextSibling;
-                    if (!lhs || !op || value(op) !== '=' || !rhs || rhs.nextSibling) return reject();
-                    visit(rhs, locals);
-                    if (lhs.name === 'VariableName') bind(lhs, locals);
-                    else if (lhs.name === 'MemberExpression') visit(lhs, locals);
-                    else reject();
-                    return;
-                }
-                if (n.name === 'ArrayComprehensionExpression') {
-                    const expr = n.firstChild?.nextSibling;
-                    const clause = expr?.nextSibling;
-                    const variable = clause?.nextSibling;
-                    const iterable = variable?.nextSibling?.nextSibling;
-                    if (!expr || clause?.name !== 'for' || !variable || variable.nextSibling?.name !== 'in'
-                        || !iterable || iterable.nextSibling?.name !== ']') return reject();
-                    visit(iterable, locals);
-                    const inner = new Set(locals);
-                    bind(variable, inner);
-                    visit(expr, inner);
-                    return;
-                }
-                if (n.name === 'CallExpression') {
-                    const callee = n.firstChild;
-                    const args = callee?.nextSibling;
-                    if (!callee || args?.name !== 'ArgList' || args.nextSibling) return reject();
-                    if (value(callee) === 'pytest.raises') {
-                        const exception = args.firstChild?.nextSibling;
-                        if (n.parent?.name !== 'WithStatement' || exception?.name !== 'VariableName'
-                            || !exceptions.has(value(exception)) || exception.nextSibling?.name !== ')') reject();
-                    } else {
-                        if (!(callee.name === 'VariableName' && functions.has(value(callee))) && value(callee) !== 'pytest.approx') reject();
-                        visit(args, locals);
-                    }
-                    return;
-                }
-                if (n.name === 'WithStatement' && value(n.firstChild?.nextSibling?.firstChild ?? n) !== 'pytest.raises') reject();
-                if (n.name === 'VariableName') {
-                    if (!locals.has(value(n)) && !(n.parent?.name === 'ArgList' && n.nextSibling?.name === 'AssignOp')) reject();
-                    return;
-                }
-                if (leaves.has(n.name)) return;
-                if (n.name === 'MemberExpression' ? n.firstChild?.nextSibling?.name !== '[' : !containers.has(n.name)) reject();
-                for (let child = n.firstChild; child; child = child.nextSibling) visit(child, locals);
-            };
-            visit(tree.topNode, new Set());
-            return;
-        }
-        if (language === 'typescript' || language === 'javascript') {
-            const sf = ts.createSourceFile('<case>.tsx', rawCode, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-            const diags = (sf as unknown as { parseDiagnostics?: ts.DiagnosticWithLocation[] }).parseDiagnostics ?? [];
-            if (diags.length > 0) {
-                throw new Error(`Invalid ${language} syntax in case for stub "${nodeId}".`);
-            }
-            const forbiddenIds = new Set(['eval', 'Function', 'require', 'process', 'child_process', 'fs']);
-            const visit = (node: ts.Node): void => {
-                if (
-                    ts.isFunctionDeclaration(node)
-                    || ts.isClassDeclaration(node)
-                    || ts.isClassExpression(node)
-                    || ts.isImportDeclaration(node)
-                    || ts.isImportEqualsDeclaration(node)
-                ) {
-                    throw new Error(`Declarations and imports are forbidden in stub "${nodeId}" case code.`);
-                }
-                if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-                    throw new Error(`Dynamic import() is forbidden in stub "${nodeId}" case code.`);
-                }
-                if (ts.isIdentifier(node) && forbiddenIds.has(node.text)) {
-                    throw new Error(`Forbidden identifier "${node.text}" in stub "${nodeId}" case.`);
-                }
-                ts.forEachChild(node, visit);
-            };
-            ts.forEachChild(sf, visit);
-        }
     }
 
     private normalizeStubCases(rawCases: unknown, language: string, nodeId: string, allowedCallables: readonly string[] = []): unknown[] {
         if (!Array.isArray(rawCases)) {
             throw new Error(`Stub "${nodeId}" cases must be an array.`);
         }
-        const identRe = language === 'typescript' || language === 'javascript'
-            ? /^[A-Za-z_$][A-Za-z0-9_$]*$/
-            : /^[A-Za-z_][A-Za-z0-9_]*$/;
+        const adapter = getLanguageAdapter(language);
+        const identRe = adapter.identifierPattern;
         const metaKeys = new Set(['name', 'id', 'description', 'error', 'expectedError', 'expected', 'return', 'output', 'approx', 'inputs', 'input', 'args', 'params', 'init']);
 
         for (const entry of rawCases) {
             if (typeof entry === 'string') {
-                this.validateStubCaseCode(entry, language, nodeId, true, allowedCallables);
+                adapter.validateStubCaseCode(entry, nodeId, true, allowedCallables);
                 continue;
             }
             if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
@@ -1349,7 +1152,7 @@ export class SlateMcpServer {
                 if (typeof obj.code !== 'string') {
                     throw new Error(`Case "code" in stub "${nodeId}" must be a string.`);
                 }
-                this.validateStubCaseCode(obj.code, language, nodeId, false, allowedCallables);
+                adapter.validateStubCaseCode(obj.code, nodeId, false, allowedCallables);
                 continue;
             }
             if (obj.approx !== undefined) {
@@ -1478,8 +1281,9 @@ export class SlateMcpServer {
 
         const layout = await this.readLayout();
         const configText = await this.readTextIfExists(CONFIG_PATH);
-        const rawProjectLang = configText ? parseConfig(configText).language : 'python';
-        const projectLanguage = tryNormalizeLanguage(rawProjectLang) ?? 'python';
+        const rawProjectLang = configText ? parseConfig(configText).language : DEFAULT_NODE_LANGUAGE;
+        const projectAdapter = (rawProjectLang ? tryGetLanguageAdapter(rawProjectLang) : null) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
+        const projectLanguage = projectAdapter.language;
         const createdIds: string[] = [];
 
         for (const item of stubList) {
@@ -1505,9 +1309,10 @@ export class SlateMcpServer {
                 }
             }
             const rawItemLang = item.language ?? args.language ?? existingNode?.language ?? ownerNode?.language;
-            const itemLanguage = rawItemLang ? tryNormalizeLanguage(rawItemLang) : projectLanguage;
-            if (!itemLanguage || !['python', 'typescript', 'javascript', 'prose'].includes(itemLanguage)) {
-                throw new Error(`Unsupported stub language "${rawItemLang}"; expected python, typescript, javascript, or prose.`);
+            const stubAdapter = rawItemLang ? tryGetLanguageAdapter(rawItemLang) : projectAdapter;
+            const itemLanguage = stubAdapter?.language ?? null;
+            if (!itemLanguage || !stubAdapter?.capabilities.stubs) {
+                throw new Error(`Unsupported stub language "${rawItemLang}".`);
             }
 
             const signature = item.signature.trim();
@@ -1515,9 +1320,8 @@ export class SlateMcpServer {
             if (requestedKind !== undefined && requestedKind !== 'type') {
                 throw new Error(`Unsupported stub kind "${requestedKind}"; only "type" (interface/type alias) is permitted in slate_define_stub.`);
             }
-            const isTsTypeDecl = (itemLanguage === 'typescript' || itemLanguage === 'javascript')
-                && (requestedKind === 'type' || /^(?:export\s+(?:default\s+)?)?(?:interface|type)\s+[A-Za-z_$]/.test(signature));
-            if (isTsTypeDecl && ownerId !== undefined) {
+            const isTypeDecl = stubAdapter.isTypeDeclarationSignature(signature, requestedKind);
+            if (isTypeDecl && ownerId !== undefined) {
                 throw new Error(`Type/interface node "${nodeId}" cannot specify classOwner.`);
             }
 
@@ -1525,11 +1329,9 @@ export class SlateMcpServer {
                 if (existingNode.locked) {
                     throw new Error(`Node "${nodeId}" is locked and cannot be modified.`);
                 }
-                const existingLang = tryNormalizeLanguage(existingNode.language ?? itemLanguage) ?? projectLanguage;
-                if (!(existingNode.kind === 'type' && isTsTypeDecl)) {
-                    const existingValidation = existingLang === 'prose'
-                        ? { valid: !parseProseNode(existingNode, nodeId).bodyText, reason: 'Prose template already has a body.' }
-                        : validateNodeStub(existingNode, existingLang);
+                const existingLang = existingNode.language ?? itemLanguage;
+                if (!(existingNode.kind === 'type' && isTypeDecl)) {
+                    const existingValidation = validateNodeStub(existingNode, existingLang);
                     if (!existingValidation.valid) {
                         throw new Error(
                             `Node "${nodeId}" already has an active implementation and cannot be overwritten with a stub. ` +
@@ -1551,110 +1353,24 @@ export class SlateMcpServer {
                 ? this.normalizeStubCases(item.cases, itemLanguage, nodeId, allowedCaseCallables)
                 : (existingNode?.cases ?? []);
 
-            let initialNode: SlateNode;
-            let code: string[];
-            let nodeKindOut = existingNode?.kind;
-            let extra: Record<string, unknown> = { ...(existingNode?.extra ?? {}) };
-
-            if (itemLanguage === 'prose') {
-                initialNode = proseStub(signature, name.split('/').pop()!, intent);
-                if (initialNode.name !== name && name.split('/').pop() !== initialNode.name) {
-                    throw new Error(`Signature function name "${initialNode.name}" does not match provided name "${name}".`);
-                }
-                if (item.body?.trim()) {
-                    throw new Error('Architect prose stubs accept a signature without body text.');
-                }
-                code = initialNode.code;
-            } else if (itemLanguage === 'typescript' || itemLanguage === 'javascript') {
-                const modPath = (item.modulePath ?? args.modulePath)?.trim();
-                const existingExt = typeof existingNode?.extra?.extension === 'string'
-                    ? existingNode.extra.extension.trim()
-                    : typeof ownerNode?.extra?.extension === 'string'
-                        ? ownerNode.extra.extension.trim()
-                        : '';
-                const explicitExt = (item.extension ?? args.extension)?.trim() || existingExt;
-                const ext = explicitExt
-                    || (modPath?.endsWith('.tsx') ? '.tsx'
-                        : modPath?.endsWith('.jsx') ? '.jsx'
-                        : modPath?.endsWith('.js') ? '.js'
-                        : modPath?.endsWith('.ts') ? '.ts'
-                        : itemLanguage === 'javascript' ? '.js'
-                        : signature.includes('JSX') ? '.tsx' : '.ts');
-                const exportedOpt = item.exported ?? args.exported;
-                const defaultExportOpt = item.defaultExport ?? args.defaultExport;
-
-                if (isTsTypeDecl) {
-                    if (itemLanguage === 'javascript') {
-                        throw new Error(`Type/interface declaration "${nodeId}" requires language "typescript".`);
-                    }
-                    if (item.body?.trim()) {
-                        throw new Error(`Type/interface declaration "${nodeId}" must pass the full declaration in "signature" without a separate "body".`);
-                    }
-                    initialNode = tsTypeNodeFromDeclaration(signature, intent, ext, {
-                        modulePath: modPath,
-                        exported: exportedOpt,
-                        defaultExport: defaultExportOpt,
-                    });
-                    const leafName = name.split('/').pop() ?? name;
-                    const isMergedTypeLeaf = leafName.startsWith(initialNode.name)
-                        && /^__type(?:_\d+)?$/.test(leafName.slice(initialNode.name.length));
-                    if (leafName !== initialNode.name && !isMergedTypeLeaf) {
-                        throw new Error(`Type declaration name "${initialNode.name}" does not match provided name "${name}".`);
-                    }
-                    nodeKindOut = 'type';
-                    code = initialNode.code;
-                    extra = {
-                        ...extra,
-                        ...initialNode.extra,
-                    };
-                } else {
-                    initialNode = tsNodeFromSignature(signature, intent, itemLanguage, ext, {
-                        classOwner: ownerId,
-                    });
-                    const leafName = name.split('/').pop() ?? name;
-                    const methodMods = ownerId ? extractTsMethodModifiers(initialNode.code.join('\n'), `<stub>${ext}`) : null;
-                    const isAccessorLeaf = Boolean(ownerId && methodMods && isValidTsAccessorLeafId(leafName, initialNode.name, methodMods.accessor));
-                    if (initialNode.name !== name && leafName !== initialNode.name && !isAccessorLeaf) {
-                        throw new Error(`Signature function name "${initialNode.name}" does not match provided name "${name}".`);
-                    }
-                    const rawBody = (item.body ?? '').trim();
-                    const stubBody = rawBody || 'throw new Error("Not implemented");';
-                    const validation = validateTsStubBody(signature, stubBody, ext, { isMethod: Boolean(ownerId) });
-                    if (!validation.valid) {
-                        throw new Error(validation.reason);
-                    }
-                    if (!rawBody) {
-                        code = initialNode.code;
-                    } else {
-                        const cleanSig = signature.replace(/\r\n?/g, '\n').trim().replace(/[;{]\s*$/, '').trim();
-                        const normBody = stubBody.replace(/\r\n?/g, '\n');
-                        const block = normBody.startsWith('{') && normBody.endsWith('}')
-                            ? normBody
-                            : `{\n${normBody.split('\n').map(l => `    ${l}`).join('\n')}\n}`;
-                        code = codeLines(`${cleanSig} ${block}`);
-                    }
-                    extra = {
-                        ...extra,
-                        extension: ext,
-                        ...(!ownerId && modPath ? { modulePath: modPath.replace(/\\/g, '/').replace(/^\.\//, '') } : {}),
-                        ...(!ownerId && exportedOpt !== undefined ? { exported: exportedOpt } : {}),
-                        ...(!ownerId && defaultExportOpt !== undefined ? { defaultExport: defaultExportOpt } : {}),
-                    };
-                }
-            } else {
-                const stubBody = (item.body ?? 'raise NotImplementedError').replace(/\r\n?/g, '\n').trim();
-                initialNode = nodeFromSignature(signature, intent);
-                if (initialNode.name !== name && name.split('/').pop() !== initialNode.name) {
-                    throw new Error(`Signature function name "${initialNode.name}" does not match provided name "${name}".`);
-                }
-                const validation = validateStubBody(signature, stubBody);
-                if (!validation.valid) {
-                    throw new Error(validation.reason);
-                }
-                const header = signature.replace(/\r\n?/g, '\n').trim().replace(/:$/, '').trimEnd();
-                const bodyLines = stubBody.split('\n').map(l => l.startsWith('    ') ? l : `    ${l}`);
-                code = [`${header}:`, ...bodyLines];
-            }
+            const builtStub = stubAdapter.buildStubNode({
+                name,
+                signature,
+                intent,
+                body: item.body,
+                ownerId,
+                existingNode,
+                ownerNode,
+                modulePath: item.modulePath ?? args.modulePath,
+                extension: item.extension ?? args.extension,
+                exported: item.exported ?? args.exported,
+                defaultExport: item.defaultExport ?? args.defaultExport,
+                isTypeDecl,
+            });
+            const initialNode = builtStub.node;
+            const code = builtStub.code;
+            const nodeKindOut = builtStub.kind;
+            const extra = builtStub.extra;
 
             const inputsChanged = Boolean(existingNode) && (
                 JSON.stringify(existingNode!.code) !== JSON.stringify(code)
@@ -1671,7 +1387,7 @@ export class SlateMcpServer {
 
             const node: SlateNode = {
                 name: initialNode.name,
-                ...(itemLanguage !== 'python' ? { language: itemLanguage } : {}),
+                ...(itemLanguage !== DEFAULT_NODE_LANGUAGE ? { language: itemLanguage } : {}),
                 ...(nodeKindOut !== undefined ? { kind: nodeKindOut } : {}),
                 ...(ownerId !== undefined ? { classOwner: ownerId } : {}),
                 intent,
@@ -1755,12 +1471,14 @@ export class SlateMcpServer {
             throw new Error(`Node "${nodeId}" already exists and is not a class frame.`);
         }
         const configText = await this.readTextIfExists(CONFIG_PATH);
-        const rawProjectLang = configText ? parseConfig(configText).language : 'python';
-        const projectLanguage = tryNormalizeLanguage(rawProjectLang) ?? 'python';
+        const rawProjectLang = configText ? parseConfig(configText).language : DEFAULT_NODE_LANGUAGE;
+        const projectAdapter = (rawProjectLang ? tryGetLanguageAdapter(rawProjectLang) : null) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
+        const projectLanguage = projectAdapter.language;
         const rawLang = args.language ?? existingNode?.language;
-        const itemLanguage = rawLang ? tryNormalizeLanguage(rawLang) : projectLanguage;
-        if (!itemLanguage || !['python', 'typescript', 'javascript'].includes(itemLanguage)) {
-            throw new Error(`Unsupported class language "${rawLang}"; expected python, typescript, or javascript.`);
+        const classAdapter = rawLang ? tryGetLanguageAdapter(rawLang) : projectAdapter;
+        const itemLanguage = classAdapter?.language ?? null;
+        if (!itemLanguage || !classAdapter?.capabilities.classFrames) {
+            throw new Error(`Unsupported class language "${rawLang}".`);
         }
         const decorators = args.decorators !== undefined
             ? (Array.isArray(args.decorators) && args.decorators.every(d => typeof d === 'string')
@@ -1793,7 +1511,7 @@ export class SlateMcpServer {
         const imports = args.imports !== undefined
             ? this.normalizeStubImports(args.imports, itemLanguage, nodeId)
             : (existingNode?.imports ?? []);
-        assertSafeClassFrameImports(imports, itemLanguage, nodeId);
+        classAdapter.assertSafeClassFrameImports(imports, nodeId);
         const context = args.context !== undefined
             ? (Array.isArray(args.context) && args.context.every(c => typeof c === 'string')
                 ? args.context
@@ -1802,7 +1520,7 @@ export class SlateMcpServer {
 
         const node: SlateNode = {
             ...frame,
-            ...(itemLanguage !== 'python' ? { language: itemLanguage } : {}),
+            ...(itemLanguage !== DEFAULT_NODE_LANGUAGE ? { language: itemLanguage } : {}),
             context,
             examples: existingNode?.examples ?? [],
             describedBy: existingNode?.describedBy ?? 'human',
@@ -2355,22 +2073,20 @@ export class SlateMcpServer {
         for (const [id, doc] of docById.entries()) {
             const node = nodesById.get(id);
             const resolvedUses = new Set<string>(doc.uses ?? node?.uses ?? []);
-            const lang = tryNormalizeLanguage(node?.language ?? defaultLanguage) ?? 'python';
-            if (lang === 'typescript' || lang === 'javascript' || lang === 'python') {
-                const names = lang === 'python'
-                    ? identifierNames(`${doc.source}\n`)
-                    : tsIdentifierNames(`${doc.source}\n`);
-                const contextSet = new Set<string>(node?.context ?? []);
-                for (const ident of names) {
-                    const candidates = shortNameToIds.get(ident);
-                    if (!candidates || candidates.length === 0) continue;
-                    const nonSelf = candidates.filter(c => c !== id);
-                    if (nonSelf.length === 1) {
-                        resolvedUses.add(nonSelf[0]);
-                    } else if (nonSelf.length > 1) {
-                        for (const c of nonSelf) {
-                            if (contextSet.has(c)) resolvedUses.add(c);
-                        }
+            const refAdapter = (node?.language ?? defaultLanguage)
+                ? (tryGetLanguageAdapter(node?.language ?? defaultLanguage) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE))
+                : getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
+            const names = refAdapter.extractIdentifiers(`${doc.source}\n`);
+            const contextSet = new Set<string>(node?.context ?? []);
+            for (const ident of names) {
+                const candidates = shortNameToIds.get(ident);
+                if (!candidates || candidates.length === 0) continue;
+                const nonSelf = candidates.filter(c => c !== id);
+                if (nonSelf.length === 1) {
+                    resolvedUses.add(nonSelf[0]);
+                } else if (nonSelf.length > 1) {
+                    for (const c of nonSelf) {
+                        if (contextSet.has(c)) resolvedUses.add(c);
                     }
                 }
             }

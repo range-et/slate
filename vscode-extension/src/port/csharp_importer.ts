@@ -5,7 +5,7 @@ import {
     type CSharpUsing,
 } from '../csharp_adapter';
 import { codeLines } from '../language_types';
-import type { NodeKind, SlateNode } from '../slate_folder';
+import type { NodeKind, SlateNode } from '../slate_model';
 import type { PortReport } from './python_importer';
 
 export const PRELUDE = '_prelude';

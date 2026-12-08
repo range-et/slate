@@ -1,0 +1,451 @@
+import type { BoardNote, CanvasRef, NodeVerificationResult, Placeholder, Point } from './harness_protocol';
+import {
+    FORMAT_VERSION,
+    SlateFormatError,
+    type CanonicalLanguage,
+} from './language_types';
+
+// Pure workspace model & JSON/path helpers for `slate/`: zero parser or language-adapter dependencies.
+
+export const SLATE_DIR = 'slate';
+export const NODES_DIR = `${SLATE_DIR}/nodes`;
+export const CONFIG_PATH = `${SLATE_DIR}/slate.json`;
+export const LAYOUT_PATH = `${SLATE_DIR}/layout.json`;
+export const DEFAULT_NODE_LANGUAGE: CanonicalLanguage = 'python';
+
+export type SlateLlmProvider = 'llama.cpp' | 'ollama' | 'openrouter' | 'openai-compatible';
+
+export interface SlateLlmConfig {
+    provider?: SlateLlmProvider;
+    endpoint?: string;
+    model?: string;
+    apiKeyEnv?: string;
+    concurrency?: number;
+    timeoutSeconds?: number;
+    outputTokens?: number;
+    contextWindow?: number;
+    inputBudgetTokens?: number;
+}
+
+export interface SlateCiConfig {
+    srcRoots?: string[];
+    testRoots?: string[];
+    requireTests?: boolean;
+    allowLibraryInOutDir?: boolean;
+}
+
+export type ValidateCallMode = 'strict' | 'lax' | 'off';
+
+export interface SlateVerificationConfig {
+    validateCall?: ValidateCallMode;
+}
+
+export interface SlateConfig {
+    slate: 3;
+    name: string;
+    language: string;
+    compile?: { outDir: string };
+    /** Read-only library files (relative to the project root), callable from flows and refs. */
+    library?: string[];
+    /** Optional Python interpreter path (e.g. ".venv/bin/python" or ".venv/Scripts/python.exe"). */
+    pythonPath?: string;
+    /** Optional 4-pillar CI/CD scoping configuration. */
+    ci?: SlateCiConfig;
+    /** Optional verification behavior configuration. */
+    verification?: SlateVerificationConfig;
+    /** Non-secret LLM provider/endpoint settings for local or remote OpenAI-compatible servers. */
+    llm?: SlateLlmConfig;
+}
+
+export interface SlateLayout {
+    positions: Record<string, Point>;
+    notes: BoardNote[];
+    refs: CanvasRef[];
+    placeholders: Placeholder[];
+    mapPositions: Record<string, Point>;
+    flowPositions: Record<string, Record<string, Point>>;
+}
+
+export type NodeKind = 'prelude' | 'epilogue' | 'class' | 'type';
+
+export interface SlateNode {
+    name: string;
+    language?: string;
+    intent: string;
+    contract: string;
+    context: string[];
+    cases?: unknown[];
+    check?: string[];
+    verification?: NodeVerificationResult;
+    examples: string[];
+    describedBy?: 'human' | 'llama';
+    locked: boolean;
+    /** Special node kind: `prelude`/`epilogue` module state, `class` frame container, or `type` TS interface/type declaration. */
+    kind?: NodeKind;
+    /** Owning class frame node ID when this atomic node is a class method. */
+    classOwner?: string;
+    /** Compile order within the output module (importer-assigned); otherwise node id order. */
+    order?: number;
+    imports: string[];
+    /** Node ids this node references; compile turns cross-module ones into imports. */
+    uses: string[];
+    code: string[];
+    /** Unknown keys, preserved on write. */
+    extra: Record<string, unknown>;
+}
+
+const NODE_KEYS = ['slate', 'name', 'language', 'kind', 'classOwner', 'intent', 'contract', 'context', 'cases', 'check', 'verification', 'examples', 'describedBy', 'locked', 'order', 'imports', 'uses', 'code'];
+const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stringList(value: unknown, label: string): string[] {
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) {
+        throw new SlateFormatError(`${label} must be a list of strings`);
+    }
+    return value;
+}
+
+function optionalString(value: unknown, label: string): string {
+    if (value === undefined) return '';
+    if (typeof value !== 'string') throw new SlateFormatError(`${label} must be a string`);
+    return value;
+}
+
+const LLM_PROVIDERS = new Set<SlateLlmProvider>(['llama.cpp', 'ollama', 'openrouter', 'openai-compatible']);
+const SECRET_LLM_KEYS = new Set(['apikey', 'api_key', 'token', 'secret', 'authorization']);
+const ENV_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function boundedInteger(value: unknown, label: string, min: number, max?: number): number {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < min || (max !== undefined && value > max)) {
+        const range = max !== undefined ? `between ${min} and ${max}` : `>= ${min}`;
+        throw new SlateFormatError(`${label} must be an integer ${range}`);
+    }
+    return value;
+}
+
+function parseLlmConfig(value: unknown): SlateLlmConfig {
+    if (!isRecord(value)) throw new SlateFormatError('slate.json llm must be an object');
+    for (const key of Object.keys(value)) {
+        if (SECRET_LLM_KEYS.has(key.toLowerCase())) {
+            throw new SlateFormatError('slate.json llm must not contain raw API keys; set "apiKeyEnv" to an environment variable name instead.');
+        }
+    }
+    const llm: SlateLlmConfig = {};
+    if (value.provider !== undefined) {
+        if (typeof value.provider !== 'string' || !LLM_PROVIDERS.has(value.provider as SlateLlmProvider)) {
+            throw new SlateFormatError('slate.json llm.provider must be one of "llama.cpp", "ollama", "openrouter", or "openai-compatible"');
+        }
+        llm.provider = value.provider as SlateLlmProvider;
+    }
+    if (value.endpoint !== undefined) {
+        if (typeof value.endpoint !== 'string') throw new SlateFormatError('slate.json llm.endpoint must be a string');
+        const endpoint = value.endpoint.trim();
+        if (!/^https?:\/\//i.test(endpoint)) {
+            throw new SlateFormatError('slate.json llm.endpoint must start with http:// or https://');
+        }
+        try {
+            new URL(endpoint);
+        } catch {
+            throw new SlateFormatError('slate.json llm.endpoint must be a valid URL');
+        }
+        llm.endpoint = endpoint;
+    }
+    if (value.model !== undefined) {
+        if (typeof value.model !== 'string' || !value.model.trim()) {
+            throw new SlateFormatError('slate.json llm.model must be a non-empty string');
+        }
+        llm.model = value.model.trim();
+    }
+    if (value.apiKeyEnv !== undefined) {
+        if (typeof value.apiKeyEnv !== 'string') {
+            throw new SlateFormatError('slate.json llm.apiKeyEnv must be an environment variable name');
+        }
+        const envName = value.apiKeyEnv.trim();
+        if (/^(?:sk-|bearer\s+)/i.test(envName) || !ENV_VAR_NAME.test(envName)) {
+            throw new SlateFormatError('slate.json llm.apiKeyEnv must be an environment variable name (e.g. "OPENROUTER_API_KEY"), not a raw API key');
+        }
+        llm.apiKeyEnv = envName;
+    }
+    if (value.concurrency !== undefined) {
+        llm.concurrency = boundedInteger(value.concurrency, 'slate.json llm.concurrency', 1, 16);
+    }
+    if (value.timeoutSeconds !== undefined) {
+        llm.timeoutSeconds = boundedInteger(value.timeoutSeconds, 'slate.json llm.timeoutSeconds', 5);
+    }
+    if (value.outputTokens !== undefined) {
+        llm.outputTokens = boundedInteger(value.outputTokens, 'slate.json llm.outputTokens', 64);
+    }
+    if (value.contextWindow !== undefined) {
+        llm.contextWindow = boundedInteger(value.contextWindow, 'slate.json llm.contextWindow', 1024);
+    }
+    if (value.inputBudgetTokens !== undefined) {
+        llm.inputBudgetTokens = boundedInteger(value.inputBudgetTokens, 'slate.json llm.inputBudgetTokens', 256);
+    }
+    return llm;
+}
+
+function parseRootList(value: unknown, label: string): string[] {
+    const items = stringList(value, label);
+    return items.map(raw => {
+        if (/[\0\r\n]/.test(raw)) {
+            throw new SlateFormatError(`${label} entries must not contain control characters`);
+        }
+        const norm = raw.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+        if (!norm) {
+            throw new SlateFormatError(`${label} entries must be non-empty relative paths`);
+        }
+        if (norm.startsWith('/') || /^[A-Za-z]:/.test(norm)) {
+            throw new SlateFormatError(`${label} entries must be relative paths (got "${raw}")`);
+        }
+        const segments = norm.split('/');
+        if (segments.some(seg => seg === '..' || seg === '.')) {
+            throw new SlateFormatError(`${label} entries must not contain "." or ".." path segments (got "${raw}")`);
+        }
+        return norm;
+    });
+}
+
+function parseCiConfig(value: unknown): SlateCiConfig {
+    if (!isRecord(value)) throw new SlateFormatError('slate.json ci must be an object');
+    const ci: SlateCiConfig = {};
+    if (value.srcRoots !== undefined) {
+        ci.srcRoots = parseRootList(value.srcRoots, 'slate.json ci.srcRoots');
+    }
+    if (value.testRoots !== undefined) {
+        ci.testRoots = parseRootList(value.testRoots, 'slate.json ci.testRoots');
+    }
+    if (value.requireTests !== undefined) {
+        if (typeof value.requireTests !== 'boolean') {
+            throw new SlateFormatError('slate.json ci.requireTests must be true or false');
+        }
+        ci.requireTests = value.requireTests;
+    }
+    if (value.allowLibraryInOutDir !== undefined) {
+        if (typeof value.allowLibraryInOutDir !== 'boolean') {
+            throw new SlateFormatError('slate.json ci.allowLibraryInOutDir must be true or false');
+        }
+        ci.allowLibraryInOutDir = value.allowLibraryInOutDir;
+    }
+    return ci;
+}
+
+const VALIDATE_CALL_MODES = new Set<ValidateCallMode>(['strict', 'lax', 'off']);
+
+function parseVerificationConfig(value: unknown): SlateVerificationConfig {
+    if (!isRecord(value)) throw new SlateFormatError('slate.json verification must be an object');
+    const verification: SlateVerificationConfig = {};
+    if (value.validateCall !== undefined) {
+        if (typeof value.validateCall !== 'string' || !VALIDATE_CALL_MODES.has(value.validateCall as ValidateCallMode)) {
+            throw new SlateFormatError('slate.json verification.validateCall must be "strict", "lax", or "off"');
+        }
+        verification.validateCall = value.validateCall as ValidateCallMode;
+    }
+    return verification;
+}
+
+function parsePythonPath(value: unknown): string {
+    if (typeof value !== 'string' || /[\0\r\n]/.test(value) || !value.trim()) {
+        throw new SlateFormatError('slate.json pythonPath must be a non-empty string');
+    }
+    return value.trim();
+}
+
+export function parseConfig(text: string): SlateConfig {
+    let value: unknown;
+    try {
+        value = JSON.parse(text);
+    } catch (error) {
+        throw new SlateFormatError(`slate.json is not valid JSON: ${(error as Error).message}`);
+    }
+    if (!isRecord(value)) throw new SlateFormatError('slate.json must be an object');
+    if (value.slate !== FORMAT_VERSION) throw new SlateFormatError(`slate.json must declare "slate": ${FORMAT_VERSION}`);
+    if (typeof value.name !== 'string' || !value.name.trim()) throw new SlateFormatError('slate.json needs a name');
+    const language = value.language === undefined ? DEFAULT_NODE_LANGUAGE : value.language;
+    if (typeof language !== 'string') throw new SlateFormatError('slate.json language must be a string');
+    const config: SlateConfig = { slate: FORMAT_VERSION, name: value.name, language };
+    if (value.compile !== undefined) {
+        if (!isRecord(value.compile) || typeof value.compile.outDir !== 'string') {
+            throw new SlateFormatError('slate.json compile.outDir must be a string');
+        }
+        config.compile = { outDir: value.compile.outDir };
+    }
+    if (value.library !== undefined) config.library = stringList(value.library, 'slate.json library');
+    if (value.pythonPath !== undefined) config.pythonPath = parsePythonPath(value.pythonPath);
+    if (value.ci !== undefined) config.ci = parseCiConfig(value.ci);
+    if (value.verification !== undefined) config.verification = parseVerificationConfig(value.verification);
+    if (value.llm !== undefined) config.llm = parseLlmConfig(value.llm);
+    return config;
+}
+
+export function serializeConfig(config: SlateConfig): string {
+    const value: Record<string, unknown> = {
+        slate: FORMAT_VERSION,
+        name: config.name,
+        language: config.language,
+    };
+    if (config.compile !== undefined) value.compile = { outDir: config.compile.outDir };
+    if (config.library !== undefined) value.library = config.library;
+    if (config.pythonPath !== undefined) value.pythonPath = parsePythonPath(config.pythonPath);
+    if (config.ci !== undefined) value.ci = parseCiConfig(config.ci);
+    if (config.verification !== undefined) value.verification = parseVerificationConfig(config.verification);
+    if (config.llm !== undefined) value.llm = parseLlmConfig(config.llm);
+    return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+export function emptyLayout(): SlateLayout {
+    return { positions: {}, notes: [], refs: [], placeholders: [], mapPositions: {}, flowPositions: {} };
+}
+
+function points(value: unknown): Record<string, Point> {
+    const result: Record<string, Point> = {};
+    if (!isRecord(value)) return result;
+    for (const [id, point] of Object.entries(value)) {
+        if (isRecord(point) && Number.isFinite(point.x) && Number.isFinite(point.y)) result[id] = { x: point.x as number, y: point.y as number };
+    }
+    return result;
+}
+
+export function parseLayout(text: string | undefined): SlateLayout {
+    if (text === undefined || !text.trim()) return emptyLayout();
+    const value: unknown = JSON.parse(text);
+    if (!isRecord(value)) throw new SlateFormatError('layout.json must be an object');
+    const positions = points(value.positions);
+    const notes = Array.isArray(value.notes)
+        ? value.notes.filter((note): note is BoardNote => isRecord(note)
+            && typeof note.id === 'string' && typeof note.title === 'string' && typeof note.body === 'string'
+            && (note.attachedTo === null || typeof note.attachedTo === 'string'))
+        : [];
+    const refs = Array.isArray(value.refs)
+        ? value.refs.filter((ref): ref is CanvasRef => isRecord(ref) && typeof ref.id === 'string' && typeof ref.target === 'string')
+            .map(ref => ({ id: ref.id, target: ref.target }))
+        : [];
+    const placeholders = Array.isArray(value.placeholders)
+        ? value.placeholders.filter((item): item is Placeholder => isRecord(item) && typeof item.id === 'string' && typeof item.name === 'string'
+            && (item.signature === undefined || typeof item.signature === 'string'))
+            .map(item => item.signature ? { id: item.id, name: item.name, signature: item.signature } : { id: item.id, name: item.name })
+        : [];
+    const flowPositions: SlateLayout['flowPositions'] = {};
+    if (isRecord(value.flowPositions)) for (const [flow, entries] of Object.entries(value.flowPositions)) flowPositions[flow] = points(entries);
+    return { positions, notes, refs, placeholders, mapPositions: points(value.mapPositions), flowPositions };
+}
+
+/** Empty sections are omitted so older layout files stay unchanged; layout keeps placement only. */
+export function serializeLayout(layout: SlateLayout): string {
+    const value: Record<string, unknown> = { positions: layout.positions, notes: layout.notes };
+    if (layout.refs.length) value.refs = layout.refs;
+    if (layout.placeholders.length) value.placeholders = layout.placeholders;
+    if (Object.keys(layout.mapPositions).length) value.mapPositions = layout.mapPositions;
+    if (Object.keys(layout.flowPositions).length) value.flowPositions = layout.flowPositions;
+    return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+export function parseNode(text: string): SlateNode {
+    let value: unknown;
+    try {
+        value = JSON.parse(text);
+    } catch (error) {
+        throw new SlateFormatError(`not valid JSON: ${(error as Error).message}`);
+    }
+    if (!isRecord(value)) throw new SlateFormatError('a node must be a JSON object');
+    if (value.slate !== FORMAT_VERSION) throw new SlateFormatError(`a node must declare "slate": ${FORMAT_VERSION}`);
+    if (typeof value.name !== 'string' || !NAME.test(value.name)) throw new SlateFormatError('name must be an identifier');
+    if (value.language !== undefined && typeof value.language !== 'string') throw new SlateFormatError('language must be a string');
+    if (value.describedBy !== undefined && value.describedBy !== 'human' && value.describedBy !== 'llama') {
+        throw new SlateFormatError('describedBy must be "human" or "llama"');
+    }
+    if (value.locked !== undefined && typeof value.locked !== 'boolean') throw new SlateFormatError('locked must be true or false');
+    if (value.kind !== undefined && value.kind !== 'prelude' && value.kind !== 'epilogue' && value.kind !== 'class' && value.kind !== 'type') {
+        throw new SlateFormatError('kind must be "prelude", "epilogue", "class", or "type"');
+    }
+    let classOwner: string | undefined;
+    if (value.classOwner !== undefined) {
+        if (typeof value.classOwner !== 'string' || !value.classOwner.trim()) {
+            throw new SlateFormatError('classOwner must be a non-empty class node ID');
+        }
+        classOwner = assertSafeNodeId(value.classOwner);
+        if (value.kind !== undefined) {
+            throw new SlateFormatError('a node cannot declare both "kind" and "classOwner"');
+        }
+    }
+    if (value.order !== undefined && !Number.isInteger(value.order)) throw new SlateFormatError('order must be an integer');
+    const extra: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) if (!NODE_KEYS.includes(key)) extra[key] = item;
+    return {
+        name: value.name,
+        language: value.language as string | undefined,
+        intent: optionalString(value.intent, 'intent'),
+        contract: optionalString(value.contract, 'contract'),
+        context: stringList(value.context, 'context'),
+        cases: Array.isArray(value.cases) ? value.cases : undefined,
+        check: value.check !== undefined ? stringList(value.check, 'check') : undefined,
+        verification: isRecord(value.verification) ? value.verification as unknown as NodeVerificationResult : undefined,
+        examples: stringList(value.examples, 'examples'),
+        describedBy: value.describedBy as SlateNode['describedBy'],
+        locked: value.locked === true,
+        kind: value.kind as NodeKind | undefined,
+        classOwner,
+        order: value.order as number | undefined,
+        imports: stringList(value.imports, 'imports'),
+        uses: stringList(value.uses, 'uses'),
+        code: stringList(value.code, 'code'),
+        extra,
+    };
+}
+
+export function serializeNode(node: SlateNode): string {
+    const value: Record<string, unknown> = { slate: FORMAT_VERSION, name: node.name };
+    if (node.language) value.language = node.language;
+    if (node.kind) value.kind = node.kind;
+    if (node.classOwner) value.classOwner = node.classOwner;
+    if (node.intent) value.intent = node.intent;
+    if (node.contract) value.contract = node.contract;
+    if (node.context.length) value.context = node.context;
+    if (node.cases?.length) value.cases = node.cases;
+    if (node.check?.length) value.check = node.check;
+    if (node.verification) value.verification = node.verification;
+    if (node.examples.length) value.examples = node.examples;
+    if (node.describedBy) value.describedBy = node.describedBy;
+    value.locked = node.locked;
+    if (node.order !== undefined) value.order = node.order;
+    if (node.imports.length) value.imports = node.imports;
+    if (node.uses.length) value.uses = node.uses;
+    Object.assign(value, node.extra);
+    value.code = node.code;
+    return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+/** Validate a relative node ID (`clamp`, `math/double`) and reject traversal or control chars. */
+export function assertSafeNodeId(rawId: string): string {
+    if (typeof rawId !== 'string' || /[\0\r\n]/.test(rawId)) {
+        throw new SlateFormatError(`Path traversal rejected: "${String(rawId)}" is not a valid node ID.`);
+    }
+    const normalized = rawId.trim().replace(/\\/g, '/');
+    if (!normalized || normalized.startsWith('/') || normalized.endsWith('/') || /^[A-Za-z]:/.test(normalized)) {
+        throw new SlateFormatError(`Path traversal rejected: "${rawId}" is not a valid node ID.`);
+    }
+    const segments = normalized.split('/');
+    if (segments.some(seg => !seg || seg === '.' || seg === '..')) {
+        throw new SlateFormatError(`Path traversal rejected: "${rawId}" contains unsafe path segments.`);
+    }
+    return normalized;
+}
+
+export function nodeIdForPath(relativePath: string): string | null {
+    const normalized = relativePath.replace(/\\/g, '/');
+    if (!normalized.startsWith(`${NODES_DIR}/`) || !normalized.endsWith('.json')) return null;
+    const candidate = normalized.slice(NODES_DIR.length + 1, -'.json'.length);
+    if (candidate !== candidate.trim()) return null;
+    try {
+        return assertSafeNodeId(candidate);
+    } catch {
+        return null;
+    }
+}
+
+export function pathForNodeId(nodeId: string): string {
+    return `${NODES_DIR}/${assertSafeNodeId(nodeId)}.json`;
+}
