@@ -8,8 +8,35 @@ import type { HarnessDocument, UnitMetrics } from './harness_protocol';
 import { isPathInsideBase } from './path_safety';
 
 export const CACHE_SCHEMA_VERSION = 1;
+export const SLATE_VALIDATOR_EPOCH = '2026-12-08.1';
 export const CACHE_DIR_RELATIVE = '.slate/cache';
 export const CACHE_INDEX_FILENAME = 'index-v1.json';
+
+/**
+ * Resolve extension/validator version tag baked into every cache key so validator bugfixes or
+ * new diagnostics automatically invalidate stale cached entries (#77 Security P2).
+ */
+export function getSlateCacheLogicVersion(): string {
+    const candidates = [
+        path.resolve(__dirname, 'package.json'),
+        path.resolve(__dirname, '../package.json'),
+        path.resolve(__dirname, '../../package.json'),
+    ];
+    for (const pkgPath of candidates) {
+        try {
+            if (!fs.existsSync(pkgPath)) continue;
+            const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { name?: unknown; version?: unknown };
+            if (parsed.name === 'slate-code' && typeof parsed.version === 'string' && parsed.version.trim()) {
+                return `slate-${parsed.version.trim()}+${SLATE_VALIDATOR_EPOCH}`;
+            }
+        } catch {
+            // Try next candidate
+        }
+    }
+    return `slate-0.1.0+${SLATE_VALIDATOR_EPOCH}`;
+}
+
+export const SLATE_CACHE_LOGIC_VERSION = getSlateCacheLogicVersion();
 
 function getPrivateCacheBaseDir(): string {
     if (process.platform === 'win32') {

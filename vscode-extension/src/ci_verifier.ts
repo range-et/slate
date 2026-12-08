@@ -10,6 +10,7 @@ import {
     computeContentHash,
     getUserCacheStorageDir,
     IncrementalWorkspaceCache,
+    SLATE_CACHE_LOGIC_VERSION,
 } from './incremental_cache';
 import { DEFAULT_NODE_LANGUAGE, parseConfig, parseNode, type SlateCiConfig, type SlateConfig, type SlateNode } from './slate_folder';
 
@@ -864,7 +865,7 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
             ...(typeof data.classOwner === 'string' && data.classOwner ? [data.classOwner] : []),
         ];
         const rawLang = (typeof data.language === 'string' ? data.language : config.language) ?? DEFAULT_NODE_LANGUAGE;
-        const adapterVersion = `v1:${rawLang}`;
+        const adapterVersion = `${SLATE_CACHE_LOGIC_VERSION}:v1:${rawLang}`;
         const cacheLookup = cache?.getNodeRecord({
             nodeId,
             isDirty: meta.isDirty,

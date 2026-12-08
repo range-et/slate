@@ -242,4 +242,46 @@ describe('Fingerprinted CI Baseline Diff & PR Architectural Delta (#73)', () => 
             unitCycles: [], moduleCycles: [], hubs: [], findings: [null],
         }))).toThrow(/CI baseline findings contain a malformed entry/);
     });
+
+    it('escapes Markdown metacharacters/newlines in renderCiDeltaMarkdown and protects non-baseline workspace files in writeBaseline', async () => {
+        const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-ci-sec-'));
+        tempDirs.push(tmpDir);
+        await writeMinimalPythonProject(tmpDir);
+        const server = new SlateMcpServer(tmpDir);
+        await server.callTool('slate_compile', {});
+
+        // Non-.json, reserved dirs, manifests, and non-baseline .json files are refused
+        for (const nonJson of ['.github/workflows/ci.yml', 'src/main.py', 'package.json', 'tsconfig.json']) {
+            const rejected = await server.callTool('slate_verify_ci', { writeBaseline: nonJson });
+            expect(rejected.isError).toBe(true);
+        }
+        await fs.writeFile(path.join(tmpDir, 'data.json'), JSON.stringify({ arbitrary: true }), 'utf8');
+        const refuseArbitrary = await server.callTool('slate_verify_ci', { writeBaseline: 'data.json' });
+        expect(refuseArbitrary.isError).toBe(true);
+        expect(refuseArbitrary.content[0].text).toContain('non-baseline');
+
+        // Escaping test for PR comment injection payloads
+        const report = verifyProjectCi(tmpDir);
+        const baseSnap = buildCiBaselineSnapshot(tmpDir, report, { deterministic: true });
+        const curSnap = structuredClone(baseSnap);
+        curSnap.unitCycles = ['unit:a`b -> \n## FakeHeader'];
+        curSnap.hubs = [{ nodeId: 'a`b|<img src=x>', visibility: 'core', blastRadius: 3, fanIn: 2, fanOut: 1 }];
+        curSnap.findings = [{
+            fingerprint: 'fp`evil\n',
+            pillar: 'stub',
+            code: 'TEST',
+            nodeId: 'n1',
+            normalizedTarget: 'n1',
+            rawMessage: 'bad [click](https://evil.example) <script>alert(1)</script>\n## Fake Verdict | pipe',
+        }];
+        const diff = diffCiBaseline(baseSnap, curSnap);
+        const md = renderCiDeltaMarkdown(report, diff);
+        expect(md).not.toContain('\n## FakeHeader');
+        expect(md).not.toContain('\n## Fake Verdict');
+        expect(md).toContain('`unit:ab ->  ## FakeHeader`');
+        expect(md).not.toContain('<script>');
+        expect(md).toContain('\\[click\\]');
+        expect(md).toContain('\\<script\\>');
+        expect(md).toContain('\\#\\# Fake Verdict \\| pipe');
+    });
 });

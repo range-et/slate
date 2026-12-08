@@ -173,12 +173,46 @@ test('Map semantic edges, hub/cycle badges, Mermaid/SVG export, Inspector metric
     await expect(page.getByTestId('node-hub-badge').first()).toBeVisible();
     await expect(page.getByTestId('node-cycle-badge').first()).toBeVisible();
 
-    // Export Mermaid modal
+    // Export Mermaid modal + exercise Copy across unavailable, denied, and resolved clipboard states
     await page.getByTestId('export-mermaid-btn').click();
     const exportDialog = page.getByTestId('diagram-export-dialog');
     await expect(exportDialog).toBeVisible();
     await expect(page.getByTestId('diagram-export-output')).toContainText('classDiagram');
     await expect(page.getByTestId('diagram-export-output')).toContainText('GraphNode --|> BaseNode');
+
+    await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    });
+    await page.getByTestId('diagram-export-copy-btn').click();
+    await expect(page.getByText('Clipboard unavailable — select diagram text to copy manually')).toBeVisible();
+
+    await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: () => Promise.reject(new Error('denied')) },
+        });
+    });
+    await page.getByTestId('diagram-export-copy-btn').click();
+    await expect(page.getByText('Clipboard write denied — select diagram text to copy manually')).toBeVisible();
+
+    await page.evaluate(() => {
+        (window as unknown as { __exportCopied?: string }).__exportCopied = '';
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                writeText: (txt: string) => {
+                    (window as unknown as { __exportCopied?: string }).__exportCopied = txt;
+                    return Promise.resolve();
+                },
+            },
+        });
+    });
+    await page.getByTestId('diagram-export-copy-btn').click();
+    await expect(page.getByText('Copied MERMAID class diagram')).toBeVisible();
+    const copiedDiagram = await page.evaluate(() => (window as unknown as { __exportCopied?: string }).__exportCopied ?? '');
+    expect(copiedDiagram).toContain('classDiagram');
+    expect(copiedDiagram).toContain('GraphNode --|> BaseNode');
+
     await page.getByRole('button', { name: 'Close export preview' }).click();
     await expect(exportDialog).not.toBeVisible();
 

@@ -10,6 +10,7 @@ import {
     CACHE_INDEX_FILENAME,
     getUserCacheStorageDir,
     IncrementalWorkspaceCache,
+    SLATE_CACHE_LOGIC_VERSION,
 } from '../vscode-extension/src/incremental_cache';
 import { indexNode } from '../vscode-extension/src/slate_folder';
 
@@ -198,10 +199,24 @@ describe('Incremental Content-Hash Cache (#75)', () => {
         expect(r1.valid).toBe(true);
         // Untrusted workspace must NOT have .slate/cache created inside it
         await expect(fs.stat(path.join(tmpDir, CACHE_DIR_RELATIVE, CACHE_INDEX_FILENAME))).rejects.toThrow();
-        // User-private cache storage WAS populated outside workspace
+        // User-private cache storage WAS populated outside workspace with logic version baked in
         const userIndexPath = path.join(userCacheDir, CACHE_INDEX_FILENAME);
         const rawUserCache = await fs.readFile(userIndexPath, 'utf8');
-        expect(JSON.parse(rawUserCache).entries.ok.astResult.valid).toBe(true);
+        const parsedUserCache = JSON.parse(rawUserCache);
+        expect(parsedUserCache.entries.ok.astResult.valid).toBe(true);
+        expect(parsedUserCache.entries.ok.adapterVersion).toContain(SLATE_CACHE_LOGIC_VERSION);
+
+        // Bumping adapterVersion (simulating validator upgrade) invalidates stale cached verdict cleanly
+        const upgradedCache = new IncrementalWorkspaceCache();
+        expect(upgradedCache.loadFromDisk(tmpDir, { cacheDirOverride: userCacheDir })).toBe(true);
+        const staleHit = upgradedCache.getNodeRecord({
+            nodeId: 'ok',
+            adapterVersion: 'slate-9.9.9+next:v1:python',
+            configDigest: parsedUserCache.entries.ok.configDigest,
+            contentHash: parsedUserCache.entries.ok.contentHash,
+            directDeps: [],
+        });
+        expect(staleHit.hit).toBe(false);
 
         // Corrupt nested astResult (missing boolean valid / non-array errors) fails validation cleanly
         await fs.writeFile(userIndexPath, JSON.stringify({

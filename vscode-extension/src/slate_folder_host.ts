@@ -5,7 +5,7 @@ import * as vscode from 'vscode';
 import { FLOWS_DIR, flowIdForPath, MAIN_FLOW, migrateRootOccurrences, parseFlow, pathForFlowId, serializeFlow, unitSignature, type CallableSignature } from './flow';
 import type { CanvasRef, HarnessDocument, HarnessFlow, LibraryDocument, SlateFlow } from './harness_protocol';
 import { getLanguageAdapter } from './language_adapter';
-import { computeContentHash, getUserCacheStorageDir, IncrementalWorkspaceCache } from './incremental_cache';
+import { computeContentHash, getUserCacheStorageDir, IncrementalWorkspaceCache, SLATE_CACHE_LOGIC_VERSION } from './incremental_cache';
 import { inferLanguageFromPath, tryNormalizeLanguage, type CanonicalLanguage } from './language_types';
 import { assertPathInsideRealDir, isPathInsideBase } from './path_safety';
 import { parseModule } from './python_adapter';
@@ -303,7 +303,7 @@ export class SlateFolderHost {
             if (!file) continue;
             const dirty = this.isDirty(relativePath);
             const contentHash = computeContentHash(file.text);
-            const adapterVersion = `index:${config.language}`;
+            const adapterVersion = `${SLATE_CACHE_LOGIC_VERSION}:index:${config.language}`;
             const lookup = this.indexCache.getNodeRecord({
                 nodeId,
                 isDirty: dirty,

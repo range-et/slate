@@ -2503,8 +2503,26 @@ export class SlateMcpServer {
             if (enforceNonReserved) {
                 const relFromReal = path.relative(realRoot, verified);
                 const firstSeg = relFromReal.split(/[\\/]/)[0]?.toLowerCase() ?? '';
-                if (RESERVED_OUTPUT_ROOTS.has(firstSeg)) {
+                const baseName = path.basename(verified).toLowerCase();
+                const extraReservedDirs = new Set(['.github', 'node_modules']);
+                const blockedManifests = new Set(['package.json', 'package-lock.json', 'tsconfig.json', 'jsconfig.json']);
+                if (RESERVED_OUTPUT_ROOTS.has(firstSeg) || extraReservedDirs.has(firstSeg)) {
                     throw new Error(`Refusing ${label} inside reserved workspace directory "${firstSeg}/".`);
+                }
+                if (!baseName.endsWith('.json') || blockedManifests.has(baseName)) {
+                    throw new Error(`Refusing ${label} to non-baseline target "${candidate}": expected a dedicated .json baseline file.`);
+                }
+                const existingStat = await fs.lstat(verified).catch(() => null);
+                if (existingStat) {
+                    if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+                        throw new Error(`Refusing ${label} overwrite of non-file target "${candidate}".`);
+                    }
+                    const existingRaw = await fs.readFile(verified, 'utf8');
+                    try {
+                        parseCiBaselineSnapshot(existingRaw);
+                    } catch {
+                        throw new Error(`Refusing ${label} overwrite of existing non-baseline file "${candidate}".`);
+                    }
                 }
             }
             return verified;

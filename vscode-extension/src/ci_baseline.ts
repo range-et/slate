@@ -406,6 +406,21 @@ function signedDelta(n: number): string {
     return n > 0 ? `+${n}` : `${n}`;
 }
 
+function stripControlAndNewlines(value: string): string {
+    return value
+        .replace(/[\r\n\u2028\u2029]+/g, ' ')
+        .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')
+        .trim();
+}
+
+function escapeMarkdownCode(value: string): string {
+    return stripControlAndNewlines(value).replace(/`/g, '');
+}
+
+function escapeMarkdownProse(value: string): string {
+    return stripControlAndNewlines(value).replace(/([\\*_[\]<>`#|~])/g, '\\$1');
+}
+
 export function renderCiDeltaMarkdown(
     report: CiVerificationReport,
     diff: CiBaselineDiff,
@@ -439,27 +454,27 @@ export function renderCiDeltaMarkdown(
 
     if (diff.addedCycles.length > 0) {
         lines.push('', `**Added Cycles (${diff.addedCycles.length}):**`);
-        for (const c of diff.addedCycles) lines.push(`- \`${c}\``);
+        for (const c of diff.addedCycles) lines.push(`- \`${escapeMarkdownCode(c)}\``);
     }
     if (diff.resolvedCycles.length > 0) {
         lines.push('', `**Resolved Cycles (${diff.resolvedCycles.length}):**`);
-        for (const c of diff.resolvedCycles) lines.push(`- \`${c}\``);
+        for (const c of diff.resolvedCycles) lines.push(`- \`${escapeMarkdownCode(c)}\``);
     }
     if (diff.newHubs.length > 0) {
         lines.push('', `**New Core/Shared Hubs (${diff.newHubs.length}):**`);
-        for (const h of diff.newHubs) lines.push(`- \`${h.nodeId}\` (${h.visibility}, blastRadius=${h.blastRadius})`);
+        for (const h of diff.newHubs) lines.push(`- \`${escapeMarkdownCode(h.nodeId)}\` (${h.visibility}, blastRadius=${h.blastRadius})`);
     }
     if (diff.demotedHubs.length > 0) {
         lines.push('', `**Demoted Hubs (${diff.demotedHubs.length}):**`);
-        for (const h of diff.demotedHubs) lines.push(`- \`${h.nodeId}\` (was ${h.visibility})`);
+        for (const h of diff.demotedHubs) lines.push(`- \`${escapeMarkdownCode(h.nodeId)}\` (was ${h.visibility})`);
     }
     if (diff.addedFindings.length > 0) {
         lines.push('', `**New Findings (${diff.addedFindings.length}):**`);
-        for (const f of diff.addedFindings) lines.push(`- [${f.pillar}] \`${f.fingerprint}\`: ${f.rawMessage}`);
+        for (const f of diff.addedFindings) lines.push(`- [${escapeMarkdownProse(f.pillar)}] \`${escapeMarkdownCode(f.fingerprint)}\`: ${escapeMarkdownProse(f.rawMessage)}`);
     }
     if (diff.resolvedFindings.length > 0) {
         lines.push('', `**Resolved Findings (${diff.resolvedFindings.length}):**`);
-        for (const f of diff.resolvedFindings) lines.push(`- [${f.pillar}] \`${f.fingerprint}\`: ${f.rawMessage}`);
+        for (const f of diff.resolvedFindings) lines.push(`- [${escapeMarkdownProse(f.pillar)}] \`${escapeMarkdownCode(f.fingerprint)}\`: ${escapeMarkdownProse(f.rawMessage)}`);
     }
     lines.push('');
     return lines.join('\n');
