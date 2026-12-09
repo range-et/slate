@@ -174,8 +174,8 @@ it('uses saved positions and resolves references to flows and library classes', 
     const method = snapshot.documents.flatMap(document => document.units).find(unit => unit.id === 'scoring/Grader.grade')!;
     method.signature = undefined;
     const graph = buildGraph(snapshot);
-    expect(graph.nodes.find(node => node.id === 'library-call')).toMatchObject({ position: { x: 15, y: 25 }, data: { broken: false, path: '', groupColor: '#9da5ad' } });
-    expect(graph.nodes.find(node => node.id === 'flow-call')).toMatchObject({ position: { x: 35, y: 45 }, data: { broken: false, flowId: 'report', groupColor: '#f6c453' } });
+    expect(graph.nodes.find(node => node.id === 'library-call')).toMatchObject({ position: { x: 15, y: 25 }, data: { broken: false, path: '', groupColor: 'var(--strata-text-secondary)' } });
+    expect(graph.nodes.find(node => node.id === 'flow-call')).toMatchObject({ position: { x: 35, y: 45 }, data: { broken: false, flowId: 'report', groupColor: 'var(--strata-warning)' } });
     expect(graph.nodes.find(node => node.id === method.id)).toMatchObject({ position: { x: 7, y: 9 }, data: { detail: method.qualifiedName } });
 });
 

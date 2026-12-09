@@ -144,12 +144,12 @@ class SlateLauncherView implements vscode.WebviewViewProvider {
         const csp = `default-src 'none'; style-src ${view.webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'`;
         view.webview.html = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>
 body{font-family:var(--vscode-font-family);color:var(--vscode-foreground);padding:16px;line-height:1.5}h3{margin:0 0 8px;font-size:13px;letter-spacing:.06em}p{font-size:12px;opacity:.75}button{width:100%;padding:7px 10px;margin-bottom:8px;font:inherit;cursor:pointer;background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:0}button.secondary{background:var(--vscode-button-secondaryBackground);color:var(--vscode-button-secondaryForeground)}</style></head><body>
-<h3>Slate</h3><p>Compose Python as nodes in a slate/ folder, with a local llama.cpp server as helper.</p>
-<button id="open">Open Slate Canvas</button><button class="secondary" id="new">New Slate Project…</button><button class="secondary" id="port">Port Python Project…</button><button class="secondary" id="compile">Compile Project</button>
+<h3>Slate</h3><p>Compose software as small typed nodes and deterministic flows in a slate/ folder.</p>
+<button id="open">Open Slate Canvas</button><button class="secondary" id="new">New Slate Project…</button><button class="secondary" id="port">Port Project…</button><button class="secondary" id="compile">Compile Project</button>
 <script nonce="${nonce}">const vscode=acquireVsCodeApi();for(const id of ['open','new','port','compile'])document.getElementById(id).addEventListener('click',()=>vscode.postMessage({type:id}));</script>
 </body></html>`;
         view.webview.onDidReceiveMessage(message => {
-            const command = { open: 'slate.openHarness', new: 'slate.newProject', port: 'slate.portProject', compile: 'slate.compile' }[message?.type as string];
+            const command = { open: 'slate.openHarness', new: 'slate.newProject', port: 'slate.portAnyProject', compile: 'slate.compile' }[message?.type as string];
             if (command) void vscode.commands.executeCommand(command);
         });
     }

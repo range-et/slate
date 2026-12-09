@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from './coverage-fixture';
 import type { HarnessSnapshot } from '../../src/harness/types';
 
@@ -161,6 +162,19 @@ test('Map semantic edges, hub/cycle badges, Mermaid/SVG export, Inspector metric
 
     await expect(page.getByText('analytics-map-demo')).toBeVisible();
 
+    // Verify Monad Carbon Dark (#0D0D0C) -> Warm Print Paper Light (#F4F2EC) theme toggle + persistence
+    const html = page.locator('html');
+    await expect(html).toHaveAttribute('data-strata', 'dark');
+    const darkBg = await page.locator('.harness-shell').evaluate(el => getComputedStyle(el).backgroundColor);
+    expect(darkBg).toBe('rgb(13, 13, 12)');
+    await page.getByTestId('harness-theme-toggle').click();
+    await expect(html).toHaveAttribute('data-strata', 'light');
+    const lightBg = await page.locator('.harness-shell').evaluate(el => getComputedStyle(el).backgroundColor);
+    expect(lightBg).toBe('rgb(244, 242, 236)');
+    expect(await page.evaluate(() => window.localStorage.getItem('mn-strata'))).toBe('light');
+    await page.getByTestId('harness-theme-toggle').click();
+    await expect(html).toHaveAttribute('data-strata', 'dark');
+
     // Switch to Map view
     await page.getByRole('button', { name: 'Map', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Map', exact: true })).toHaveAttribute('aria-pressed', 'true');
@@ -272,3 +286,149 @@ test('Map semantic edges, hub/cycle badges, Mermaid/SVG export, Inspector metric
     await expect(healthArch).toContainText('Unit cycles: 1');
     await expect(healthArch).toContainText('cycleA ↔ cycleB');
 });
+
+test('Harness Monad theme recovers cleanly across reload, invalid storage values, and throwing storage', async ({ page }) => {
+    // 1. Saved 'light' preference persists across page reload
+    await page.goto('/harness.html?demo');
+    await page.evaluate(() => window.localStorage.setItem('mn-strata', 'light'));
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'light');
+    await expect(page.locator('.harness-shell')).toHaveCSS('background-color', 'rgb(244, 242, 236)');
+
+    // 2. Invalid stored value falls back to default 'dark'
+    await page.evaluate(() => window.localStorage.setItem('mn-strata', 'sepia'));
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'dark');
+    await expect(page.locator('.harness-shell')).toHaveCSS('background-color', 'rgb(13, 13, 12)');
+
+    // 3. Throwing localStorage getItem/setItem does not break load or toggle
+    const pageErrors: Error[] = [];
+    page.on('pageerror', err => pageErrors.push(err));
+    await page.addInitScript(() => {
+        Object.defineProperty(window, 'localStorage', {
+            configurable: true,
+            get() {
+                return {
+                    getItem() { throw new Error('storage read blocked'); },
+                    setItem() { throw new Error('storage write blocked'); },
+                };
+            },
+        });
+    });
+    await page.goto('/harness.html?demo');
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'dark');
+    await page.getByTestId('harness-theme-toggle').click();
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'light');
+    expect(pageErrors).toEqual([]);
+});
+
+for (const theme of ['dark', 'light'] as const) {
+    const expectedBg = theme === 'light' ? 'rgb(244, 242, 236)' : 'rgb(13, 13, 12)';
+    const oppositeTheme = theme === 'dark' ? 'light' : 'dark';
+
+    test(`Harness dual-theme checks: screenshot, keyboard-only toggle, reduced motion, and a11y/contrast (${theme} theme)`, async ({ page }, testInfo) => {
+        await page.addInitScript(t => window.localStorage.setItem('mn-strata', t), theme);
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await page.goto('/harness.html?demo');
+        await page.waitForSelector('.react-flow__node');
+
+        await expect(page.locator('html')).toHaveAttribute('data-strata', theme);
+        await expect(page.locator('.harness-shell')).toHaveCSS('background-color', expectedBg);
+
+        // 1. Screenshot capture in both dark & light themes
+        const shot = await page.screenshot({
+            path: testInfo.outputPath(`harness-${theme}.png`),
+            animations: 'disabled',
+        });
+        expect(shot.byteLength).toBeGreaterThan(1000);
+
+        // 2. Reduced-motion duration check & DOM accessibility/contrast audit
+        const audit = await page.evaluate(() => {
+            const rootStyles = getComputedStyle(document.documentElement);
+            const parseSec = (raw: string) => raw.split(',').map(part => {
+                const t = part.trim();
+                return t.endsWith('ms') ? Number.parseFloat(t) / 1000 : Number.parseFloat(t);
+            });
+            const toggle = document.querySelector('[data-testid="harness-theme-toggle"]') as HTMLElement | null;
+            const toggleStyles = toggle ? getComputedStyle(toggle) : null;
+            const canvas = document.createElement('canvas');
+            canvas.width = 1;
+            canvas.height = 1;
+            const ctx = canvas.getContext('2d')!;
+            const compositeColor = (...layers: string[]): [number, number, number] => {
+                ctx.clearRect(0, 0, 1, 1);
+                for (const layer of layers) {
+                    ctx.fillStyle = layer;
+                    ctx.fillRect(0, 0, 1, 1);
+                }
+                const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+                return [r, g, b];
+            };
+            const luminance = (rgb: [number, number, number]) => {
+                const [r, g, b] = rgb.map(v => {
+                    const s = v / 255;
+                    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+                });
+                return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            };
+            const contrast = (fgRgb: [number, number, number], bgRgb: [number, number, number]) => {
+                const l1 = luminance(fgRgb);
+                const l2 = luminance(bgRgb);
+                return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+            };
+            const shellBg = getComputedStyle(document.querySelector('.harness-shell')!).backgroundColor;
+            const topbarBg = getComputedStyle(document.querySelector('.harness-topbar')!).backgroundColor;
+            const effectiveTopbarBg = compositeColor(shellBg, topbarBg);
+            const brandFg = compositeColor(shellBg, topbarBg, getComputedStyle(document.querySelector('.harness-topbar strong')!).color);
+            const toggleFg = toggleStyles ? compositeColor(shellBg, topbarBg, toggleStyles.color) : null;
+            const unnamedTopbarButtons = [...document.querySelectorAll('.harness-topbar button')]
+                .filter(b => !(b.getAttribute('aria-label')?.trim() || b.textContent?.trim())).length;
+            const ids = [...document.querySelectorAll('[id]')].map(el => el.id);
+            const duplicateIds = ids.length - new Set(ids).size;
+            const positiveTabindex = [...document.querySelectorAll('[tabindex]')]
+                .filter(el => Number.parseInt(el.getAttribute('tabindex') ?? '0', 10) > 0).length;
+
+            return {
+                lang: document.documentElement.lang,
+                title: document.title.trim(),
+                hasHeader: Boolean(document.querySelector('header.harness-topbar')),
+                hasNav: Boolean(document.querySelector('nav[aria-label]')),
+                hasMain: Boolean(document.querySelector('main.harness-shell')),
+                fastToken: rootStyles.getPropertyValue('--threshold-duration-fast').trim(),
+                toggleDurations: toggleStyles ? parseSec(toggleStyles.transitionDuration) : [],
+                toggleContrast: toggleFg ? contrast(toggleFg, effectiveTopbarBg) : 0,
+                brandContrast: contrast(brandFg, effectiveTopbarBg),
+                unnamedTopbarButtons,
+                duplicateIds,
+                positiveTabindex,
+            };
+        });
+
+        expect(audit.lang).toBe('en');
+        expect(audit.title.length).toBeGreaterThan(0);
+        expect(audit.hasHeader).toBe(true);
+        expect(audit.hasNav).toBe(true);
+        expect(audit.hasMain).toBe(true);
+        expect(audit.fastToken).toBe('0.01ms');
+        for (const d of audit.toggleDurations) expect(d).toBeLessThanOrEqual(0.001);
+        expect(audit.toggleContrast).toBeGreaterThanOrEqual(4.5);
+        expect(audit.brandContrast).toBeGreaterThanOrEqual(4.5);
+        expect(audit.unnamedTopbarButtons).toBe(0);
+        expect(audit.duplicateIds).toBe(0);
+        expect(audit.positiveTabindex).toBe(0);
+
+        // 2b. Full axe-core accessibility scan with zero violations in both themes
+        const axeResults = await new AxeBuilder({ page }).analyze();
+        expect(axeResults.violations).toEqual([]);
+
+        // 3. Keyboard-only navigation & activation (Enter + Space)
+        const toggleBtn = page.getByTestId('harness-theme-toggle');
+        await toggleBtn.focus();
+        await expect(toggleBtn).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect(page.locator('html')).toHaveAttribute('data-strata', oppositeTheme);
+        await page.keyboard.press('Space');
+        await expect(page.locator('html')).toHaveAttribute('data-strata', theme);
+    });
+}

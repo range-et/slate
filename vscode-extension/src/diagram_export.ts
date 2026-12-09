@@ -278,31 +278,31 @@ export function renderClassDiagramSvg(model: ClassDiagramModel): string {
     const svgLines: string[] = [
         `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)" font-size="11">`,
         '  <defs>',
-        '    <marker id="arrow-uses" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="var(--strata-text-secondary, #9da5ad)"/></marker>',
-        '    <marker id="arrow-extends" markerWidth="12" markerHeight="10" refX="11" refY="5" orient="auto"><polygon points="0 0, 12 5, 0 10" fill="var(--strata-bg, #101214)" stroke="var(--strata-info, #62d9ff)" stroke-width="1.5"/></marker>',
-        '    <marker id="arrow-cycle" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="var(--strata-error, #ff6b6b)"/></marker>',
+        '    <marker id="arrow-uses" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="var(--strata-text-secondary, #A6A49D)"/></marker>',
+        '    <marker id="arrow-extends" markerWidth="12" markerHeight="10" refX="11" refY="5" orient="auto"><polygon points="0 0, 12 5, 0 10" fill="var(--strata-bg, #0D0D0C)" stroke="var(--strata-info, #3586E8)" stroke-width="1.5"/></marker>',
+        '    <marker id="arrow-cycle" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="var(--strata-error, #E4002B)"/></marker>',
         '  </defs>',
-        `  <rect width="${width}" height="${height}" fill="var(--strata-bg, #101214)"/>`,
+        `  <rect width="${width}" height="${height}" fill="var(--strata-bg, #0D0D0C)"/>`,
     ];
 
     for (const box of cardBoxes) {
         const { node, x, y, w, h } = box;
         svgLines.push(`  <g data-node-id="${escapeXml(node.id)}">`);
-        svgLines.push(`    <rect x="${x}" y="${y}" width="${w}" height="${h}" fill="var(--strata-layer-01, #191d21)" stroke="var(--strata-border, #30353a)" stroke-width="1.2"/>`);
-        svgLines.push(`    <rect x="${x}" y="${y}" width="${w}" height="28" fill="var(--strata-layer-02, #232830)"/>`);
+        svgLines.push(`    <rect x="${x}" y="${y}" width="${w}" height="${h}" fill="var(--strata-layer-01, #151514)" stroke="var(--strata-border, #383734)" stroke-width="1.2"/>`);
+        svgLines.push(`    <rect x="${x}" y="${y}" width="${w}" height="28" fill="var(--strata-layer-02, #1E1E1C)"/>`);
         let cursorY = y + 18;
-        svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-text-primary, #f3f4f6)" font-weight="bold">${escapeXml(node.name)}</text>`);
+        svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-text-primary, #F2F0E8)" font-weight="bold">${escapeXml(node.name)}</text>`);
         cursorY += 24;
         if (node.stereotype !== 'class') {
-            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-text-secondary, #9da5ad)">&lt;&lt;${escapeXml(node.stereotype)}&gt;&gt;</text>`);
+            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-text-secondary, #A6A49D)">&lt;&lt;${escapeXml(node.stereotype)}&gt;&gt;</text>`);
             cursorY += 16;
         }
         for (const field of node.fields.slice(0, 6)) {
-            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-text-primary, #f3f4f6)">${escapeXml(`${field.visibility} ${field.detail}`.slice(0, 34))}</text>`);
+            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-text-primary, #F2F0E8)">${escapeXml(`${field.visibility} ${field.detail}`.slice(0, 34))}</text>`);
             cursorY += 16;
         }
         for (const method of node.methods.slice(0, 8)) {
-            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-info, #62d9ff)">${escapeXml(`${method.visibility} ${method.detail}`.slice(0, 34))}</text>`);
+            svgLines.push(`    <text x="${x + 10}" y="${cursorY}" fill="var(--strata-info-text, #3586E8)">${escapeXml(`${method.visibility} ${method.detail}`.slice(0, 34))}</text>`);
             cursorY += 16;
         }
         svgLines.push('  </g>');
@@ -317,12 +317,12 @@ export function renderClassDiagramSvg(model: ClassDiagramModel): string {
         const start = clipToBoxBorder(srcCenter, dstCenter, src, 0);
         const end = clipToBoxBorder(dstCenter, srcCenter, dst, 3);
         const stroke = edge.inCycle
-            ? 'var(--strata-error, #ff6b6b)'
+            ? 'var(--strata-error, #E4002B)'
             : edge.kind === 'extends'
-                ? 'var(--strata-info, #62d9ff)'
+                ? 'var(--strata-info, #3586E8)'
                 : edge.kind === 'type'
-                    ? 'var(--strata-interactive, #8b9dff)'
-                    : 'var(--strata-text-secondary, #9da5ad)';
+                    ? 'var(--strata-end, #9B6BE0)'
+                    : 'var(--strata-text-secondary, #A6A49D)';
         const dash = edge.kind === 'type' ? ' stroke-dasharray="6 4"' : '';
         const strokeWidth = edge.kind === 'extends' ? '2.5' : '1.6';
         const marker = edge.inCycle ? 'url(#arrow-cycle)' : edge.kind === 'extends' ? 'url(#arrow-extends)' : 'url(#arrow-uses)';

@@ -1,7 +1,7 @@
 {
   "name": "slate-code",
   "displayName": "Slate Code",
-  "description": "A source-linked XYFlow harness for planning, navigating, and generating typed Python units with local LLMs.",
+  "description": "A visual node canvas for composing typed software units and deterministic flows with local or HTTP LLMs.",
   "version": "0.1.0",
   "publisher": "indrajeet-haldar",
   "author": "Indrajeet Haldar",
@@ -56,7 +56,7 @@
     "commands": [
       {
         "command": "slate.openHarness",
-        "title": "Slate: Open Python Harness"
+        "title": "Slate: Open Canvas"
       },
       {
         "command": "slate.newProject",
