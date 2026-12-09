@@ -1589,7 +1589,7 @@ function LibrarySidebar({ snapshot, onPick, onAddLibrary }: { snapshot: HarnessS
         if (!items.length) return null;
         let folder: string | null = null;
         return <section key={kind}>
-            <h3>{title}</h3>
+            <h2>{title}</h2>
             <ul>{items.flatMap(entry => {
                 const entryFolder = kind === 'node' && entry.id.includes('/') ? entry.id.slice(0, entry.id.lastIndexOf('/')) : kind === 'library' ? entry.detail.split(' · ')[0] : '';
                 const header = entryFolder !== folder && entryFolder && !query.trim()
@@ -2683,7 +2683,7 @@ function HarnessApp() {
         <main className="harness-shell" style={{ '--inspector-width': `${effectiveInspectorWidth}px` } as React.CSSProperties}>
             <header className="harness-topbar">
                 <nav className="harness-crumbs" aria-label="Canvas path">
-                    <strong>SLATE</strong>
+                    <h1 className="harness-brand"><strong>SLATE</strong></h1>
                     <button className={scope.flow ? '' : 'is-current'} onClick={() => setFlowStack([])}>{snapshot.projectName}</button>
                     {flowStack.map((id, index) => <React.Fragment key={`${id}:${index}`}>
                         <span>▸</span>
@@ -2818,7 +2818,7 @@ function HarnessApp() {
                     {totalContextCount > 0 && <button
                         type="button"
                         className="status-context status-toggle"
-                        aria-label="Toggle context links"
+                        aria-label={`${visibleContextCount}/${totalContextCount} context — Toggle context links`}
                         aria-pressed={showAllContext}
                         title={showAllContext ? 'Showing all context links (click for on-demand)' : 'Context links shown on demand for selected node (click to show all)'}
                         onClick={() => setShowAllContext(current => !current)}
@@ -2842,7 +2842,7 @@ function HarnessApp() {
                             className={`harness-llama-health__dot ${llamaHealth?.ok ? 'is-ok' : llamaHealth === null ? 'is-checking' : 'is-error'}`}
                             onClick={() => setLlamaModalOpen(true)}
                             data-testid="llama-health-dot"
-                            aria-label="Local LLM status and settings"
+                            aria-label={`LLM: ${llamaHealth?.ok ? (llamaHealth.model || 'local') : 'offline'} — Local LLM status and settings`}
                         >
                             <span className="harness-llama-health__circle" />
                             <span className="harness-llama-health__label">LLM: {llamaHealth?.ok ? (llamaHealth.model || 'local') : 'offline'}</span>
@@ -2983,7 +2983,7 @@ function HarnessApp() {
                     multiSelectionKeyCode={['Shift', 'Meta', 'Control']}
                     elementsSelectable
                 >
-                    <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="var(--strata-border, #383734)" />
+                    <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="var(--strata-border)" />
                     <Controls showInteractive={false} />
                 </ReactFlow>
             </section>

@@ -38,6 +38,7 @@
   "author": "Indrajeet Haldar",
   "license": "PolyForm-Noncommercial-1.0.0",
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "^1.63.0",
     "@stryker-mutator/core": "^9.6.1",
     "@stryker-mutator/instrumenter": "^9.6.1",

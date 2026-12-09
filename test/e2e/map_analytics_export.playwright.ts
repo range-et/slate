@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from './coverage-fixture';
 import type { HarnessSnapshot } from '../../src/harness/types';
 
@@ -416,6 +417,10 @@ for (const theme of ['dark', 'light'] as const) {
         expect(audit.unnamedTopbarButtons).toBe(0);
         expect(audit.duplicateIds).toBe(0);
         expect(audit.positiveTabindex).toBe(0);
+
+        // 2b. Full axe-core accessibility scan with zero violations in both themes
+        const axeResults = await new AxeBuilder({ page }).analyze();
+        expect(axeResults.violations).toEqual([]);
 
         // 3. Keyboard-only navigation & activation (Enter + Space)
         const toggleBtn = page.getByTestId('harness-theme-toggle');
