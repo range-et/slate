@@ -351,21 +351,36 @@ for (const theme of ['dark', 'light'] as const) {
             });
             const toggle = document.querySelector('[data-testid="harness-theme-toggle"]') as HTMLElement | null;
             const toggleStyles = toggle ? getComputedStyle(toggle) : null;
-            const parseRgb = (c: string) => (c.match(/\d+/g) ?? []).slice(0, 3).map(Number);
-            const luminance = (rgb: number[]) => {
+            const canvas = document.createElement('canvas');
+            canvas.width = 1;
+            canvas.height = 1;
+            const ctx = canvas.getContext('2d')!;
+            const compositeColor = (...layers: string[]): [number, number, number] => {
+                ctx.clearRect(0, 0, 1, 1);
+                for (const layer of layers) {
+                    ctx.fillStyle = layer;
+                    ctx.fillRect(0, 0, 1, 1);
+                }
+                const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+                return [r, g, b];
+            };
+            const luminance = (rgb: [number, number, number]) => {
                 const [r, g, b] = rgb.map(v => {
                     const s = v / 255;
                     return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
                 });
                 return 0.2126 * r + 0.7152 * g + 0.0722 * b;
             };
-            const contrast = (fg: string, bg: string) => {
-                const l1 = luminance(parseRgb(fg));
-                const l2 = luminance(parseRgb(bg));
+            const contrast = (fgRgb: [number, number, number], bgRgb: [number, number, number]) => {
+                const l1 = luminance(fgRgb);
+                const l2 = luminance(bgRgb);
                 return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
             };
+            const shellBg = getComputedStyle(document.querySelector('.harness-shell')!).backgroundColor;
             const topbarBg = getComputedStyle(document.querySelector('.harness-topbar')!).backgroundColor;
-            const brandFg = getComputedStyle(document.querySelector('.harness-topbar strong')!).color;
+            const effectiveTopbarBg = compositeColor(shellBg, topbarBg);
+            const brandFg = compositeColor(shellBg, topbarBg, getComputedStyle(document.querySelector('.harness-topbar strong')!).color);
+            const toggleFg = toggleStyles ? compositeColor(shellBg, topbarBg, toggleStyles.color) : null;
             const unnamedTopbarButtons = [...document.querySelectorAll('.harness-topbar button')]
                 .filter(b => !(b.getAttribute('aria-label')?.trim() || b.textContent?.trim())).length;
             const ids = [...document.querySelectorAll('[id]')].map(el => el.id);
@@ -381,8 +396,8 @@ for (const theme of ['dark', 'light'] as const) {
                 hasMain: Boolean(document.querySelector('main.harness-shell')),
                 fastToken: rootStyles.getPropertyValue('--threshold-duration-fast').trim(),
                 toggleDurations: toggleStyles ? parseSec(toggleStyles.transitionDuration) : [],
-                toggleContrast: toggleStyles ? contrast(toggleStyles.color, topbarBg) : 0,
-                brandContrast: contrast(brandFg, topbarBg),
+                toggleContrast: toggleFg ? contrast(toggleFg, effectiveTopbarBg) : 0,
+                brandContrast: contrast(brandFg, effectiveTopbarBg),
                 unnamedTopbarButtons,
                 duplicateIds,
                 positiveTabindex,
