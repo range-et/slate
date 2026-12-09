@@ -27,17 +27,17 @@ button, input, textarea, select { font: inherit; }
 .harness-topbar span { color: var(--strata-text-secondary, #A6A49D); font-size: 12px; }
 .harness-theme-toggle {
     padding: 2px 7px;
-    border: 1px solid var(--strata-border, #383734);
+    border: 1px solid var(--strata-border);
     background: transparent;
-    color: var(--strata-text-primary, #F2F0E8);
+    color: var(--strata-text-primary);
     cursor: pointer;
     font-size: 12px;
     line-height: 1.2;
-    transition: background-color var(--threshold-fast, 80ms linear), color var(--threshold-fast, 80ms linear);
+    transition: background-color var(--threshold-fast), color var(--threshold-fast);
 }
 .harness-theme-toggle:hover {
-    background: var(--strata-ink, #F2F0E8);
-    color: var(--strata-on-ink, #0D0D0C);
+    background: var(--strata-ink);
+    color: var(--strata-on-ink);
 }
 .status-warning { color: var(--strata-warning-text, #E0A419) !important; }
 .status-error { color: var(--strata-error-text, #FF5263) !important; }

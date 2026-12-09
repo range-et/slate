@@ -285,3 +285,38 @@ test('Map semantic edges, hub/cycle badges, Mermaid/SVG export, Inspector metric
     await expect(healthArch).toContainText('Unit cycles: 1');
     await expect(healthArch).toContainText('cycleA ↔ cycleB');
 });
+
+test('Harness Monad theme recovers cleanly across reload, invalid storage values, and throwing storage', async ({ page }) => {
+    // 1. Saved 'light' preference persists across page reload
+    await page.goto('/harness.html?demo');
+    await page.evaluate(() => window.localStorage.setItem('mn-strata', 'light'));
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'light');
+    await expect(page.locator('.harness-shell')).toHaveCSS('background-color', 'rgb(244, 242, 236)');
+
+    // 2. Invalid stored value falls back to default 'dark'
+    await page.evaluate(() => window.localStorage.setItem('mn-strata', 'sepia'));
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'dark');
+    await expect(page.locator('.harness-shell')).toHaveCSS('background-color', 'rgb(13, 13, 12)');
+
+    // 3. Throwing localStorage getItem/setItem does not break load or toggle
+    const pageErrors: Error[] = [];
+    page.on('pageerror', err => pageErrors.push(err));
+    await page.addInitScript(() => {
+        Object.defineProperty(window, 'localStorage', {
+            configurable: true,
+            get() {
+                return {
+                    getItem() { throw new Error('storage read blocked'); },
+                    setItem() { throw new Error('storage write blocked'); },
+                };
+            },
+        });
+    });
+    await page.goto('/harness.html?demo');
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'dark');
+    await page.getByTestId('harness-theme-toggle').click();
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'light');
+    expect(pageErrors).toEqual([]);
+});
