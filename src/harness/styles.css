@@ -39,6 +39,10 @@ button, input, textarea, select { font: inherit; }
     background: var(--strata-ink);
     color: var(--strata-on-ink);
 }
+.harness-theme-toggle:focus-visible {
+    outline: 2px solid var(--strata-ink);
+    outline-offset: 2px;
+}
 .status-warning { color: var(--strata-warning-text, #E0A419) !important; }
 .status-error { color: var(--strata-error-text, #FF5263) !important; }
 .status-context { color: var(--strata-info-text, #3586E8) !important; }

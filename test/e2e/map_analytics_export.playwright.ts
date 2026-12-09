@@ -320,3 +320,95 @@ test('Harness Monad theme recovers cleanly across reload, invalid storage values
     await expect(page.locator('html')).toHaveAttribute('data-strata', 'light');
     expect(pageErrors).toEqual([]);
 });
+
+for (const theme of ['dark', 'light'] as const) {
+    const expectedBg = theme === 'light' ? 'rgb(244, 242, 236)' : 'rgb(13, 13, 12)';
+    const oppositeTheme = theme === 'dark' ? 'light' : 'dark';
+
+    test(`Harness dual-theme checks: screenshot, keyboard-only toggle, reduced motion, and a11y/contrast (${theme} theme)`, async ({ page }, testInfo) => {
+        await page.addInitScript(t => window.localStorage.setItem('mn-strata', t), theme);
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await page.goto('/harness.html?demo');
+        await page.waitForSelector('.react-flow__node');
+
+        await expect(page.locator('html')).toHaveAttribute('data-strata', theme);
+        await expect(page.locator('.harness-shell')).toHaveCSS('background-color', expectedBg);
+
+        // 1. Screenshot capture in both dark & light themes
+        const shot = await page.screenshot({
+            path: testInfo.outputPath(`harness-${theme}.png`),
+            animations: 'disabled',
+        });
+        expect(shot.byteLength).toBeGreaterThan(1000);
+
+        // 2. Reduced-motion duration check & DOM accessibility/contrast audit
+        const audit = await page.evaluate(() => {
+            const rootStyles = getComputedStyle(document.documentElement);
+            const parseSec = (raw: string) => raw.split(',').map(part => {
+                const t = part.trim();
+                return t.endsWith('ms') ? Number.parseFloat(t) / 1000 : Number.parseFloat(t);
+            });
+            const toggle = document.querySelector('[data-testid="harness-theme-toggle"]') as HTMLElement | null;
+            const toggleStyles = toggle ? getComputedStyle(toggle) : null;
+            const parseRgb = (c: string) => (c.match(/\d+/g) ?? []).slice(0, 3).map(Number);
+            const luminance = (rgb: number[]) => {
+                const [r, g, b] = rgb.map(v => {
+                    const s = v / 255;
+                    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+                });
+                return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            };
+            const contrast = (fg: string, bg: string) => {
+                const l1 = luminance(parseRgb(fg));
+                const l2 = luminance(parseRgb(bg));
+                return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+            };
+            const topbarBg = getComputedStyle(document.querySelector('.harness-topbar')!).backgroundColor;
+            const brandFg = getComputedStyle(document.querySelector('.harness-topbar strong')!).color;
+            const unnamedTopbarButtons = [...document.querySelectorAll('.harness-topbar button')]
+                .filter(b => !(b.getAttribute('aria-label')?.trim() || b.textContent?.trim())).length;
+            const ids = [...document.querySelectorAll('[id]')].map(el => el.id);
+            const duplicateIds = ids.length - new Set(ids).size;
+            const positiveTabindex = [...document.querySelectorAll('[tabindex]')]
+                .filter(el => Number.parseInt(el.getAttribute('tabindex') ?? '0', 10) > 0).length;
+
+            return {
+                lang: document.documentElement.lang,
+                title: document.title.trim(),
+                hasHeader: Boolean(document.querySelector('header.harness-topbar')),
+                hasNav: Boolean(document.querySelector('nav[aria-label]')),
+                hasMain: Boolean(document.querySelector('main.harness-shell')),
+                fastToken: rootStyles.getPropertyValue('--threshold-duration-fast').trim(),
+                toggleDurations: toggleStyles ? parseSec(toggleStyles.transitionDuration) : [],
+                toggleContrast: toggleStyles ? contrast(toggleStyles.color, topbarBg) : 0,
+                brandContrast: contrast(brandFg, topbarBg),
+                unnamedTopbarButtons,
+                duplicateIds,
+                positiveTabindex,
+            };
+        });
+
+        expect(audit.lang).toBe('en');
+        expect(audit.title.length).toBeGreaterThan(0);
+        expect(audit.hasHeader).toBe(true);
+        expect(audit.hasNav).toBe(true);
+        expect(audit.hasMain).toBe(true);
+        expect(audit.fastToken).toBe('0.01ms');
+        for (const d of audit.toggleDurations) expect(d).toBeLessThanOrEqual(0.001);
+        expect(audit.toggleContrast).toBeGreaterThanOrEqual(4.5);
+        expect(audit.brandContrast).toBeGreaterThanOrEqual(4.5);
+        expect(audit.unnamedTopbarButtons).toBe(0);
+        expect(audit.duplicateIds).toBe(0);
+        expect(audit.positiveTabindex).toBe(0);
+
+        // 3. Keyboard-only navigation & activation (Enter + Space)
+        const toggleBtn = page.getByTestId('harness-theme-toggle');
+        await toggleBtn.focus();
+        await expect(toggleBtn).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect(page.locator('html')).toHaveAttribute('data-strata', oppositeTheme);
+        await page.keyboard.press('Space');
+        await expect(page.locator('html')).toHaveAttribute('data-strata', theme);
+    });
+}
