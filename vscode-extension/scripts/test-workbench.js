@@ -6,7 +6,7 @@ const { closeTestApplication } = require('./close-test-application.cjs');
 
 const { _electron: electron } = require('playwright');
 const { expect } = require('@playwright/test');
-const { downloadAndUnzipVSCode } = require('@vscode/test-electron');
+const { downloadTestVSCode } = require('../out/test/vscode_download');
 
 async function main() {
     const extensionRoot = path.resolve(__dirname, '..');
@@ -15,7 +15,7 @@ async function main() {
     // Native prompt QA writes real files; never mutate the checked-in fixture.
     const workspace = path.join(userData, 'workspace');
     fs.cpSync(fixture, workspace, { recursive: true });
-    const executablePath = await downloadAndUnzipVSCode('1.139.0');
+    const executablePath = await downloadTestVSCode();
     const candidate = 'def normalize(score: int, maximum: int) -> int:\n    return score * 100 // maximum';
     const requests = [];
     const server = http.createServer((request, response) => {

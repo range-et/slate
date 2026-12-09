@@ -447,7 +447,10 @@ function buildDefinitionNodes(
         const column = folders.indexOf(folder);
         const row = rows.get(folder) ?? 0;
         const groupColor = GROUP_COLORS[column % GROUP_COLORS.length];
-        const fallback = { x: 80 + column * 340, y: (map ? 70 : 60) + row * (map ? 150 : 170) };
+        // A Compose function node with two ports and a two-line intent renders about 170px tall;
+        // the pitch leaves clearance so the next row never covers its bottom context handle.
+        const rowPitch = map ? 150 : 200;
+        const fallback = { x: 80 + column * 340, y: (map ? 70 : 60) + row * rowPitch };
         if (document.nodeKind === 'prelude' || document.nodeKind === 'epilogue') {
             // Module state: a small node showing the statement it starts with.
             rows.set(folder, row + 1);
@@ -481,7 +484,7 @@ function buildDefinitionNodes(
         const height = isClassFrame && !map
             ? Math.max(frameHeaderHeight + 36, frameHeaderHeight + ownedDocs.length * methodSpacing + 18)
             : isClass ? Math.max(132, children.length * 96 + 72) : 0;
-        rows.set(folder, row + (isClass ? Math.max(1, Math.ceil(height / 170)) : 1) + (!isClass && ports.inputs.length > 2 ? 1 : 0));
+        rows.set(folder, row + (isClass ? Math.max(1, Math.ceil(height / rowPitch)) : 1) + (!isClass && ports.inputs.length > 2 ? 1 : 0));
         nodes.push({
             id,
             type: 'slate',

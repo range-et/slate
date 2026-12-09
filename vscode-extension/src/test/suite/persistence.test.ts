@@ -1295,6 +1295,7 @@ suite('Slate native persistence and proposal QA', () => {
         }, 'untrusted workspace rejection');
         snap = await snapshot();
         assert.ok(snap.verifications?.normalize?.diagnostics?.some(d => d.includes('not trusted')));
+        const untrustedAt = snap.verifications!.normalize!.timestamp;
         restores.pop()!();
 
         // 3. Passing verification with Pydantic runtime contract validation & pytest cases
@@ -1314,10 +1315,12 @@ suite('Slate native persistence and proposal QA', () => {
         await eventually(async () => {
             const snap = await snapshot();
             const verif = snap.verifications?.normalize;
-            if (verif?.state === 'failed') {
+            // Step 2's untrusted rejection stays in the snapshot until this run reports.
+            if (!verif || verif.timestamp <= untrustedAt) return false;
+            if (verif.state === 'failed') {
                 throw new Error(`Verification failed unexpectedly: ${JSON.stringify(verif.diagnostics)} \nTraceback: ${verif.traceback}`);
             }
-            return verif?.state === 'passed' || verif?.state === 'mutant_survived';
+            return verif.state === 'passed' || verif.state === 'mutant_survived';
         }, 'verification completed', 25000);
         snap = await snapshot();
         const normVerif = snap.verifications?.normalize;

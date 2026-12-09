@@ -1,14 +1,14 @@
 import * as path from 'path';
-import { downloadAndUnzipVSCode } from '@vscode/test-electron';
 
 import { runBoundedElectronProcess } from './electron_runner';
 import { withTestProfile } from './profile';
+import { downloadTestVSCode } from './vscode_download';
 
 async function main(): Promise<void> {
     const extensionDevelopmentPath = path.resolve(__dirname, '../../');
     const extensionTestsPath = path.resolve(__dirname, './suite/index');
     const fixture = path.resolve(extensionDevelopmentPath, 'test-fixtures/electron');
-    const executablePath = await downloadAndUnzipVSCode('1.139.0');
+    const executablePath = await downloadTestVSCode();
     await withTestProfile(async profile => {
         const resultFile = path.join(profile, 'extension-host-result.json');
         await runBoundedElectronProcess({
