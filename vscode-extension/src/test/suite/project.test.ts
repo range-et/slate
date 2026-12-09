@@ -209,11 +209,12 @@ suite('Slate native project commands', () => {
         } as unknown as vscode.WebviewView;
         provider!.resolveWebviewView(fakeView, {} as vscode.WebviewViewResolveContext, new vscode.CancellationTokenSource().token);
         assert.ok(fakeView.webview.html.includes('Open Slate Canvas'));
+        assert.ok(fakeView.webview.html.includes('Port Project…'));
 
         const executed: string[] = [];
         replace(vscode.commands, 'executeCommand', async (command: string) => { executed.push(command); });
         for (const type of ['open', 'new', 'port', 'compile', 'unknown']) onMessage?.({ type });
-        assert.deepEqual(executed, ['slate.openHarness', 'slate.newProject', 'slate.portProject', 'slate.compile']);
+        assert.deepEqual(executed, ['slate.openHarness', 'slate.newProject', 'slate.portAnyProject', 'slate.compile']);
     });
 
     test('port via dialog skips hidden/skipped/generated files, preserves existing config/layout, and reports warnings', async () => {
