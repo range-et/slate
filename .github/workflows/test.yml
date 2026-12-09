@@ -46,6 +46,11 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix vscode-extension
       - run: npx playwright install --with-deps chromium
+      # The pinned VS Code test editor; a warm cache skips update.code.visualstudio.com entirely.
+      - uses: actions/cache@v6
+        with:
+          path: vscode-extension/.vscode-test
+          key: vscode-test-${{ runner.os }}-${{ hashFiles('vscode-extension/src/test/vscode_download.ts') }}
       - run: xvfb-run -a npm run test:qa
       - name: Upload browser failure artifacts
         if: failure()
