@@ -23,10 +23,10 @@ test.describe('Landing Page (src/index.html) Monad & STE E2E', () => {
         await expect(page.locator('#micro-studio')).toHaveCount(0);
         await expect(page.locator('a[href*="harness.html?demo"]')).toHaveCount(0);
 
-        // Verify dark (#0F1113 -> rgb(15, 17, 19)) and light (#F2F4F7 -> rgb(242, 244, 247)) Monad strata toggle
+        // Verify dark (#0D0D0C -> rgb(13, 13, 12)) and light (#F4F2EC -> rgb(244, 242, 236)) Monad strata toggle
         const html = page.locator('html');
         const body = page.locator('body');
-        const bgFor = (theme: string) => (theme === 'light' ? 'rgb(242, 244, 247)' : 'rgb(15, 17, 19)');
+        const bgFor = (theme: string) => (theme === 'light' ? 'rgb(244, 242, 236)' : 'rgb(13, 13, 12)');
         const initialTheme = (await html.getAttribute('data-strata')) ?? 'dark';
         const nextTheme = initialTheme === 'dark' ? 'light' : 'dark';
 
@@ -84,7 +84,7 @@ test.describe('Landing Page (src/index.html) Monad & STE E2E', () => {
     });
 
     for (const theme of ['dark', 'light'] as const) {
-        const expectedBg = theme === 'light' ? 'rgb(242, 244, 247)' : 'rgb(15, 17, 19)';
+        const expectedBg = theme === 'light' ? 'rgb(244, 242, 236)' : 'rgb(13, 13, 12)';
 
         test(`captures screenshots and verifies layout without overflow (${theme} theme)`, async ({ page }) => {
             await page.addInitScript(t => window.localStorage.setItem('mn-strata', t), theme);

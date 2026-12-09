@@ -6,7 +6,7 @@ import {
 import { analyzeProjectGraph, type GraphAnalyticsReport } from '../../vscode-extension/src/graph_analytics';
 import type { BoardNote, ClassCohesionMetrics, ClassFrameField, FlowRegion, HarnessDocument, HarnessSnapshot, HarnessUnit, InstanceRunObservation, NodeGuardrailsReport, NodeUsageInfo, NodeVerificationResult, ObservedValue, Placeholder, SemanticGraphEdgeKind, SlateFlow, TestCase, UnitAnalytics, UnitMetrics } from './types';
 
-const GROUP_COLORS = ['#3ecff5', '#a78bfa', '#f59e72', '#5ee0a0'];
+const GROUP_COLORS = ['var(--strata-info)', 'var(--strata-end)', 'var(--strata-warning)', 'var(--strata-start)'];
 
 /** Which canvas is showing: the root in Compose or Map view, or one flow. */
 export type CanvasScope = { view: 'compose' | 'map'; flow: string | null };
@@ -596,7 +596,7 @@ function callerNode(
             label: callable?.signature.name ?? target.split(/[/:]/).pop() ?? target,
             detail: callable ? `${kind === 'ref' ? '→ ' : ''}${target}` : `missing: ${target}`,
             kind, broken: !callable, path: callable?.group === 'node' ? target : '', unit: callable?.group === 'node' ? callable.unit : undefined,
-            target, flowId, groupColor: flowId ? '#f6c453' : callable?.group === 'library' ? '#9da5ad' : undefined,
+            target, flowId, groupColor: flowId ? 'var(--strata-warning)' : callable?.group === 'library' ? 'var(--strata-text-secondary)' : undefined,
             usage: callable?.group === 'node' ? snapshot.usages?.[target] : undefined,
             guardrails: callable?.group === 'node' ? snapshot.guardrails?.[target] : undefined,
             cases: flowId ? snapshot.flows?.find(f => f.id === flowId)?.flow?.cases : undefined,
@@ -830,7 +830,7 @@ function buildRoot(snapshot: HarnessSnapshot, nodes: Node<SlateNodeData>[], edge
             id, type: 'slate', position: layout[id] ?? { x: 1080, y: 60 + index * 170 },
             data: {
                 label: item.flow?.name ?? item.id, detail: item.flow ? `flow · ${item.flow.instances.length} nodes` : `unreadable: ${item.problem}`,
-                kind: 'flow', flowId: item.id, target: item.id, invalid: !item.flow, path: '', groupColor: '#f6c453',
+                kind: 'flow', flowId: item.id, target: item.id, invalid: !item.flow, path: '', groupColor: 'var(--strata-warning)',
                 ...portsOf(item.flow ? flowSignature(item.flow) : undefined),
             },
         });

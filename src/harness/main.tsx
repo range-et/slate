@@ -1836,6 +1836,23 @@ function HarnessApp() {
     const [boardMenu, setBoardMenu] = useState<BoardMenuState | null>(null);
     const [clipboard, setClipboard] = useState<Array<{ id: string; kind: string; node?: string; value?: string; x?: number; y?: number }> | null>(null);
     const [view, setView] = useState<'compose' | 'map'>('compose');
+    const [strataTheme, setStrataTheme] = useState<'dark' | 'light'>(() => {
+        try {
+            const saved = window.localStorage.getItem('mn-strata');
+            if (saved === 'light' || saved === 'dark') return saved;
+        } catch {
+            // Ignore restricted storage in webview sandboxes
+        }
+        return document.documentElement.dataset.strata === 'light' ? 'light' : 'dark';
+    });
+    useEffect(() => {
+        document.documentElement.dataset.strata = strataTheme;
+        try {
+            window.localStorage.setItem('mn-strata', strataTheme);
+        } catch {
+            // Ignore restricted storage
+        }
+    }, [strataTheme]);
     const [flowStack, setFlowStack] = useState<string[]>([]);
     const [libraryOpen, setLibraryOpen] = useState(true);
     const [healthOpen, setHealthOpen] = useState(false);
@@ -2809,6 +2826,16 @@ function HarnessApp() {
                     {mismatchEdges.length > 0 && <span className="status-warning">{mismatchEdges.length} type mismatch{mismatchEdges.length === 1 ? '' : 'es'}</span>}
                     {staleCount > 0 && <span className="status-warning">{staleCount} stale</span>}
                     {invalidCount > 0 && <span className="status-error">{invalidCount} invalid</span>}
+                    <button
+                        type="button"
+                        className="harness-theme-toggle"
+                        data-testid="harness-theme-toggle"
+                        aria-label="Toggle theme"
+                        title={`Switch to ${strataTheme === 'dark' ? 'light' : 'dark'} Monad theme`}
+                        onClick={() => setStrataTheme(cur => (cur === 'dark' ? 'light' : 'dark'))}
+                    >
+                        ◑
+                    </button>
                     <div className="harness-llama-health" title={`Local LLM: ${llamaHealth?.statusText || 'Connecting…'}`}>
                         <button
                             type="button"
@@ -2956,7 +2983,7 @@ function HarnessApp() {
                     multiSelectionKeyCode={['Shift', 'Meta', 'Control']}
                     elementsSelectable
                 >
-                    <Background variant={BackgroundVariant.Dots} gap={24} size={1} />
+                    <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="var(--strata-border, #383734)" />
                     <Controls showInteractive={false} />
                 </ReactFlow>
             </section>

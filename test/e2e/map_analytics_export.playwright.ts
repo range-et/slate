@@ -161,6 +161,19 @@ test('Map semantic edges, hub/cycle badges, Mermaid/SVG export, Inspector metric
 
     await expect(page.getByText('analytics-map-demo')).toBeVisible();
 
+    // Verify Monad Carbon Dark (#0D0D0C) -> Warm Print Paper Light (#F4F2EC) theme toggle + persistence
+    const html = page.locator('html');
+    await expect(html).toHaveAttribute('data-strata', 'dark');
+    const darkBg = await page.locator('.harness-shell').evaluate(el => getComputedStyle(el).backgroundColor);
+    expect(darkBg).toBe('rgb(13, 13, 12)');
+    await page.getByTestId('harness-theme-toggle').click();
+    await expect(html).toHaveAttribute('data-strata', 'light');
+    const lightBg = await page.locator('.harness-shell').evaluate(el => getComputedStyle(el).backgroundColor);
+    expect(lightBg).toBe('rgb(244, 242, 236)');
+    expect(await page.evaluate(() => window.localStorage.getItem('mn-strata'))).toBe('light');
+    await page.getByTestId('harness-theme-toggle').click();
+    await expect(html).toHaveAttribute('data-strata', 'dark');
+
     // Switch to Map view
     await page.getByRole('button', { name: 'Map', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Map', exact: true })).toHaveAttribute('aria-pressed', 'true');

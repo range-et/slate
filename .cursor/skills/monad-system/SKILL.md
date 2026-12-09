@@ -22,42 +22,46 @@ The Monad System has four named tiers. Use these names precisely when describing
 All color and state information lives as CSS custom properties. Components NEVER hardcode color.
 
 ```css
-/* Ground (switches with theme) */
+/* Ground (Carbon Dark default / Warm Print Paper light) */
 --strata-bg
 --strata-layer-01
 --strata-layer-02
 --strata-layer-03
 
-/* Type */
+/* Type & Monochrome Ink Controls */
 --strata-text-primary
 --strata-text-secondary
 --strata-text-disabled
+--strata-ink
+--strata-on-ink
 
 /* Structure */
 --strata-border
 --strata-border-subtle
 --strata-overlay
 
-/* Signal */
+/* Signal accents & links */
 --strata-interactive
 --strata-interactive-hover
 --strata-interactive-active
+--strata-on-interactive
+--strata-link
 
-/* Status */
---strata-info
---strata-success
---strata-warning
---strata-error
---strata-info-bg / --strata-success-bg / --strata-warning-bg / --strata-error-bg
+/* Five canonical domain-agnostic signals (solid fills + on-* foregrounds) */
+--strata-info / --strata-on-info
+--strata-warning / --strata-highlight / --strata-on-warning
+--strata-start / --strata-success / --strata-on-start / --strata-on-success
+--strata-end / --strata-on-end
+--strata-error / --strata-on-error
 
-/* Domain (movement — never repurpose for UI status) */
---strata-move-start
---strata-move-hand
---strata-move-foot
---strata-move-finish
+/* Signal text inks (WCAG AA >= 4.5:1 on both dark & light surfaces) */
+--strata-info-text
+--strata-warning-text
+--strata-start-text / --strata-success-text
+--strata-end-text
+--strata-error-text
 
 /* Misc */
---strata-highlight
 --strata-disabled
 ```
 
