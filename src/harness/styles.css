@@ -371,7 +371,7 @@ button, input, textarea, select { font: inherit; }
 .llama-modal-backdrop {
     position: fixed;
     inset: 0;
-    background: var(--strata-overlay, rgba(0,0,0,0.72));
+    background: var(--strata-overlay);
     z-index: 9999;
     display: flex;
     align-items: center;
@@ -507,7 +507,7 @@ button, input, textarea, select { font: inherit; }
     background: var(--strata-ink);
     color: var(--strata-on-ink);
 }
-.palette-backdrop { position: absolute; z-index: 40; inset: 0; background: var(--strata-overlay, rgba(0,0,0,0.72)); }
+.palette-backdrop { position: absolute; z-index: 40; inset: 0; background: var(--strata-overlay); }
 .palette {
     position: absolute; left: 50%; top: 14vh; transform: translateX(-50%);
     width: min(640px, calc(100vw - 32px)); border: 1px solid var(--strata-ink);
@@ -1482,7 +1482,7 @@ button, input, textarea, select { font: inherit; }
 .live-consent-modal-backdrop {
     position: fixed;
     inset: 0;
-    background: var(--strata-overlay, rgba(0,0,0,0.72));
+    background: var(--strata-overlay);
     backdrop-filter: blur(2px);
     z-index: 1000;
     display: flex;
