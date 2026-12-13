@@ -1,0 +1,15 @@
+{
+  "slate": 3,
+  "name": "StreamUsageCounts",
+  "language": "typescript",
+  "kind": "type",
+  "intent": "Token counts reported by an LLM server for one streamed request (OpenAI-style usage or llama.cpp timings). Absent fields were not reported.",
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "usage_core.ts",
+  "exported": true,
+  "code": [
+    "export interface StreamUsageCounts { promptTokens?: number; completionTokens?: number; cachedTokens?: number; cost?: number }"
+  ]
+}

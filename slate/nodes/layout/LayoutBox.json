@@ -1,0 +1,15 @@
+{
+  "slate": 3,
+  "name": "LayoutBox",
+  "language": "typescript",
+  "kind": "type",
+  "intent": "A placed canvas box: top-left position plus size.",
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "layout_core.ts",
+  "exported": true,
+  "code": [
+    "export interface LayoutBox { x: number; y: number; width: number; height: number }"
+  ]
+}

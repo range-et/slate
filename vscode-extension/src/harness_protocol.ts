@@ -448,6 +448,68 @@ export interface BatchForgeStatus {
     message?: string;
 }
 
+/** Which Slate operation spent the tokens (#84). */
+export type UsageOperation = 'forge' | 'generate' | 'revision' | 'describe' | 'review';
+
+/** How a single LLM request ended, as seen by the transport (#84). */
+export type UsageOutcome = 'ok' | 'truncated' | 'error' | 'cancelled';
+
+/** One LLM request recorded in the per-project ledger `.slate/usage/ledger.jsonl` (#84). */
+export interface UsageRecord {
+    /** ISO-8601 timestamp of request completion. */
+    ts: string;
+    operation: UsageOperation;
+    provider: string;
+    model: string;
+    /** Endpoint host only (never a full URL, path, query or credential). */
+    host: string;
+    nodeId?: string;
+    /** 1-based attempt number within a forge/revision loop. */
+    attempt?: number;
+    promptTokens: number;
+    completionTokens: number;
+    cachedTokens?: number;
+    /** Provider-reported cost in USD (OpenRouter), when available. */
+    cost?: number;
+    durationMs: number;
+    outcome: UsageOutcome;
+    /** True when token counts are a chars/4 estimate because the server reported no usage. */
+    estimated: boolean;
+}
+
+export interface UsageTotals {
+    requests: number;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    cost: number;
+    /** Tokens spent on requests whose outcome was not `ok`. */
+    wastedTokens: number;
+    /** Requests whose counts were estimated rather than server-reported. */
+    estimatedRequests: number;
+}
+
+export interface UsageBreakdownRow extends UsageTotals {
+    key: string;
+}
+
+/** Aggregated per-project token usage shown in the harness Usage panel (#84). */
+export interface UsageSummary {
+    session: UsageTotals;
+    today: UsageTotals;
+    allTime: UsageTotals;
+    byModel: UsageBreakdownRow[];
+    byOperation: UsageBreakdownRow[];
+    /** Top nodes by total tokens (bounded). */
+    byNode: UsageBreakdownRow[];
+    /** Most recent records, newest first (bounded). */
+    recent: UsageRecord[];
+    /** Malformed ledger lines skipped while reading. */
+    skippedLines: number;
+    /** Set when the ledger could not be read (e.g. unsafe symlinked `.slate`). */
+    error?: string;
+}
+
 export interface HarnessProposal {
     id: string;
     unitId: string;
@@ -483,4 +545,5 @@ export type HostMessage =
     | { type: 'liveModeStatus'; liveMode: LiveModeState }
     | { type: 'llamaHealth'; status: LlamaHealthStatus }
     | { type: 'batchForgeState'; state: BatchForgeStatus }
+    | { type: 'usageSummary'; summary: UsageSummary }
     | { type: 'candidateVerification'; proposalId: string; passed: boolean; details?: string; report?: NodeGuardrailsReport };

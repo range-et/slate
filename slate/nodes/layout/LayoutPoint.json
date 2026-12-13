@@ -1,0 +1,15 @@
+{
+  "slate": 3,
+  "name": "LayoutPoint",
+  "language": "typescript",
+  "kind": "type",
+  "intent": "Top-left position of a canvas box in flow pixels.",
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "layout_core.ts",
+  "exported": true,
+  "code": [
+    "export interface LayoutPoint { x: number; y: number }"
+  ]
+}

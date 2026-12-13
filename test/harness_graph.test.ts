@@ -213,9 +213,11 @@ it('keeps unreadable flows visible and omits dangling data wires on the root can
         label: 'broken', detail: 'unreadable: Invalid JSON', invalid: true,
         inputs: [], outputs: [],
     });
-    expect(graph.nodes.find(node => node.id === 'literal')).toMatchObject({
-        position: { x: 760, y: 600 }, data: { kind: 'value', value: '' },
-    });
+    const literal = graph.nodes.find(node => node.id === 'literal');
+    expect(literal).toMatchObject({ data: { kind: 'value', value: '' } });
+    // No saved layout: the literal gets a packed fallback spot rather than a fixed column (#85).
+    expect(Number.isFinite(literal?.position.x)).toBe(true);
+    expect(Number.isFinite(literal?.position.y)).toBe(true);
     expect(graph.edges.filter(edge => edge.id.startsWith('data:')).map(edge => edge.id))
         .toEqual(['data:literal.out->clamp.in:value', 'data:input:x->clamp.in:upper']);
     expect(buildGraph(snapshot, { view: 'compose', flow: 'broken' })).toEqual({ nodes: [], edges: [] });

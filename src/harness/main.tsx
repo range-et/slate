@@ -21,7 +21,8 @@ import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
 
 import { demoSnapshot } from './demo';
-import { buildGraph, callables, nodeIdOf, ROOT_SCOPE, typeColor, typesMismatch, type CanvasScope, type SlateEdgeData, type SlateNodeData } from './graph';
+import { buildGraph, callables, mergeScopePositions, nodeIdOf, ROOT_SCOPE, savedPositionIds, typeColor, typesMismatch, type CanvasScope, type SlateEdgeData, type SlateNodeData } from './graph';
+import { computeAutoArrange, unsavedTopLevelPositions } from './auto_layout';
 import { buildNodeHealthReport, diffNodeCode } from './health';
 import {
     buildClassDiagramModel,
@@ -32,7 +33,8 @@ import {
 import { compileValueToPython, inferValueType, inputPorts, outputPorts, parseValueLiteral, type Port } from '../../vscode-extension/src/flow';
 import { buildOpenRouterConfig, clampForgeConcurrency, formatConcurrencyBadge } from '../../vscode-extension/src/forge_concurrency';
 import { rankPalette, type Rankable } from './palette';
-import type { BatchForgeStatus, HarnessDocument, HarnessProposal, HarnessSearchResult, HarnessSnapshot, HarnessUnit, HostMessage, LlamaHealthStatus, NodeGuardrailsReport, NodeVerificationResult, PacketPreview, TestCase } from './types';
+import type { BatchForgeStatus, HarnessDocument, HarnessProposal, HarnessSearchResult, HarnessSnapshot, HarnessUnit, HostMessage, LlamaHealthStatus, NodeGuardrailsReport, NodeVerificationResult, PacketPreview, TestCase, UsageSummary } from './types';
+import { UsageChip, UsagePanel } from './usage_panel';
 import './styles.css';
 
 interface VsCodeApi {
@@ -1375,12 +1377,13 @@ type BoardMenuState = {
     wire?: { from: string; to: string; warning?: string };
 };
 
-function BoardContextMenu({ menu, snapshot, scope, onClose, onFit, onSelect, onEnterFlow, onGoTo, onFindRefs, onAdd }: {
+function BoardContextMenu({ menu, snapshot, scope, onClose, onFit, onArrange, onSelect, onEnterFlow, onGoTo, onFindRefs, onAdd }: {
     menu: BoardMenuState;
     snapshot: HarnessSnapshot;
     scope: CanvasScope;
     onClose(): void;
     onFit(): void;
+    onArrange(): void;
     onSelect(id: string): void;
     onEnterFlow(flowId: string): void;
     onGoTo(target: string): void;
@@ -1432,6 +1435,7 @@ function BoardContextMenu({ menu, snapshot, scope, onClose, onFit, onSelect, onE
                 <button role="menuitem" onClick={() => createNote(null)}>New board note</button>
             </>}
             <button role="menuitem" onClick={() => { onFit(); onClose(); }}>Fit to view</button>
+            <button role="menuitem" onClick={() => { onArrange(); onClose(); }}>Auto arrange</button>
             {!scope.flow && <button role="menuitem" onClick={() => act({ kind: 'refreshIndex' })}>Refresh source index</button>}
         </>}
         {unit && <>
@@ -1828,6 +1832,8 @@ function HarnessApp() {
     const [acceptedUnitId, setAcceptedUnitId] = useState<string | null>(null);
     const [llamaHealth, setLlamaHealth] = useState<LlamaHealthStatus | null>(null);
     const [llamaModalOpen, setLlamaModalOpen] = useState(false);
+    const [usage, setUsage] = useState<UsageSummary | null>(null);
+    const [usageOpen, setUsageOpen] = useState(false);
     const [llamaEndpointDraft, setLlamaEndpointDraft] = useState('');
     const [llamaModelDraft, setLlamaModelDraft] = useState('');
     const [llamaApiKeyEnvDraft, setLlamaApiKeyEnvDraft] = useState('');
@@ -1870,6 +1876,8 @@ function HarnessApp() {
     const pointer = useRef<{ x: number; y: number } | null>(null);
     const scope = useMemo<CanvasScope>(() => ({ view: flowStack.length ? 'compose' : view, flow: flowStack.at(-1) ?? null }), [view, flowStack]);
     const flow = useRef<ReactFlowInstance<Node<SlateNodeData>, Edge> | null>(null);
+    const [arrangeUndo, setArrangeUndo] = useState<{ scopeKey: string; positions: Record<string, { x: number; y: number }> } | null>(null);
+    const [arranging, setArranging] = useState(false);
     const graph = useMemo(() => {
         const built = buildGraph(snapshot, scope);
         if (!highlight) return built;
@@ -2119,9 +2127,13 @@ function HarnessApp() {
             if (data.type === 'candidateVerification') {
                 setCandidateVerification(data);
             }
+            if (data.type === 'usageSummary') {
+                setUsage(data.summary);
+            }
         };
         window.addEventListener('message', onMessage);
         vscode?.postMessage({ type: 'ready' });
+        vscode?.postMessage({ type: 'usageRequest' });
         return () => window.removeEventListener('message', onMessage);
     }, []);
 
@@ -2153,7 +2165,7 @@ function HarnessApp() {
 
     useEffect(() => {
         const openPalette = (event: KeyboardEvent) => {
-            if (healthOpen) return;
+            if (healthOpen || usageOpen) return;
             if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
                 event.preventDefault();
                 event.stopPropagation();
@@ -2171,11 +2183,11 @@ function HarnessApp() {
         };
         window.addEventListener('keydown', openPalette, true);
         return () => window.removeEventListener('keydown', openPalette, true);
-    }, [healthOpen]);
+    }, [healthOpen, usageOpen]);
 
     useEffect(() => {
         const focusSelectedUnit = (event: KeyboardEvent) => {
-            if (healthOpen) return;
+            if (healthOpen || usageOpen) return;
             const target = event.target as HTMLElement | null;
             if (event.key !== 'Enter' || target?.matches('input, textarea, button, [contenteditable="true"]') || target?.closest('.cm-editor')) return;
             if (!selected?.data.unit) return;
@@ -2184,7 +2196,7 @@ function HarnessApp() {
         };
         window.addEventListener('keydown', focusSelectedUnit);
         return () => window.removeEventListener('keydown', focusSelectedUnit);
-    }, [selected?.data.unit, healthOpen]);
+    }, [selected?.data.unit, healthOpen, usageOpen]);
 
     const postRunFlow = (flowId?: string) => {
         vscode?.postMessage({ type: 'runFlow', flowId: flowId ?? (scope.flow || 'main') });
@@ -2222,6 +2234,7 @@ function HarnessApp() {
 
     useEffect(() => {
         const handleRunShortcut = (event: KeyboardEvent) => {
+            if (healthOpen || usageOpen) return;
             if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                 const target = event.target as HTMLElement | null;
                 if (target?.matches('input, textarea, [contenteditable="true"]') || target?.closest('.cm-editor')) return;
@@ -2231,7 +2244,7 @@ function HarnessApp() {
         };
         window.addEventListener('keydown', handleRunShortcut);
         return () => window.removeEventListener('keydown', handleRunShortcut);
-    }, [scope.flow]);
+    }, [scope.flow, healthOpen, usageOpen]);
 
     useEffect(() => {
         if (!boardMenu) return;
@@ -2322,7 +2335,7 @@ function HarnessApp() {
     useEffect(() => {
         const onKey = (event: KeyboardEvent) => {
             const target = event.target as HTMLElement | null;
-            if (target?.matches('input, textarea, [contenteditable="true"]') || target?.closest('.cm-editor') || paletteOpen || adding || healthOpen) return;
+            if (target?.matches('input, textarea, [contenteditable="true"]') || target?.closest('.cm-editor') || paletteOpen || adding || healthOpen || usageOpen) return;
             if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'g') {
                 event.preventDefault();
                 groupSelection();
@@ -2403,6 +2416,49 @@ function HarnessApp() {
         latestSearch.current = text;
         vscode.postMessage({ type: 'search', query: text, revision: snapshot.revision });
         setCommandResult(`Search: scanning for “${text}”…`);
+    };
+
+    const scopeKey = scope.flow ? `flow:${scope.flow}` : scope.view;
+    /** Persist positions as one layout write and mirror them locally so a rebuild never snaps nodes back. */
+    const persistPositions = (positions: Record<string, { x: number; y: number }>) => {
+        if (!Object.keys(positions).length) return;
+        setSnapshot(current => mergeScopePositions(current, scope, positions));
+        vscode?.postMessage({
+            type: 'layout',
+            revision: snapshot.revision,
+            scope: scope.flow ?? (scope.view === 'map' ? 'map' : undefined),
+            positions,
+        });
+    };
+    const autoArrange = async (selectionOnly: boolean) => {
+        if (arranging) return;
+        const current = flow.current?.getNodes() ?? latestNodes.current;
+        const onlyIds = selectionOnly ? new Set(current.filter(item => item.selected).map(item => item.id)) : undefined;
+        if (onlyIds && onlyIds.size < 2) { setCommandResult('Select at least two nodes to arrange.'); return; }
+        setArranging(true);
+        try {
+            const next = await computeAutoArrange({ nodes: current, edges: flow.current?.getEdges() ?? graph.edges, onlyIds, flow: Boolean(scope.flow) });
+            const ids = Object.keys(next);
+            if (!ids.length) { setCommandResult('Nothing to arrange on this canvas.'); return; }
+            const previous = Object.fromEntries(current.filter(item => next[item.id]).map(item => [item.id, { ...item.position }]));
+            setNodes(nodesNow => nodesNow.map(item => next[item.id] ? { ...item, position: next[item.id] } : item));
+            persistPositions(next);
+            setArrangeUndo({ scopeKey, positions: previous });
+            setCommandResult(`Arranged ${ids.length} node${ids.length === 1 ? '' : 's'}. Positions stay put until you arrange again — undo from ⌘K.`);
+            window.requestAnimationFrame(() => flow.current?.fitView({ padding: 0.15, duration: 300 }));
+        } catch (error) {
+            setCommandResult(`Auto arrange failed: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+            setArranging(false);
+        }
+    };
+    const undoArrange = () => {
+        if (!arrangeUndo || arrangeUndo.scopeKey !== scopeKey) return;
+        const { positions } = arrangeUndo;
+        setNodes(nodesNow => nodesNow.map(item => positions[item.id] ? { ...item, position: positions[item.id] } : item));
+        persistPositions(positions);
+        setArrangeUndo(null);
+        setCommandResult(`Restored ${Object.keys(positions).length} node position${Object.keys(positions).length === 1 ? '' : 's'}.`);
     };
 
     const paletteItems = useMemo<PaletteEntry[]>(() => {
@@ -2578,6 +2634,13 @@ function HarnessApp() {
             { id: 'new-note', group: 'canvas', label: 'New board note',
                 run: () => { const point = viewCenter(); vscode?.postMessage({ type: 'noteCreate', revision: snapshot.revision, x: point.x, y: point.y, attachedTo: null }); } },
             { id: 'fit', group: 'canvas', label: 'Fit view', run: () => flow.current?.fitView({ padding: 0.2, duration: 300 }) },
+            { id: 'auto-arrange', group: 'canvas', label: 'Auto arrange canvas',
+                detail: 'Pack nodes into a wide, screen-shaped layout; positions stay until you arrange again',
+                keywords: 'layout tidy organize', run: () => void autoArrange(false) },
+            ...(selectedNodes.length >= 2 ? [{ id: 'auto-arrange-selection', group: 'canvas' as const, label: `Auto arrange ${selectedNodes.length} selected nodes`,
+                detail: 'Arrange only the selection, anchored where it is', run: () => void autoArrange(true) }] : []),
+            ...(arrangeUndo?.scopeKey === scopeKey ? [{ id: 'undo-arrange', group: 'canvas' as const, label: 'Undo auto arrange',
+                detail: `Restore ${Object.keys(arrangeUndo.positions).length} previous positions`, run: undoArrange }] : []),
             { id: 'refresh', group: 'canvas', label: 'Refresh index', run: () => post({ kind: 'refreshIndex' }) },
             { id: 'save', group: 'canvas', label: 'Save all files', run: () => post({ kind: 'saveWorkspace' }) },
             { id: 'clear', group: 'canvas', label: 'Clear selection', run: () => {
@@ -2602,7 +2665,7 @@ function HarnessApp() {
         const text = paletteQuery.trim();
         if (text) items.push({ id: 'search', group: 'search', always: true, label: `Search code for “${text}”`, run: () => runSearch(text) });
         return items;
-    }, [snapshot, selected?.data.unit, selected?.data.flowId, selected?.data.target, selectedNodes.length, paletteQuery, describing, batchForge.running, scope, view, libraryOpen, showAllContext, clipboard]);
+    }, [snapshot, selected?.data.unit, selected?.data.flowId, selected?.data.target, selectedNodes.length, paletteQuery, describing, batchForge.running, scope, view, libraryOpen, showAllContext, clipboard, arrangeUndo, arranging]);
 
     // Add-node search: every callable (minus the open flow), a literal value, and at the root a placeholder.
     const addItems = useMemo<PaletteEntry[]>(() => {
@@ -2848,6 +2911,7 @@ function HarnessApp() {
                             <span className="harness-llama-health__label">LLM: {llamaHealth?.ok ? (llamaHealth.model || 'local') : 'offline'}</span>
                         </button>
                     </div>
+                    <UsageChip summary={usage} onOpen={() => { setUsageOpen(true); vscode?.postMessage({ type: 'usageRequest' }); }} />
                 </div>
             </header>
             {libraryOpen && <LibrarySidebar
@@ -2905,12 +2969,12 @@ function HarnessApp() {
                     onNodeContextMenu={(event, node) => openBoardMenu(event, node)}
                     onPaneContextMenu={event => openBoardMenu(event, null)}
                     onPaneClick={() => { setBoardMenu(null); setHighlight(null); setActiveContextNodes([]); }}
-                    onNodeDragStop={(_, node, dragged) => vscode?.postMessage({
-                        type: 'layout',
-                        revision: snapshot.revision,
-                        scope: scope.flow ?? (scope.view === 'map' ? 'map' : undefined),
-                        positions: Object.fromEntries((dragged.length ? dragged : [node]).map(item => [item.id, item.position])),
-                    })}
+                    onNodeDragStop={(_, node, dragged) => {
+                        const moved = Object.fromEntries((dragged.length ? dragged : [node]).map(item => [item.id, item.position]));
+                        // The first drag pins every node still on a fallback spot, so the board keeps its
+                        // spatial memory until the user explicitly runs Auto arrange again (#85).
+                        persistPositions({ ...unsavedTopLevelPositions(latestNodes.current, savedPositionIds(snapshot, scope)), ...moved });
+                    }}
                     fitView
                     minZoom={0.1}
                     maxZoom={2.5}
@@ -3070,6 +3134,7 @@ function HarnessApp() {
                 onAdd={(x, y) => openAdd({ x, y })}
                 onClose={() => setBoardMenu(null)}
                 onFit={() => flow.current?.fitView({ padding: 0.2, duration: 300 })}
+                onArrange={() => void autoArrange(false)}
                 onSelect={selectNode}
             />}
             <footer className="harness-statusbar">
@@ -3180,6 +3245,11 @@ function HarnessApp() {
                     </div>
                 </div>
             )}
+            {usageOpen && <UsagePanel
+                summary={usage}
+                onRefresh={() => vscode?.postMessage({ type: 'usageRequest' })}
+                onClose={() => setUsageOpen(false)}
+            />}
             {llamaModalOpen && (
                 <div className="llama-modal-backdrop" data-testid="llama-modal-backdrop" onClick={() => setLlamaModalOpen(false)}>
                     <div className="llama-modal" data-testid="llama-modal" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true">

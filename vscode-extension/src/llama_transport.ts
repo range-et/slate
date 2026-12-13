@@ -3,6 +3,14 @@ import {
     DEFAULT_OPENROUTER_MODEL,
     MAX_FORGE_CONCURRENCY,
 } from './forge_concurrency';
+import {
+    estimateTokensFromChars,
+    parseTimingsFromChunk,
+    parseUsageFromChunk,
+    usageOutcomeFor,
+    type StreamUsageCounts,
+} from './generated/usage_core';
+import type { UsageOperation, UsageRecord } from './harness_protocol';
 import type { SlateLlmConfig, SlateLlmProvider } from './slate_folder';
 
 export { DEFAULT_OPENROUTER_MODEL, MAX_FORGE_CONCURRENCY };
@@ -26,7 +34,28 @@ export interface LlamaOptions {
     maxRateLimitRetries?: number;
     /** Base exponential backoff delay in ms for HTTP 429 retries (default 1200, clamped 0..15000). */
     rateLimitBaseDelayMs?: number;
+    /** Optional token-usage capture (#84): exactly one record per dispatched request. */
+    usage?: LlamaUsageOptions;
 }
+
+/** Receives one `UsageRecord` per LLM request (#84). Must not throw; errors are swallowed. */
+export interface UsageSink {
+    record(record: UsageRecord): void;
+}
+
+export interface LlamaUsageOptions {
+    sink: UsageSink;
+    operation: UsageOperation;
+    /** Provider label; inferred from the endpoint when omitted. */
+    provider?: string;
+    nodeId?: string;
+    /** 1-based attempt number within a forge/revision loop. */
+    attempt?: number;
+}
+
+/** Usage parsing atoms are Slate-forged (slate/nodes/usage/*.json → generated/usage_core.ts). */
+export { estimateTokensFromChars, parseTimingsFromChunk, parseUsageFromChunk, usageOutcomeFor };
+export type { StreamUsageCounts };
 
 export interface LlamaHealthOptions {
     apiKey?: string;
@@ -706,12 +735,64 @@ function computeRateLimitDelayMs(retryAfterHeader: string | null, attempt: numbe
     return exp + jitter;
 }
 
+export interface BuildUsageRecordInput {
+    usage: LlamaUsageOptions;
+    endpoint: string;
+    model: string;
+    systemText: string;
+    promptText: string;
+    receivedText: string;
+    reported?: StreamUsageCounts;
+    timings?: StreamUsageCounts;
+    finishReason?: string;
+    succeeded: boolean;
+    cancelled: boolean;
+    durationMs: number;
+    now?: Date;
+}
+
+/** Build the single usage record for one request (pure; exported for tests). */
+export function buildUsageRecord(input: BuildUsageRecordInput): UsageRecord {
+    let host = '';
+    try { host = new URL(input.endpoint.trim()).host; } catch { host = ''; }
+    const promptReported = input.reported?.promptTokens ?? input.timings?.promptTokens;
+    const completionReported = input.reported?.completionTokens ?? input.timings?.completionTokens;
+    const estimated = promptReported === undefined || completionReported === undefined;
+    const record: UsageRecord = {
+        ts: (input.now ?? new Date()).toISOString(),
+        operation: input.usage.operation,
+        provider: input.usage.provider ?? inferProviderFromEndpoint(input.endpoint),
+        model: input.model,
+        host,
+        promptTokens: promptReported ?? estimateTokensFromChars(input.systemText + input.promptText),
+        completionTokens: completionReported ?? estimateTokensFromChars(input.receivedText),
+        durationMs: Math.max(0, Math.round(input.durationMs)),
+        outcome: usageOutcomeFor(input.cancelled, input.finishReason ?? null, input.succeeded),
+        estimated,
+    };
+    if (input.usage.nodeId) record.nodeId = input.usage.nodeId;
+    if (typeof input.usage.attempt === 'number' && Number.isInteger(input.usage.attempt) && input.usage.attempt > 0) {
+        record.attempt = input.usage.attempt;
+    }
+    if (input.reported?.cachedTokens !== undefined) record.cachedTokens = input.reported.cachedTokens;
+    if (input.reported?.cost !== undefined) record.cost = input.reported.cost;
+    return record;
+}
+
 export async function streamLlamaCompletion(
     prompt: string,
     options: LlamaOptions,
     signal: AbortSignal,
     onToken: (token: string) => void,
 ): Promise<string> {
+    const startedAt = Date.now();
+    const systemText = options.system ?? 'You are a constrained Python function implementation engine. Follow the output contract exactly.';
+    let requestSent = false;
+    let succeeded = false;
+    let received = '';
+    let lastFinishReason: string | undefined;
+    let reported: StreamUsageCounts | undefined;
+    let timings: StreamUsageCounts | undefined;
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(new Error('llama.cpp request timed out')), options.timeoutMs);
     const combined = AbortSignal.any([signal, timeout.signal]);
@@ -728,15 +809,18 @@ export async function streamLlamaCompletion(
         const payloadBody = JSON.stringify({
             model: options.model,
             messages: [
-                { role: 'system', content: options.system ?? 'You are a constrained Python function implementation engine. Follow the output contract exactly.' },
+                { role: 'system', content: systemText },
                 { role: 'user', content: prompt },
             ],
             stream: true,
+            stream_options: { include_usage: true },
+            ...(isOpenRouterEndpoint(options.endpoint) ? { usage: { include: true } } : {}),
             temperature: 0.1,
             max_tokens: options.outputTokens,
         });
         let response: Response;
         for (let rateAttempt = 0; ; rateAttempt++) {
+            requestSent = true;
             response = await fetch(url, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json', ...authHeaders },
@@ -785,14 +869,18 @@ export async function streamLlamaCompletion(
                                 : JSON.stringify(streamError);
                         throw new LlamaTransportError(`llama.cpp stream error: ${message}`);
                     }
+                    reported = parseUsageFromChunk(payload) ?? reported;
+                    timings = parseTimingsFromChunk(payload) ?? timings;
                     const choice = (payload as { choices?: Array<{ delta?: { content?: unknown }; finish_reason?: unknown }> })
                         .choices?.[0];
                     const content = choice?.delta?.content;
                     if (typeof content === 'string') {
                         result += content;
+                        received = result;
                         onToken(content);
                     }
                     if (typeof choice?.finish_reason === 'string' && choice.finish_reason.length > 0) {
+                        lastFinishReason = choice.finish_reason;
                         options.onFinishReason?.(choice.finish_reason);
                     }
                 }
@@ -801,6 +889,7 @@ export async function streamLlamaCompletion(
         }
         if (!doneEvent) throw new LlamaTransportError('llama.cpp disconnected before the stream completed.');
         if (!result.trim()) throw new LlamaTransportError('llama.cpp returned no implementation.');
+        succeeded = true;
         return result;
     } catch (error) {
         if (signal.aborted) throw new LlamaTransportError('Generation cancelled.');
@@ -809,5 +898,25 @@ export async function streamLlamaCompletion(
         throw new LlamaTransportError(`Could not reach llama.cpp: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
         clearTimeout(timer);
+        if (options.usage && requestSent) {
+            try {
+                options.usage.sink.record(buildUsageRecord({
+                    usage: options.usage,
+                    endpoint: options.endpoint,
+                    model: options.model,
+                    systemText,
+                    promptText: prompt,
+                    receivedText: received,
+                    reported,
+                    timings,
+                    finishReason: lastFinishReason,
+                    succeeded,
+                    cancelled: signal.aborted,
+                    durationMs: Date.now() - startedAt,
+                }));
+            } catch {
+                // Usage accounting must never change the completion result.
+            }
+        }
     }
 }

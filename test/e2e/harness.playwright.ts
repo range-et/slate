@@ -157,22 +157,30 @@ test('command palette selects a node and runs actions scoped to it; plain keys a
 test('fallback-placed Compose nodes keep clearance so lower rows never cover context handles', async ({ page }) => {
     await page.goto('/harness.html?demo');
     await expect(page.locator('.react-flow__node[data-id="scoring/Grader"]')).toBeVisible();
-    // The demo layout saves no position for these, so each column stacks them on the fallback grid.
+    // The demo layout saves no position for these, so they are packed onto the fallback grid (#85).
     const boxes = await page.evaluate(() => ['scoring/normalize_score', 'scoring/_prelude', 'scoring/Grader'].map(id => {
         const node = document.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`)!;
         const [x, y] = /translate\(([-\d.]+)px, ([-\d.]+)px\)/.exec(node.style.transform)!.slice(1).map(Number);
-        return { id, x, top: y, bottom: y + node.offsetHeight };
+        return { id, left: x, right: x + node.offsetWidth, top: y, bottom: y + node.offsetHeight };
     }));
-    const [normalize, prelude, grader] = boxes;
-    expect(new Set([normalize.x, prelude.x, grader.x]).size).toBe(1);
-    expect(prelude.top - normalize.bottom).toBeGreaterThanOrEqual(16);
-    expect(grader.top - prelude.bottom).toBeGreaterThanOrEqual(16);
+    // Every pair keeps at least 16px of clearance on one axis, so no node covers another's handles.
+    for (let i = 0; i < boxes.length; i++) {
+        for (let j = i + 1; j < boxes.length; j++) {
+            const [a, b] = [boxes[i], boxes[j]];
+            const gapX = Math.max(b.left - a.right, a.left - b.right);
+            const gapY = Math.max(b.top - a.bottom, a.top - b.bottom);
+            expect(Math.max(gapX, gapY), `${a.id} vs ${b.id}`).toBeGreaterThanOrEqual(16);
+        }
+    }
 
-    const handle = await page.locator('.react-flow__node[data-id="scoring/normalize_score"] [data-handleid="ctx-out"]').boundingBox();
-    if (!handle) throw new Error('context handle did not render');
-    const topmost = await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest('.react-flow__node')?.getAttribute('data-id'),
-        [handle.x + handle.width / 2, handle.y + handle.height / 2]);
-    expect(topmost).toBe('scoring/normalize_score');
+    await expect.poll(async () => page.evaluate(() => {
+        const handle = document.querySelector<HTMLElement>('.react-flow__node[data-id="scoring/normalize_score"] [data-handleid="ctx-out"]');
+        if (!handle) return null;
+        const rect = handle.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+            ?.closest('.react-flow__node')?.getAttribute('data-id') ?? null;
+    })).toBe('scoring/normalize_score');
 });
 
 test('inline intent edits, wires, edge menu, and the context picker all post typed context actions', async ({ page }) => {

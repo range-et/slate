@@ -121,6 +121,52 @@ suite('Slate Extension Host', () => {
         }
     });
 
+    test('answers usageRequest with the per-project ledger summary and survives malformed ledger lines (#84)', async () => {
+        const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+        assert.ok(root, 'fixture workspace is open');
+        const project = vscode.Uri.joinPath(root, 'folder_project');
+        const folder = vscode.Uri.joinPath(project, 'slate');
+        const slateDir = vscode.Uri.joinPath(project, '.slate');
+        const ledgerUri = vscode.Uri.joinPath(slateDir, 'usage', 'ledger.jsonl');
+        const post = (message: unknown) => vscode.commands.executeCommand('slate.test.postMessage', message);
+        type UsageMessage = { type: string; summary?: { allTime: { requests: number; totalTokens: number }; session: { requests: number }; skippedLines: number; byNode: Array<{ key: string }> } };
+        const latestSummary = async () => {
+            const deadline = Date.now() + 5_000;
+            while (Date.now() < deadline) {
+                const messages = await vscode.commands.executeCommand<UsageMessage[]>('slate.test.takeMessages') ?? [];
+                const found = messages.filter(message => message.type === 'usageSummary').at(-1);
+                if (found?.summary) return found.summary;
+                await new Promise(resolve => setTimeout(resolve, 100));
+            }
+            throw new Error('Timed out waiting for usageSummary.');
+        };
+        try {
+            await vscode.commands.executeCommand('vscode.openWith', vscode.Uri.joinPath(folder, 'slate.json'), 'slate.editor');
+            await waitForSnapshot(snapshot => snapshot.documents.length === 2);
+            await vscode.commands.executeCommand('slate.test.takeMessages');
+            await post({ type: 'usageRequest' });
+            const empty = await latestSummary();
+            assert.equal(empty.allTime.requests, 0);
+            assert.equal(empty.session.requests, 0);
+
+            const line = JSON.stringify({
+                ts: new Date().toISOString(), operation: 'forge', provider: 'openrouter', model: 'qwen/qwen3-coder-next', host: 'openrouter.ai',
+                nodeId: 'clamp', attempt: 1, promptTokens: 400, completionTokens: 120, durationMs: 900, outcome: 'ok', estimated: false, cost: 0.0002,
+            });
+            await vscode.workspace.fs.writeFile(ledgerUri, new TextEncoder().encode(`${line}\n{not json\n`));
+            await post({ type: 'usageRequest' });
+            const populated = await latestSummary();
+            assert.equal(populated.allTime.requests, 1);
+            assert.equal(populated.allTime.totalTokens, 520);
+            assert.equal(populated.skippedLines, 1);
+            assert.deepEqual(populated.byNode.map(row => row.key), ['clamp']);
+            assert.equal(populated.session.requests, 0, 'ledger lines from earlier sessions are not session usage');
+        } finally {
+            await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+            try { await vscode.workspace.fs.delete(vscode.Uri.joinPath(slateDir, 'usage'), { recursive: true }); } catch { /* not created */ }
+        }
+    });
+
     test('edits slate/ node JSON through the folder host without re-indexing on layout', async () => {
         const root = vscode.workspace.workspaceFolders?.[0]?.uri;
         assert.ok(root, 'fixture workspace is open');

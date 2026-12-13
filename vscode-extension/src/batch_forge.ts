@@ -19,6 +19,7 @@ import {
     streamLlamaCompletion,
     validateLlmEndpointUrl,
     type LlmConfigInput,
+    type UsageSink,
 } from './llama_transport';
 import { getLanguageAdapter, sourceHash, tryGetLanguageAdapter } from './language_adapter';
 import { computeClassCohesion } from './graph_analytics';
@@ -74,6 +75,8 @@ export interface BatchForgeOptions {
     executeCommand?: VerificationOptions['executeCommand'];
     signal?: AbortSignal;
     onNodeForged?: (nodeId: string) => Promise<void> | void;
+    /** Records one token-usage line per forge attempt (#84). */
+    usageSink?: UsageSink;
 }
 
 export interface BatchForgeNodeResult {
@@ -563,6 +566,9 @@ async function forgeSingleTarget(
                     apiKey: llm.apiKey,
                     system: getLanguageAdapter(target.language).forgeSystemPrompt,
                     onFinishReason: reason => { finishReason = reason; },
+                    ...(options.usageSink ? {
+                        usage: { sink: options.usageSink, operation: 'forge' as const, provider: llm.provider, nodeId: target.nodeId, attempt },
+                    } : {}),
                 },
                 options.signal ?? new AbortController().signal,
                 () => {},

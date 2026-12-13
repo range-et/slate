@@ -1,0 +1,193 @@
+{
+  "slate": 3,
+  "name": "shelfPack",
+  "language": "typescript",
+  "intent": "Place boxes left to right on shelves, wrapping to a new shelf when the next box would exceed the maximum row width.",
+  "contract": "Walk sizes in order with cursor x=0, y=0, shelfHeight=0. Before placing a box, if x > 0 and x + size.width > maxRowWidth, wrap: x = 0, y += shelfHeight + gapY, shelfHeight = 0. Place at {x, y}; width = max(width, x + size.width); shelfHeight = max(shelfHeight, size.height); x += size.width + gapX. Result height = y + shelfHeight when non-empty else 0; width 0 when empty. Pure.",
+  "context": [
+    "layout/LayoutSize",
+    "layout/GridResult"
+  ],
+  "cases": [
+    {
+      "expected": {
+        "height": 0,
+        "positions": [],
+        "width": 0
+      },
+      "inputs": [
+        [],
+        500,
+        10,
+        10
+      ],
+      "name": "empty"
+    },
+    {
+      "expected": {
+        "height": 50,
+        "positions": [
+          {
+            "x": 0,
+            "y": 0
+          },
+          {
+            "x": 110,
+            "y": 0
+          }
+        ],
+        "width": 210
+      },
+      "inputs": [
+        [
+          {
+            "height": 50,
+            "width": 100
+          },
+          {
+            "height": 30,
+            "width": 100
+          }
+        ],
+        300,
+        10,
+        20
+      ],
+      "name": "fits on one shelf"
+    },
+    {
+      "expected": {
+        "height": 130,
+        "positions": [
+          {
+            "x": 0,
+            "y": 0
+          },
+          {
+            "x": 110,
+            "y": 0
+          },
+          {
+            "x": 0,
+            "y": 70
+          }
+        ],
+        "width": 210
+      },
+      "inputs": [
+        [
+          {
+            "height": 50,
+            "width": 100
+          },
+          {
+            "height": 30,
+            "width": 100
+          },
+          {
+            "height": 60,
+            "width": 150
+          }
+        ],
+        300,
+        10,
+        20
+      ],
+      "name": "wraps when row would exceed max width"
+    },
+    {
+      "expected": {
+        "height": 50,
+        "positions": [
+          {
+            "x": 0,
+            "y": 0
+          }
+        ],
+        "width": 900
+      },
+      "inputs": [
+        [
+          {
+            "height": 50,
+            "width": 900
+          }
+        ],
+        300,
+        10,
+        10
+      ],
+      "name": "oversized first box still placed on first shelf"
+    }
+  ],
+  "check": [
+    "test('shelfPack', () => {",
+    "    // Case \"empty\"",
+    "    expect(shelfPack([], 500, 10, 10)).toEqual({ height: 0, positions: [], width: 0 });",
+    "",
+    "    // Case \"fits on one shelf\"",
+    "    expect(shelfPack([{ height: 50, width: 100 }, { height: 30, width: 100 }], 300, 10, 20)).toEqual({",
+    "        height: 50,",
+    "        positions: [{ x: 0, y: 0 }, { x: 110, y: 0 }],",
+    "        width: 210",
+    "    });",
+    "",
+    "    // Case \"wraps when row would exceed max width\"",
+    "    expect(shelfPack([{ height: 50, width: 100 }, { height: 30, width: 100 }, { height: 60, width: 150 }], 300, 10, 20)).toEqual({",
+    "        height: 130,",
+    "        positions: [{ x: 0, y: 0 }, { x: 110, y: 0 }, { x: 0, y: 70 }],",
+    "        width: 210",
+    "    });",
+    "",
+    "    // Case \"oversized first box still placed on first shelf\"",
+    "    expect(shelfPack([{ height: 50, width: 900 }], 300, 10, 10)).toEqual({",
+    "        height: 50,",
+    "        positions: [{ x: 0, y: 0 }],",
+    "        width: 900",
+    "    });",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "layout/shelfPack",
+    "state": "passed",
+    "timestamp": 1796884735711,
+    "sourceHash": "sha256:02525a3b16ff42d290ac00b0c368f6353ff1b5c2ec71210498bef990a6d2729f",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "layout_core.ts",
+  "exported": true,
+  "code": [
+    "export function shelfPack(sizes: LayoutSize[], maxRowWidth: number, gapX: number, gapY: number): GridResult {",
+    "    let x = 0;",
+    "    let y = 0;",
+    "    let shelfHeight = 0;",
+    "    let width = 0;",
+    "    let height = 0;",
+    "    const positions: { x: number; y: number }[] = [];",
+    "",
+    "    for (const size of sizes) {",
+    "        if (x > 0 && x + size.width > maxRowWidth) {",
+    "            x = 0;",
+    "            y += shelfHeight + gapY;",
+    "            shelfHeight = 0;",
+    "        }",
+    "",
+    "        positions.push({ x, y });",
+    "        width = Math.max(width, x + size.width);",
+    "        shelfHeight = Math.max(shelfHeight, size.height);",
+    "        x += size.width + gapX;",
+    "    }",
+    "",
+    "    if (sizes.length > 0) {",
+    "        height = y + shelfHeight;",
+    "    }",
+    "",
+    "    return { width, height, positions };",
+    "}"
+  ]
+}

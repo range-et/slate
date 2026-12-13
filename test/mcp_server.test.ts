@@ -112,7 +112,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             });
         });
 
-        it('tools/list enumerates all 14 required frontier architect tools', async () => {
+        it('tools/list enumerates all 15 required frontier architect tools', async () => {
             const resp = await server.handleRequest({
                 jsonrpc: '2.0',
                 id: 3,
@@ -120,7 +120,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             });
             expect(resp).not.toBeNull();
             const tools = (resp as any).result.tools;
-            expect(tools).toHaveLength(14);
+            expect(tools).toHaveLength(15);
             const toolNames = tools.map((t: any) => t.name);
             expect(toolNames).toEqual([
                 'slate_find',
@@ -129,6 +129,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
                 'slate_define_stub',
                 'slate_define_class',
                 'slate_wire_flow',
+                'slate_usage',
                 'slate_llm_status',
                 'slate_configure_llm',
                 'slate_forge_batch',
@@ -1089,6 +1090,20 @@ describe('Frontier Architect MCP Server (S-510)', () => {
                 const incNode = JSON.parse(await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'inc.json'), 'utf8'));
                 expect(incNode.code).toEqual(['def inc(x: int) -> int:', '    return x + 1']);
                 expect(incNode.verification.state).toBe('passed');
+
+                // #84: every forge attempt lands in the per-project ledger and slate_usage summarizes it.
+                const usageRes = await server.callTool('slate_usage', { recentLimit: 1, nodeLimit: 5 });
+                expect(usageRes.isError).toBe(false);
+                const usage = JSON.parse(usageRes.content[0].text);
+                expect(usage.ok).toBe(true);
+                expect(usage.allTime.requests).toBe(2);
+                expect(usage.session.requests).toBe(2);
+                expect(usage.byOperation.map((row: { key: string }) => row.key)).toEqual(['forge']);
+                expect(usage.byNode.map((row: { key: string }) => row.key).sort()).toEqual(['dec', 'inc']);
+                expect(usage.recent).toHaveLength(1);
+                expect(usage.recent[0]).toMatchObject({ operation: 'forge', attempt: 1, estimated: true, host: new URL(fakeServer.url).host });
+                const ledgerLines = (await fs.readFile(path.join(tmpDir, '.slate', 'usage', 'ledger.jsonl'), 'utf8')).trim().split('\n');
+                expect(ledgerLines).toHaveLength(2);
             } finally {
                 if (prevEnv === undefined) delete process.env.SLATE_MCP_BATCH_KEY;
                 else process.env.SLATE_MCP_BATCH_KEY = prevEnv;
