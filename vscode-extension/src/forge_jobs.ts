@@ -14,6 +14,7 @@ import {
     batchForgeWorkspace,
     compactBatchForgeResult,
     compactFailureReason,
+    isAutoForgeCandidate,
     type BatchForgeNodeResult,
     type BatchForgeOptions,
     type BatchForgeResult,
@@ -25,18 +26,24 @@ import { isPathInsideBase } from './path_safety';
 import {
     assertSafeNodeId,
     CONFIG_PATH,
+    indexNode,
     nodeIdForPath,
     NODES_DIR,
     parseConfig,
-    parseNode,
-    validateNodeStub,
 } from './slate_folder';
-import { tryGetLanguageAdapter } from './language_adapter';
-import { DEFAULT_NODE_LANGUAGE } from './slate_model';
 
 export const STAGING_DIR_RELATIVE = path.join('.slate', 'staging');
+export const DEFAULT_MAX_ACTIVE_JOBS = 4;
+export const DEFAULT_MAX_RETAINED_JOBS = 64;
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{4,64}$/;
 const JOB_MANIFEST_FILENAME = 'job.json';
+
+export interface ForgeJobManagerOptions {
+    /** Maximum concurrently active (queued/running) forge jobs (default 4). */
+    maxActiveJobs?: number;
+    /** Maximum finished job records kept in memory before pruning (default 64). */
+    maxRetainedJobs?: number;
+}
 
 export type ForgeJobOverallStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
 
@@ -60,6 +67,7 @@ export interface ForgeJobManifest {
     autoMerge: boolean;
     nodes: Record<string, ForgeJobNodeEntry>;
     error?: string;
+    persistError?: string;
     result?: BatchForgeResult;
 }
 
@@ -90,6 +98,7 @@ export interface ForgeJobStatusResponse {
     counts: Record<ForgeNodeLifecycleState, number>;
     nodes: ForgeJobNodeEntry[];
     error?: string;
+    persistError?: string;
 }
 
 interface ActiveJobRecord {
@@ -98,6 +107,7 @@ interface ActiveJobRecord {
     controller: AbortController;
     promise: Promise<BatchForgeResult | null>;
     writeQueue: Promise<void>;
+    completed: boolean;
 }
 
 function checkSafeDir(realRoot: string, dir: string): 'missing' | 'ok' | string {
@@ -191,14 +201,12 @@ async function discoverCandidateStubIds(
                 const nodeId = nodeIdForPath(rel);
                 if (!nodeId) continue;
                 try {
-                    const node = parseNode(await fs.promises.readFile(full, 'utf8'));
-                    if (node.locked || node.kind === 'prelude' || node.kind === 'epilogue' || node.kind === 'class' || node.kind === 'type') {
+                    const text = await fs.promises.readFile(full, 'utf8');
+                    const indexed = indexNode(rel, text, defaultLanguage, null);
+                    if (!indexed.node) continue;
+                    if (!isAutoForgeCandidate(indexed.node, indexed.document, nodeId, defaultLanguage, overwrite)) {
                         continue;
                     }
-                    const adapter = tryGetLanguageAdapter(node.language ?? defaultLanguage)
-                        ?? tryGetLanguageAdapter(DEFAULT_NODE_LANGUAGE);
-                    if (!adapter || !adapter.capabilities.forge) continue;
-                    if (!overwrite && !validateNodeStub(node, adapter.language).valid) continue;
                     ids.push(nodeId);
                 } catch {
                     // Unreadable nodes are handled during batchForgeWorkspace.
@@ -224,16 +232,19 @@ function emptyCounts(): Record<ForgeNodeLifecycleState, number> {
     };
 }
 
-function buildStatusView(manifest: ForgeJobManifest): ForgeJobStatusResponse {
+function buildStatusView(manifest: ForgeJobManifest, inFlight = false): ForgeJobStatusResponse {
     const entries = Object.values(manifest.nodes).sort((a, b) => a.nodeId.localeCompare(b.nodeId));
     const counts = emptyCounts();
     for (const entry of entries) {
         counts[entry.state] = (counts[entry.state] ?? 0) + 1;
     }
-    const status = computeJobStatus(entries.map(e => e.state));
-    const done = status !== 'queued' && status !== 'running';
+    let status = computeJobStatus(entries.map(e => e.state));
+    if (inFlight && status !== 'queued' && status !== 'running') {
+        status = 'running';
+    }
+    const done = !inFlight && status !== 'queued' && status !== 'running';
     return {
-        ok: status !== 'failed' && !manifest.error,
+        ok: status !== 'failed' && !manifest.error && !manifest.persistError,
         jobId: manifest.jobId,
         status,
         done,
@@ -244,6 +255,7 @@ function buildStatusView(manifest: ForgeJobManifest): ForgeJobStatusResponse {
         counts,
         nodes: entries,
         ...(manifest.error ? { error: manifest.error } : {}),
+        ...(manifest.persistError ? { persistError: manifest.persistError } : {}),
     };
 }
 
@@ -252,10 +264,36 @@ function buildStatusView(manifest: ForgeJobManifest): ForgeJobStatusResponse {
  */
 export class ForgeJobManager {
     readonly workspaceRoot: string;
+    readonly maxActiveJobs: number;
+    readonly maxRetainedJobs: number;
     private readonly jobs = new Map<string, ActiveJobRecord>();
 
-    constructor(workspaceRoot: string) {
+    constructor(workspaceRoot: string, options: ForgeJobManagerOptions = {}) {
         this.workspaceRoot = path.resolve(workspaceRoot);
+        this.maxActiveJobs = typeof options.maxActiveJobs === 'number' && Number.isFinite(options.maxActiveJobs) && options.maxActiveJobs >= 1
+            ? Math.trunc(options.maxActiveJobs)
+            : DEFAULT_MAX_ACTIVE_JOBS;
+        this.maxRetainedJobs = typeof options.maxRetainedJobs === 'number' && Number.isFinite(options.maxRetainedJobs) && options.maxRetainedJobs >= 1
+            ? Math.trunc(options.maxRetainedJobs)
+            : DEFAULT_MAX_RETAINED_JOBS;
+    }
+
+    private countActiveJobs(): number {
+        let active = 0;
+        for (const record of this.jobs.values()) {
+            if (!record.completed) active += 1;
+        }
+        return active;
+    }
+
+    private pruneCompletedJobs(): void {
+        if (this.jobs.size <= this.maxRetainedJobs) return;
+        for (const [id, record] of this.jobs) {
+            if (this.jobs.size <= this.maxRetainedJobs) break;
+            if (record.completed) {
+                this.jobs.delete(id);
+            }
+        }
     }
 
     private persistManifest(record: ActiveJobRecord): void {
@@ -267,8 +305,12 @@ export class ForgeJobManager {
                 if (!fs.existsSync(record.stagingDir)) return;
                 await fs.promises.writeFile(tmpPath, payload, 'utf8');
                 await fs.promises.rename(tmpPath, manifestPath);
+                record.manifest.persistError = undefined;
             })
-            .catch(() => undefined);
+            .catch(error => {
+                const detail = error instanceof Error ? error.message : String(error);
+                record.manifest.persistError = compactFailureReason(`Failed to persist job manifest: ${detail}`);
+            });
     }
 
     private readPersistedManifest(jobId: string): ForgeJobManifest | null {
@@ -300,6 +342,10 @@ export class ForgeJobManager {
      * forge into `.slate/staging/<jobId>/nodes/` and auto-merge verified nodes.
      */
     async submit(options: SubmitForgeJobOptions = {}): Promise<ForgeJobSubmitResponse> {
+        const activeCount = this.countActiveJobs();
+        if (activeCount >= this.maxActiveJobs) {
+            throw new Error(`Too many active forge jobs (${activeCount}/${this.maxActiveJobs}); wait for running jobs to finish or cancel them first.`);
+        }
         const configPath = path.join(this.workspaceRoot, ...CONFIG_PATH.split('/'));
         let configText: string;
         try {
@@ -355,8 +401,10 @@ export class ForgeJobManager {
             controller,
             promise: Promise.resolve(null),
             writeQueue: Promise.resolve(),
+            completed: false,
         };
         this.jobs.set(jobId, record);
+        this.pruneCompletedJobs();
         this.persistManifest(record);
 
         const runJob = async (): Promise<BatchForgeResult | null> => {
@@ -433,6 +481,9 @@ export class ForgeJobManager {
                 await record.writeQueue;
                 await fs.promises.rm(path.join(staging.jobDir, 'nodes'), { recursive: true, force: true }).catch(() => undefined);
                 return null;
+            } finally {
+                record.completed = true;
+                this.pruneCompletedJobs();
             }
         };
 
@@ -461,9 +512,9 @@ export class ForgeJobManager {
     /** Current per-node status for an active or persisted job. */
     status(jobId: string): ForgeJobStatusResponse {
         const active = this.jobs.get(jobId);
-        if (active) return buildStatusView(active.manifest);
+        if (active) return buildStatusView(active.manifest, !active.completed);
         const persisted = this.readPersistedManifest(jobId);
-        if (persisted) return buildStatusView(persisted);
+        if (persisted) return buildStatusView(persisted, false);
         throw new Error(`Unknown forge job "${jobId}".`);
     }
 
@@ -472,7 +523,7 @@ export class ForgeJobManager {
         const active = this.jobs.get(jobId);
         const manifest = active?.manifest ?? this.readPersistedManifest(jobId);
         if (!manifest) throw new Error(`Unknown forge job "${jobId}".`);
-        const view = buildStatusView(manifest);
+        const view = buildStatusView(manifest, active ? !active.completed : false);
         if (!view.done) {
             return { ...view, ready: false };
         }
@@ -487,6 +538,7 @@ export class ForgeJobManager {
                 done: true,
                 ready: true,
                 counts: view.counts,
+                ...(view.persistError ? { persistError: view.persistError } : {}),
             };
         }
         return { ...view, ready: true };
@@ -500,14 +552,14 @@ export class ForgeJobManager {
             if (!persisted) throw new Error(`Unknown forge job "${jobId}".`);
             return { ok: true, jobId, status: persisted.status, cancelled: false };
         }
-        const before = buildStatusView(active.manifest);
+        const before = buildStatusView(active.manifest, !active.completed);
         if (before.done) {
             return { ok: true, jobId, status: before.status, cancelled: false };
         }
         active.controller.abort();
         await active.promise.catch(() => null);
         await active.writeQueue;
-        const after = buildStatusView(active.manifest);
+        const after = buildStatusView(active.manifest, !active.completed);
         return { ok: true, jobId, status: after.status, cancelled: true };
     }
 

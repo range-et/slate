@@ -2805,7 +2805,7 @@ export class SlateMcpServer {
                     result = await this.runSerialized(() => this.toolForgeBatch(args as any));
                     break;
                 case 'slate_forge_submit':
-                    result = await this.toolForgeSubmit(args as any);
+                    result = await this.runSerialized(() => this.toolForgeSubmit(args as any));
                     break;
                 case 'slate_forge_status':
                     result = await this.toolForgeStatus(args as any);

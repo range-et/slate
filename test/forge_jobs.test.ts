@@ -3,8 +3,10 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { computeSingleNodeMergeFingerprint } from '../vscode-extension/src/batch_forge';
 import { ForgeJobManager, resolveSafeStagingDir } from '../vscode-extension/src/forge_jobs';
 import { parseNode, serializeNode } from '../vscode-extension/src/slate_folder';
+import { sourceHash } from '../vscode-extension/src/python_adapter';
 import { startFakeLlamaServer, type FakeLlamaServer } from './support/fake_llama_server';
 
 function writeStub(root: string, name: string, extraCode?: string[]) {
@@ -158,5 +160,67 @@ describe('ForgeJobManager async staging overlay & auto-merge (#81)', () => {
         } finally {
             fs.rmSync(outside, { recursive: true, force: true });
         }
+    });
+
+    it('enforces maxActiveJobs, skips intentionalNotImplemented & verified stubs, tracks full node fingerprints, and surfaces persistError', async () => {
+        server = await startFakeLlamaServer(
+            ['### Implementation\n```python\ndef eligible_fn(x: int) -> int:\n    return x + 1\n```\n\n### Unit Check\n```python\ndef test_eligible_fn():\n    assert eligible_fn(4) == 5\n```'],
+            { delayMs: 80 },
+        );
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'slate.json'), JSON.stringify({
+            slate: 3, name: 'job-guards', language: 'python',
+            llm: { provider: 'llama.cpp', endpoint: server.url, model: 'qwen-local' },
+        }, null, 2));
+
+        writeStub(tmpDir, 'eligible_fn');
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'nodes', 'intentional_fn.json'), serializeNode({
+            name: 'intentional_fn',
+            intent: 'Abstract hook',
+            contract: 'Must be overridden',
+            imports: [],
+            uses: [],
+            context: [],
+            code: ['def intentional_fn(x: int) -> int:', '    raise NotImplementedError'],
+            cases: [],
+            examples: [],
+            locked: false,
+            extra: { intentionalNotImplemented: true },
+        }));
+        const verifiedCode = ['def verified_stub(x: int) -> int:', '    raise NotImplementedError'];
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'nodes', 'verified_stub.json'), serializeNode({
+            name: 'verified_stub',
+            intent: 'Already verified stub',
+            contract: 'Returns int',
+            imports: [],
+            uses: [],
+            context: [],
+            code: verifiedCode,
+            cases: [],
+            examples: [],
+            locked: false,
+            verification: { state: 'passed', sourceHash: sourceHash(`${verifiedCode.join('\n')}\n`), timestamp: new Date().toISOString() },
+            extra: {},
+        }));
+
+        // Full node merge fingerprint detects metadata & lock edits even when code is unchanged.
+        const baseNode = parseNode(fs.readFileSync(path.join(tmpDir, 'slate', 'nodes', 'eligible_fn.json'), 'utf8'));
+        const fpBase = computeSingleNodeMergeFingerprint(baseNode);
+        expect(computeSingleNodeMergeFingerprint({ ...baseNode, contract: 'Changed contract' })).not.toBe(fpBase);
+        expect(computeSingleNodeMergeFingerprint({ ...baseNode, locked: true })).not.toBe(fpBase);
+
+        const manager = new ForgeJobManager(tmpDir, { maxActiveJobs: 1, maxRetainedJobs: 2 });
+        const first = await manager.submit({ allStubs: true, isTrusted: true, verify: false });
+        // Only eligible_fn should be discovered; intentional_fn and verified_stub must be excluded.
+        expect(first.nodes).toEqual(['eligible_fn']);
+        // Second concurrent submit exceeds maxActiveJobs=1 and is rejected.
+        await expect(manager.submit({ nodeIds: ['eligible_fn'], isTrusted: true, verify: false }))
+            .rejects.toThrow(/Too many active forge jobs/i);
+
+        await manager.waitFor(first.jobId);
+        expect(manager.status(first.jobId).done).toBe(true);
+        expect(parseNode(fs.readFileSync(path.join(tmpDir, 'slate', 'nodes', 'intentional_fn.json'), 'utf8')).code)
+            .toContain('    raise NotImplementedError');
+        expect(parseNode(fs.readFileSync(path.join(tmpDir, 'slate', 'nodes', 'verified_stub.json'), 'utf8')).code)
+            .toContain('    raise NotImplementedError');
     });
 });

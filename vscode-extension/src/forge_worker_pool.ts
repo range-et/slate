@@ -10,6 +10,7 @@ import {
     selectNextWorker,
     type WorkerSlot,
 } from './generated/forge_pool_core';
+import { PacketError } from './generation';
 import {
     evaluateProjectCredentialAccess,
     LlamaTransportError,
@@ -101,6 +102,56 @@ function workerToProjectLlm(worker: SlateLlmWorkerConfig, parent?: SlateLlmConfi
         contextWindow: worker.contextWindow ?? parent?.contextWindow,
         inputBudgetTokens: worker.inputBudgetTokens ?? parent?.inputBudgetTokens,
     };
+}
+
+export interface WorkerAccessRequirement {
+    id: string;
+    endpoint: string;
+    apiKeyEnv?: string;
+    pairingKey: string;
+    reason?: string;
+}
+
+/**
+ * Inspect configured `llm.workers` (or single `llm`) and return any workers whose
+ * project credential pairing requires explicit user approval before dispatch (#80).
+ */
+export function listUnapprovedWorkerPairings(input: ResolveWorkerPoolInput): WorkerAccessRequirement[] {
+    const overrideDirectsEndpoint = Boolean(input.override?.endpoint?.trim() || input.override?.provider);
+    const configuredWorkers = !overrideDirectsEndpoint && input.projectLlm?.workers?.length
+        ? input.projectLlm.workers
+        : null;
+    if (!configuredWorkers) return [];
+
+    const needed: WorkerAccessRequirement[] = [];
+    const seenKeys = new Set<string>();
+    for (const entry of configuredWorkers) {
+        const workerProjectLlm = workerToProjectLlm(entry, input.projectLlm);
+        const resolved = resolveLlmConfig(workerProjectLlm, input.fallback, input.env, input.override);
+        validateLlmEndpointUrl(resolved.endpoint);
+        const access = evaluateProjectCredentialAccess({
+            projectLlm: workerProjectLlm,
+            override: input.override,
+            fallback: input.fallback,
+            resolved,
+            isTrusted: input.isTrusted,
+            approvedPairings: input.approvedCredentialPairings,
+        });
+        if (!access.allowRequest) {
+            throw new Error(`Worker "${entry.id}": ${access.reason ?? 'Workspace is not trusted; refusing request to configured LLM endpoint.'}`);
+        }
+        if (access.requiresApproval && !access.allowCredential && access.pairingKey && !seenKeys.has(access.pairingKey)) {
+            seenKeys.add(access.pairingKey);
+            needed.push({
+                id: entry.id,
+                endpoint: resolved.endpoint,
+                apiKeyEnv: resolved.apiKeyEnv,
+                pairingKey: access.pairingKey,
+                reason: access.reason,
+            });
+        }
+    }
+    return needed;
 }
 
 /**
@@ -312,6 +363,18 @@ export class ForgeWorkerPool {
                 };
             } catch (error) {
                 lastError = error;
+                // If a packet exceeds a specific worker's inputBudgetTokens, try another worker
+                // with a larger budget without cooling down this worker for smaller packets.
+                if (
+                    error instanceof PacketError
+                    && (error.message.includes('micro-packet budget') || error.message.includes('input budget'))
+                ) {
+                    excluded.push(worker.id);
+                    if (excluded.length >= this.workers.length) {
+                        throw error;
+                    }
+                    continue;
+                }
                 const failureKind = classifyWorkerFailure(error);
                 if (!failureKind || options.signal?.aborted) {
                     throw error;

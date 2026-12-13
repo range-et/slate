@@ -51,6 +51,8 @@ export interface LlamaUsageOptions {
     nodeId?: string;
     /** 1-based attempt number within a forge/revision loop. */
     attempt?: number;
+    /** Worker pool ID when dispatched via ForgeWorkerPool (#80). */
+    workerId?: string;
 }
 
 /** Usage parsing atoms are Slate-forged (slate/nodes/usage/*.json → generated/usage_core.ts). */
@@ -771,6 +773,7 @@ export function buildUsageRecord(input: BuildUsageRecordInput): UsageRecord {
         estimated,
     };
     if (input.usage.nodeId) record.nodeId = input.usage.nodeId;
+    if (input.usage.workerId) record.workerId = input.usage.workerId;
     if (typeof input.usage.attempt === 'number' && Number.isInteger(input.usage.attempt) && input.usage.attempt > 0) {
         record.attempt = input.usage.attempt;
     }

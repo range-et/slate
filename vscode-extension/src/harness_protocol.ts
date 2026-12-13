@@ -471,6 +471,8 @@ export interface UsageRecord {
     cachedTokens?: number;
     /** Provider-reported cost in USD (OpenRouter), when available. */
     cost?: number;
+    /** Worker pool ID that handled the request, when dispatched via ForgeWorkerPool (#80). */
+    workerId?: string;
     durationMs: number;
     outcome: UsageOutcome;
     /** True when token counts are a chars/4 estimate because the server reported no usage. */

@@ -8,9 +8,12 @@ import { batchForgeWorkspace } from '../vscode-extension/src/batch_forge';
 import {
     classifyWorkerFailure,
     ForgeWorkerPool,
+    listUnapprovedWorkerPairings,
     resolveWorkerPool,
     type ResolvedForgeWorker,
 } from '../vscode-extension/src/forge_worker_pool';
+import { sanitizeUsageRecord } from '../vscode-extension/src/usage_ledger';
+import type { UsageRecord } from '../vscode-extension/src/harness_protocol';
 import {
     checkMergeFingerprint,
     computeJobStatus,
@@ -299,5 +302,66 @@ describe('Multi-endpoint batchForgeWorkspace integration (#80)', () => {
         });
         expect(failover.ok).toBe(true);
         expect(failover.results[0]).toMatchObject({ status: 'forged', workerId: 'healthy', model: 'good', written: true });
+    });
+
+    it('records workerId in usage sink, lists unapproved worker pairings, and routes packets by worker inputBudgetTokens', async () => {
+        const sTight = await startFakeLlamaServer(() => 'unused');
+        const sWide = await startFakeLlamaServer(
+            ['### Implementation\n```python\ndef big_stub(x: int) -> int:\n    return x + 1\n```\n\n### Unit Check\n```python\ndef test_big_stub():\n    assert big_stub(2) == 3\n```'],
+        );
+        servers.push(sTight, sWide);
+
+        const unapproved = listUnapprovedWorkerPairings({
+            projectLlm: {
+                workers: [
+                    { id: 'or-1', provider: 'openrouter', endpoint: 'https://openrouter.ai/api/v1', model: 'qwen/qwen3-coder-next', apiKeyEnv: 'OPENROUTER_API_KEY' },
+                ],
+            },
+            env: { OPENROUTER_API_KEY: 'sk-test-secret' },
+            isTrusted: true,
+        });
+        expect(unapproved).toHaveLength(1);
+        expect(unapproved[0]).toMatchObject({ id: 'or-1', apiKeyEnv: 'OPENROUTER_API_KEY' });
+
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'slate.json'), JSON.stringify({
+            slate: 3,
+            name: 'budget-routing',
+            language: 'python',
+            llm: {
+                workers: [
+                    { id: 'tight-worker', provider: 'llama.cpp', endpoint: sTight.url, model: 'small', inputBudgetTokens: 256, weight: 4 },
+                    { id: 'wide-worker', provider: 'llama.cpp', endpoint: sWide.url, model: 'large', inputBudgetTokens: 1200, weight: 1 },
+                ],
+            },
+        }, null, 2));
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'nodes', 'big_stub.json'), serializeNode({
+            name: 'big_stub',
+            intent: `Increment x by one. ${'detailed specification '.repeat(60)}`,
+            contract: 'Returns x + 1 for any integer input.',
+            imports: [],
+            uses: [],
+            context: [],
+            code: ['def big_stub(x: int) -> int:', '    raise NotImplementedError'],
+            cases: [{ name: 'c1', inputs: { x: 2 }, expected: 3 }],
+            examples: [],
+            locked: false,
+            extra: {},
+        }));
+
+        const usageRecords: UsageRecord[] = [];
+        const res = await batchForgeWorkspace({
+            workspaceRoot: tmpDir,
+            nodeIds: ['big_stub'],
+            isTrusted: true,
+            verify: false,
+            usageSink: { record: rec => usageRecords.push(rec) },
+        });
+        expect(res.ok).toBe(true);
+        expect(res.results[0]).toMatchObject({ status: 'forged', workerId: 'wide-worker', model: 'large', written: true });
+        expect(sTight.requests.length).toBe(0);
+        expect(sWide.requests.length).toBe(1);
+        expect(usageRecords.length).toBe(1);
+        expect(usageRecords[0].workerId).toBe('wide-worker');
+        expect(sanitizeUsageRecord(usageRecords[0])?.workerId).toBe('wide-worker');
     });
 });
