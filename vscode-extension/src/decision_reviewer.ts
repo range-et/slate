@@ -101,7 +101,8 @@ export interface ResolvedDecisionReviewer {
     minConfidence: number;
 }
 
-const DEFAULT_JEV_ENDPOINT = 'https://api.jevai.net/v1';
+const DEFAULT_JEV_ENDPOINT = 'https://openrouter.ai/api/alpha/decisions';
+const DEFAULT_JEV_MODEL = 'typesafe/jev-1.14';
 const DEFAULT_OPENAI_ENDPOINT = 'https://api.openai.com/v1';
 const DEFAULT_OPENROUTER_ENDPOINT = 'https://openrouter.ai/api/v1';
 const DEFAULT_LLAMA_ENDPOINT = 'http://127.0.0.1:8080';
@@ -274,7 +275,89 @@ async function fetchJsonWithTimeout(
     }
 }
 
-/** Native Jev typed-decision API adapter (`POST <endpoint>/decide`). */
+/** Resolves the Jev POST URL and whether it uses OpenRouter's Decisions API (`/api/alpha/decisions`). */
+export function resolveJevEndpoint(rawEndpoint: string): { url: string; openRouterDecisions: boolean } {
+    const clean = rawEndpoint.replace(/\/+$/, '');
+    let host = '';
+    try { host = new URL(clean).hostname.toLowerCase(); } catch { host = ''; }
+    const isOpenRouterHost = host === 'openrouter.ai' || host.endsWith('.openrouter.ai');
+    if (clean.endsWith('/decisions')) {
+        return { url: clean, openRouterDecisions: true };
+    }
+    if (isOpenRouterHost) {
+        if (clean.endsWith('/api/v1')) {
+            return { url: `${clean.slice(0, -'/api/v1'.length)}/api/alpha/decisions`, openRouterDecisions: true };
+        }
+        return { url: `${clean}/api/alpha/decisions`, openRouterDecisions: true };
+    }
+    return {
+        url: clean.endsWith('/decide') ? clean : `${clean}/decide`,
+        openRouterDecisions: false,
+    };
+}
+
+function toOpenRouterDecisionsQuestions(questions: readonly DecisionQuestion[]): Record<string, Record<string, unknown>> {
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const q of questions) {
+        const isBool = q.choices.length === 2 && q.choices.includes('true') && q.choices.includes('false');
+        if (isBool) {
+            out[q.id] = {
+                type: 'noul',
+                instructions: q.prompt,
+                criteria: { true: 'Yes / satisfied', false: 'No / not satisfied' },
+            };
+        } else {
+            const criteria: Record<string, string> = {};
+            for (const c of q.choices) criteria[c] = c;
+            out[q.id] = {
+                type: 'choice',
+                instructions: q.prompt,
+                criteria,
+            };
+        }
+    }
+    return out;
+}
+
+function normalizeOpenRouterDecisionsAnswers(
+    questions: readonly DecisionQuestion[],
+    answersMap: Record<string, unknown>,
+): unknown[] {
+    const out: Array<{ questionId: string; answer: string; probability: number }> = [];
+    for (const q of questions) {
+        const raw = answersMap[q.id];
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const rec = raw as Record<string, unknown>;
+        if (rec.type === 'noul' || (typeof rec.probability === 'number' && rec.choice === undefined)) {
+            const pTrue = rec.probability;
+            if (typeof pTrue !== 'number' || !Number.isFinite(pTrue) || pTrue < 0 || pTrue > 1) {
+                throw new Error(`OpenRouter Decisions noul probability for "${q.id}" must be in [0, 1].`);
+            }
+            const isTrue = pTrue >= 0.5;
+            out.push({
+                questionId: q.id,
+                answer: isTrue ? 'true' : 'false',
+                probability: isTrue ? pTrue : Number((1 - pTrue).toFixed(6)),
+            });
+        } else {
+            const chosen = typeof rec.choice === 'string'
+                ? rec.choice
+                : (typeof rec.answer === 'string' ? rec.answer : '');
+            const probs = rec.probabilities && typeof rec.probabilities === 'object' && !Array.isArray(rec.probabilities)
+                ? rec.probabilities as Record<string, unknown>
+                : undefined;
+            const prob = typeof probs?.[chosen] === 'number'
+                ? probs[chosen] as number
+                : (typeof rec.probability === 'number'
+                    ? rec.probability
+                    : (typeof rec.confidence === 'number' ? rec.confidence : Number.NaN));
+            out.push({ questionId: q.id, answer: chosen, probability: prob });
+        }
+    }
+    return out;
+}
+
+/** Native Jev typed-decision API adapter (OpenRouter `POST /api/alpha/decisions` or custom `/decide`). */
 export class JevDecisionProvider implements DecisionProvider {
     readonly provider: SlateForgeReviewerProvider = 'jev';
     private readonly cfg: ProviderTransportConfig;
@@ -291,12 +374,20 @@ export class JevDecisionProvider implements DecisionProvider {
         const startedAt = Date.now();
         const bounded = boundState(state);
         const cleanEndpoint = this.cfg.endpoint.replace(/\/+$/, '');
-        const url = cleanEndpoint.endsWith('/decide') ? cleanEndpoint : `${cleanEndpoint}/decide`;
-        const payload = JSON.stringify({
-            model: this.cfg.model,
-            state: bounded,
-            questions: questions.map(q => ({ id: q.id, prompt: q.prompt, choices: [...q.choices] })),
-        });
+        const { url, openRouterDecisions } = resolveJevEndpoint(cleanEndpoint);
+        const payload = JSON.stringify(
+            openRouterDecisions
+                ? {
+                    model: this.cfg.model,
+                    state: bounded,
+                    questions: toOpenRouterDecisionsQuestions(questions),
+                }
+                : {
+                    model: this.cfg.model,
+                    state: bounded,
+                    questions: questions.map(q => ({ id: q.id, prompt: q.prompt, choices: [...q.choices] })),
+                },
+        );
         let receivedText = '';
         let succeeded = false;
         let reported: { promptTokens?: number; completionTokens?: number; cost?: number } | undefined;
@@ -310,13 +401,26 @@ export class JevDecisionProvider implements DecisionProvider {
             const parsed = JSON.parse(text) as Record<string, unknown>;
             if (parsed.usage && typeof parsed.usage === 'object') {
                 const u = parsed.usage as Record<string, unknown>;
+                const promptTokens = typeof u.input_tokens === 'number'
+                    ? u.input_tokens
+                    : (typeof u.prompt_tokens === 'number' ? u.prompt_tokens : undefined);
+                const completionTokens = typeof u.output_tokens === 'number'
+                    ? u.output_tokens
+                    : (typeof u.completion_tokens === 'number' ? u.completion_tokens : undefined);
                 reported = {
-                    ...(typeof u.prompt_tokens === 'number' ? { promptTokens: u.prompt_tokens } : {}),
-                    ...(typeof u.completion_tokens === 'number' ? { completionTokens: u.completion_tokens } : {}),
+                    ...(promptTokens !== undefined ? { promptTokens } : {}),
+                    ...(completionTokens !== undefined ? { completionTokens } : {}),
                     ...(typeof u.cost === 'number' ? { cost: u.cost } : {}),
                 };
             }
-            const rawAnswers = Array.isArray(parsed) ? parsed : parsed.answers;
+            let rawAnswers: unknown;
+            if (Array.isArray(parsed)) {
+                rawAnswers = parsed;
+            } else if (Array.isArray(parsed.answers)) {
+                rawAnswers = parsed.answers;
+            } else if (parsed.answers && typeof parsed.answers === 'object') {
+                rawAnswers = normalizeOpenRouterDecisionsAnswers(questions, parsed.answers as Record<string, unknown>);
+            }
             const validated = validateDecisionAnswers(questions, rawAnswers);
             succeeded = true;
             return validated;
@@ -465,7 +569,7 @@ export function resolveDecisionReviewer(input: ResolveDecisionProviderInput): Re
         const projectLlm = {
             provider: llmProviderFor(providerKind),
             endpoint,
-            model: cfg.model ?? (providerKind === 'jev' ? 'jev-1' : 'qwen/qwen3-coder-next'),
+            model: cfg.model ?? (providerKind === 'jev' ? DEFAULT_JEV_MODEL : 'qwen/qwen3-coder-next'),
             ...(cfg.apiKeyEnv ? { apiKeyEnv: cfg.apiKeyEnv } : {}),
         };
         resolved = resolveLlmConfig(projectLlm, undefined, input.env ?? process.env);

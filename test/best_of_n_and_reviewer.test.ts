@@ -8,6 +8,7 @@ import { batchForgeWorkspace } from '../vscode-extension/src/batch_forge';
 import {
     JevDecisionProvider,
     resolveDecisionReviewer,
+    resolveJevEndpoint,
     reviewForgedCandidate,
     StructuredLlmDecisionProvider,
     validateDecisionAnswers,
@@ -215,6 +216,61 @@ describe('Decision reviewer validation & adapters (#83)', () => {
         expect(usageRecords).toHaveLength(2);
         expect(usageRecords[0]).toMatchObject({ operation: 'review', provider: 'jev', promptTokens: 42, completionTokens: 8 });
         expect(usageRecords[1]).toMatchObject({ operation: 'review', provider: 'openrouter', promptTokens: 60, completionTokens: 15 });
+
+        // OpenRouter native Decisions API (`POST /api/alpha/decisions`, e.g. typesafe/jev-1.14)
+        expect(resolveJevEndpoint('https://openrouter.ai/api/v1')).toEqual({
+            url: 'https://openrouter.ai/api/alpha/decisions',
+            openRouterDecisions: true,
+        });
+        expect(resolveJevEndpoint('https://openrouter.ai/api/alpha/decisions')).toEqual({
+            url: 'https://openrouter.ai/api/alpha/decisions',
+            openRouterDecisions: true,
+        });
+        let seenDecisionsBody: Record<string, unknown> | undefined;
+        const orDecisionsServer = http.createServer((req, res) => {
+            let body = '';
+            req.on('data', chunk => { body += String(chunk); });
+            req.on('end', () => {
+                seenDecisionsBody = JSON.parse(body) as Record<string, unknown>;
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({
+                    model: 'typesafe/jev-1.14-20260917',
+                    answers: {
+                        cases_sufficient: { type: 'noul', probability: 0.12, confidence: 0.88 },
+                        likely_issue: { type: 'choice', choice: 'off_by_one', probabilities: { none: 0.09, off_by_one: 0.91 }, confidence: 0.9 },
+                    },
+                    usage: { input_tokens: 310, output_tokens: 0, cost: 0.000013 },
+                }));
+            });
+        });
+        await new Promise<void>(resolve => orDecisionsServer.listen(0, '127.0.0.1', resolve));
+        servers.push(orDecisionsServer);
+        const orPort = (orDecisionsServer.address() as { port: number }).port;
+
+        const orJev = new JevDecisionProvider({
+            provider: 'jev',
+            endpoint: `http://127.0.0.1:${orPort}/api/alpha/decisions`,
+            model: 'typesafe/jev-1.14',
+            timeoutMs: 5000,
+            usageSink,
+        });
+        const orAnswers = await orJev.decide(state, [
+            { id: 'cases_sufficient', prompt: 'Enough cases?', choices: ['true', 'false'] },
+            { id: 'likely_issue', prompt: 'Likely issue?', choices: ['none', 'off_by_one'] },
+        ]);
+        expect((seenDecisionsBody?.questions as Record<string, { type: string }>)?.cases_sufficient?.type).toBe('noul');
+        expect((seenDecisionsBody?.questions as Record<string, { type: string }>)?.likely_issue?.type).toBe('choice');
+        expect(orAnswers).toEqual([
+            { questionId: 'cases_sufficient', answer: 'false', probability: 0.88 },
+            { questionId: 'likely_issue', answer: 'off_by_one', probability: 0.91 },
+        ]);
+        expect(usageRecords[2]).toMatchObject({
+            operation: 'review',
+            provider: 'jev',
+            model: 'typesafe/jev-1.14',
+            promptTokens: 310,
+            completionTokens: 0,
+        });
     });
 
     it('handles reviewer timeouts, cancellation, malformed JSON, and invalid non-HTTPS endpoints safely', async () => {
