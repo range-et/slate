@@ -2883,7 +2883,7 @@ export class SlateMcpServer {
 
         const extractStampedNodeIds = (content: string): Set<string> => {
             const found = new Set<string>();
-            for (const match of content.matchAll(/^[ \t]*(?:#|\/\/)[ \t]*slate:[ \t]*nodes\/([^\s#]+)[ \t]*$/gm)) {
+            for (const match of content.matchAll(/^[ \t]*(?:#|\/\/)[ \t]*slate:[ \t]*nodes\/([^\r\n]+?)[ \t]*$/gm)) {
                 found.add(match[1]);
             }
             return found;

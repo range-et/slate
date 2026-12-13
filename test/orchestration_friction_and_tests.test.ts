@@ -623,4 +623,60 @@ describe('Orchestration friction fixes (#90), headless ergonomics (#91), and con
         expect(layout.positions['models/Grid/m1'].y).toBe(194);
         expect(layout.positions['models/Grid/m2'].y - layout.positions['models/Grid/m1'].y).toBe(148);
     });
+
+    it('Greptile round-3 regressions: nodeIds with spaces in scoped compile and blind-test rejection paths (syntax, forbidden slate.* import, target redefinition)', async () => {
+        // 1. Node ID with space in scoped compile
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'nodes', 'add numbers.json'),
+            JSON.stringify({
+                slate: 3, name: 'add_numbers', intent: 'Add two ints', contract: 'a + b',
+                code: ['def add_numbers(a: int, b: int) -> int:', '    return a + b'],
+            }, null, 2),
+            'utf8',
+        );
+        const spacedCompile = JSON.parse((await server.callTool('slate_compile', { nodeIds: ['add numbers'] })).content[0].text);
+        expect(spacedCompile.ok).toBe(true);
+        expect(spacedCompile.writtenFiles).toContain('friction_proj.py');
+
+        // 2. Blind-test rejection paths: syntax error, forbidden slate.* import, and target redefinition
+        await server.callTool('slate_define_stub', {
+            module: 'guards',
+            name: 'compute',
+            signature: 'def compute(x: int) -> int',
+            intent: 'Compute value',
+            contract: 'Returns int',
+        });
+
+        const rejectionCases: Array<{ label: string; content: string; expectedReason: string }> = [
+            { label: 'syntax error', content: 'def test_broken(:\n    pass\n', expectedReason: 'syntax errors' },
+            { label: 'forbidden slate import', content: 'from slate.nodes import compute\ndef test_imp():\n    assert compute(1) == 1\n', expectedReason: 'Forbidden internal import' },
+            { label: 'target redefinition', content: 'def compute(x: int) -> int:\n    return x\ndef test_redef():\n    assert compute(1) == 1\n', expectedReason: 'must not redefine target' },
+        ];
+
+        for (const tc of rejectionCases) {
+            const badSrv = await startFakeJsonServer(() => ({
+                payload: {
+                    choices: [{
+                        finish_reason: 'stop',
+                        message: { content: tc.content },
+                    }],
+                },
+            }));
+            try {
+                const res = await forgeBlindTests({
+                    workspaceRoot: tmpDir,
+                    nodeIds: ['guards/compute'],
+                    outDir: 'tests',
+                    isTrusted: true,
+                    llmOverride: { provider: 'openai-compatible', endpoint: badSrv.url, model: 'm' },
+                });
+                expect(res.ok, tc.label).toBe(false);
+                expect(res.failedCount, tc.label).toBe(1);
+                expect(res.results[0].reason, tc.label).toContain(tc.expectedReason);
+                expect(res.writtenFiles, tc.label).toEqual([]);
+            } finally {
+                await badSrv.close();
+            }
+        }
+    });
 });
