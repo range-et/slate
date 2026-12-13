@@ -4,6 +4,7 @@ import * as path from 'path';
 
 import {
     buildForgePacket,
+    FORGE_INPUT_BUDGET_TOKENS,
     PacketError,
     parseForgeCandidate,
     validateForgeCandidate,
@@ -631,9 +632,10 @@ async function forgeSingleTarget(
                     const contextHeadroom = worker.config.contextWindowTokens > worker.config.outputTokens
                         ? worker.config.contextWindowTokens - worker.config.outputTokens
                         : undefined;
-                    const effectiveInputBudget = worker.config.inputBudgetTokens !== undefined && contextHeadroom !== undefined
-                        ? Math.min(worker.config.inputBudgetTokens, contextHeadroom)
-                        : (worker.config.inputBudgetTokens ?? contextHeadroom);
+                    const baseBudget = worker.config.inputBudgetTokens ?? FORGE_INPUT_BUDGET_TOKENS;
+                    const effectiveInputBudget = contextHeadroom !== undefined
+                        ? Math.min(baseBudget, contextHeadroom)
+                        : baseBudget;
                     activeInputBudgetTokens = effectiveInputBudget;
                     let packet: GenerationPacket;
                     try {
