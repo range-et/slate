@@ -702,6 +702,7 @@ describe('Issues #64/#65/#66: batch forge orchestration, budgets, and guardrails
             '@builtins.eval("1")',
             '@pandas.eval("1+1")',
             '@io.open("/tmp/pwn", "w")',
+            '@site.os.system("id")',
             '@foo.__subclasses__()',
             '@pkg.obj.__globals__',
         ];

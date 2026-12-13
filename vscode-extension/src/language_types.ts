@@ -664,34 +664,27 @@ export const FORBIDDEN_DECORATOR_IDENTIFIERS: ReadonlySet<string> = new Set([
 ]);
 
 const DUNDER_SEGMENT_RE = /^__.*__$/;
-/** Execution, reflection, and I/O identifiers blocked even when reached via a non-root attribute (e.g. `@pandas.eval`, `@io.open`, `@obj.require`). */
-const FORBIDDEN_DECORATOR_ATTR_SEGMENTS: ReadonlySet<string> = new Set([
-    'eval', 'exec', 'execfile', '__import__', 'open',
-    'getattr', 'setattr', 'delattr', 'globals', 'locals', 'vars', 'input', 'breakpoint',
-    'Function', 'AsyncFunction', 'GeneratorFunction',
-    'fetch', 'XMLHttpRequest', 'WebSocket',
-    'setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask',
-    'require',
-]);
+/** Identifiers that are forbidden at the root (`@compile(...)`, `@builtins.compile(...)`) but allowed as non-root framework methods (`@torch.compile(...)`, `@Framework.compile()`). */
+const ROOT_ONLY_FORBIDDEN_DECORATOR_IDENTIFIERS: ReadonlySet<string> = new Set(['compile']);
 
 /**
  * Returns the first forbidden builtin/runtime identifier or dunder (`__*__`) segment in a
  * dotted decorator callee path, or `null` when all segments are safe (#68).
- * Blocks all `FORBIDDEN_DECORATOR_IDENTIFIERS` on the root segment, blocks execution/IO/reflection
- * identifiers (`FORBIDDEN_DECORATOR_ATTR_SEGMENTS`, e.g. `@pandas.eval`, `@io.open`, `@obj.require`)
- * and any `__*__` dunder segment anywhere in the path, while allowing benign framework attributes
- * such as `@torch.compile(...)` or `@Framework.compile()`.
+ * Checks every segment against `FORBIDDEN_DECORATOR_IDENTIFIERS` and `__*__` dunders (blocking
+ * `@site.os.system(...)`, `@pandas.eval(...)`, `@io.open(...)`, `@obj.require(...)`, `@compile(...)`,
+ * `@builtins.compile(...)`, and `@foo.__subclasses__()`), permitting only `compile` as a non-root
+ * framework attribute (`@torch.compile`, `@Framework.compile`).
  */
 export function findForbiddenDecoratorSegment(parts: readonly string[]): string | null {
-    if (parts.length > 0 && FORBIDDEN_DECORATOR_IDENTIFIERS.has(parts[0])) {
-        return parts[0];
-    }
     for (let i = 0; i < parts.length; i++) {
         const part = parts[i];
         if (DUNDER_SEGMENT_RE.test(part)) {
             return part;
         }
-        if (i > 0 && FORBIDDEN_DECORATOR_ATTR_SEGMENTS.has(part)) {
+        if (FORBIDDEN_DECORATOR_IDENTIFIERS.has(part)) {
+            if (i > 0 && ROOT_ONLY_FORBIDDEN_DECORATOR_IDENTIFIERS.has(part)) {
+                continue;
+            }
             return part;
         }
     }
