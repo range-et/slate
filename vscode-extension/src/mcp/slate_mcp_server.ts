@@ -597,7 +597,7 @@ export const MCP_TOOLS = [
     },
     {
         name: 'slate_forge_batch',
-        description: 'Statelessly batch-forge atomic stub nodes in topological dependency waves using bounded <=600-token micro-packets, JPL-60 validation, language-appropriate verification (Pydantic+pytest or strict tsc+node), and bounded revision retries.',
+        description: 'Statelessly batch-forge atomic stub nodes in topological dependency waves using bounded <=600-token micro-packets, JPL-60 validation, language-appropriate verification (Pydantic+pytest or strict tsc+node), bounded revision retries, optional Best-of-N deterministic selection (forge.policy: mutation -> complexity -> loc -> tokens), and optional Jev-style typed decision review.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -613,6 +613,10 @@ export const MCP_TOOLS = [
                 concurrency: {
                     type: 'number',
                     description: 'Optional parallel worker count (1-16, default from config or 3).',
+                },
+                candidates: {
+                    type: 'number',
+                    description: 'Optional Best-of-N candidate count per stub (1-8, overrides slate.json forge.policy.candidates; passing candidates are ranked deterministically by forge.policy.metric).',
                 },
                 maxRevisions: {
                     type: 'number',
@@ -656,7 +660,7 @@ export const MCP_TOOLS = [
     },
     {
         name: 'slate_forge_submit',
-        description: 'Submit a non-blocking asynchronous forge job (#81) backed by a per-job staging overlay (.slate/staging/<jobId>/) and worker pool (#80). Returns immediately with jobId so the frontier can keep stubbing while workers forge and auto-merge verified nodes with fingerprint conflict checks.',
+        description: 'Submit a non-blocking asynchronous forge job (#81) backed by a per-job staging overlay (.slate/staging/<jobId>/), worker pool (#80), optional Best-of-N deterministic selection (forge.policy: mutation -> complexity -> loc -> tokens, #82), and optional Jev-style decision reviewer (#83, flagging weak stub cases via casesFlagged). Returns immediately with jobId so the frontier can keep stubbing while workers forge and auto-merge verified nodes with fingerprint conflict checks.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -672,6 +676,10 @@ export const MCP_TOOLS = [
                 concurrency: {
                     type: 'number',
                     description: 'Optional parallel worker count override (1-16).',
+                },
+                candidates: {
+                    type: 'number',
+                    description: 'Optional Best-of-N candidate count override per stub (1-8, overrides slate.json forge.policy.candidates).',
                 },
                 maxRevisions: {
                     type: 'number',
@@ -2166,6 +2174,7 @@ export class SlateMcpServer {
             nodeIds: Array.isArray(args.nodeIds) ? args.nodeIds.filter((x): x is string => typeof x === 'string') : undefined,
             allStubs: typeof args.allStubs === 'boolean' ? args.allStubs : undefined,
             concurrency: typeof args.concurrency === 'number' ? args.concurrency : undefined,
+            candidates: typeof args.candidates === 'number' ? args.candidates : undefined,
             maxRevisions: typeof args.maxRevisions === 'number' ? args.maxRevisions : undefined,
             verify: typeof args.verify === 'boolean' ? args.verify : undefined,
             write: typeof args.write === 'boolean' ? args.write : undefined,
@@ -2226,6 +2235,7 @@ export class SlateMcpServer {
             nodeIds: Array.isArray(args.nodeIds) ? args.nodeIds.filter((x): x is string => typeof x === 'string') : undefined,
             allStubs: typeof args.allStubs === 'boolean' ? args.allStubs : undefined,
             concurrency: typeof args.concurrency === 'number' ? args.concurrency : undefined,
+            candidates: typeof args.candidates === 'number' ? args.candidates : undefined,
             maxRevisions: typeof args.maxRevisions === 'number' ? args.maxRevisions : undefined,
             verify: typeof args.verify === 'boolean' ? args.verify : undefined,
             autoMerge: typeof args.autoMerge === 'boolean' ? args.autoMerge : undefined,

@@ -1667,6 +1667,8 @@ export interface VerificationOptions {
     validateCall?: PythonValidateCallMode;
     configOutDir?: string;
     moduleMocks?: Readonly<Record<string, string>>;
+    /** Optional safe subdirectory suffix isolating parallel Best-of-N candidate verifications (#82). */
+    isolationKey?: string;
     executeCommand?: (cmd: string, args: string[], cwd: string, timeoutMs: number, signal?: AbortSignal) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>;
 }
 
@@ -1877,7 +1879,11 @@ export async function runNodeVerification(options: VerificationOptions): Promise
     const pyRelSegments = normNodeRel
         ? normNodeRel.split('/')
         : [`${nodeId.replace(/[^a-zA-Z0-9_-]/g, '_')}-${createHash('sha256').update(nodeId).digest('hex').slice(0, 12)}`];
-    const buildDir = path.join(workspaceRoot, '.slate', 'build', 'verify', ...pyRelSegments);
+    const rawIso = options.isolationKey?.trim();
+    const safeIso = rawIso && /^[A-Za-z0-9_-]{1,32}$/.test(rawIso) ? rawIso : undefined;
+    const buildDir = safeIso
+        ? path.join(workspaceRoot, '.slate', 'build', 'verify', ...pyRelSegments, safeIso)
+        : path.join(workspaceRoot, '.slate', 'build', 'verify', ...pyRelSegments);
     await fs.promises.mkdir(buildDir, { recursive: true });
     for (const staleEntry of ['__pycache__', '.pytest_cache', '.mutmut-cache', 'mutants', 'conftest.py']) {
         await fs.promises.rm(path.join(buildDir, staleEntry), { recursive: true, force: true });

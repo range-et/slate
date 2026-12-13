@@ -1,0 +1,157 @@
+{
+  "slate": 3,
+  "name": "rankCandidates",
+  "language": "typescript",
+  "intent": "Return passing candidate IDs sorted by deterministic metric order.",
+  "contract": "Filter gatesPassed===true. Compare metrics in metricOrder: mutation (higher wins), complexity/loc/tokens/latency (lower wins; latency uses durationMs). Tie-break by id lexicographically.",
+  "context": [
+    "policy/CandidateScore"
+  ],
+  "cases": [
+    {
+      "name": "excludes_failed_and_ranks",
+      "inputs": {
+        "candidates": [
+          {
+            "id": "a",
+            "gatesPassed": false,
+            "mutationScore": 1,
+            "complexity": 1,
+            "loc": 2,
+            "tokens": 50,
+            "durationMs": 10
+          },
+          {
+            "id": "b",
+            "gatesPassed": true,
+            "mutationScore": 0.8,
+            "complexity": 3,
+            "loc": 10,
+            "tokens": 100,
+            "durationMs": 20
+          },
+          {
+            "id": "c",
+            "gatesPassed": true,
+            "mutationScore": 0.8,
+            "complexity": 2,
+            "loc": 12,
+            "tokens": 120,
+            "durationMs": 30
+          }
+        ],
+        "metricOrder": [
+          "mutation",
+          "complexity",
+          "loc",
+          "tokens"
+        ]
+      },
+      "expected": [
+        "c",
+        "b"
+      ]
+    },
+    {
+      "name": "tie_breaks_by_id",
+      "inputs": {
+        "candidates": [
+          {
+            "id": "b",
+            "gatesPassed": true,
+            "mutationScore": 1,
+            "complexity": 2,
+            "loc": 5,
+            "tokens": 80,
+            "durationMs": 10
+          },
+          {
+            "id": "a",
+            "gatesPassed": true,
+            "mutationScore": 1,
+            "complexity": 2,
+            "loc": 5,
+            "tokens": 80,
+            "durationMs": 10
+          }
+        ],
+        "metricOrder": [
+          "mutation",
+          "complexity",
+          "loc",
+          "tokens",
+          "latency"
+        ]
+      },
+      "expected": [
+        "a",
+        "b"
+      ]
+    }
+  ],
+  "check": [
+    "test('rankCandidates', () => {",
+    "    // Case \"excludes_failed_and_ranks\"",
+    "    const case1 = rankCandidates(",
+    "        [",
+    "            { id: \"a\", gatesPassed: false, mutationScore: 1, complexity: 1, loc: 2, tokens: 50, durationMs: 10 },",
+    "            { id: \"b\", gatesPassed: true, mutationScore: 0.8, complexity: 3, loc: 10, tokens: 100, durationMs: 20 },",
+    "            { id: \"c\", gatesPassed: true, mutationScore: 0.8, complexity: 2, loc: 12, tokens: 120, durationMs: 30 }",
+    "        ],",
+    "        [\"mutation\", \"complexity\", \"loc\", \"tokens\"]",
+    "    );",
+    "    expect(case1).toEqual([\"c\", \"b\"]);",
+    "",
+    "    // Case \"tie_breaks_by_id\"",
+    "    const case2 = rankCandidates(",
+    "        [",
+    "            { id: \"b\", gatesPassed: true, mutationScore: 1, complexity: 2, loc: 5, tokens: 80, durationMs: 10 },",
+    "            { id: \"a\", gatesPassed: true, mutationScore: 1, complexity: 2, loc: 5, tokens: 80, durationMs: 10 }",
+    "        ],",
+    "        [\"mutation\", \"complexity\", \"loc\", \"tokens\", \"latency\"]",
+    "    );",
+    "    expect(case2).toEqual([\"a\", \"b\"]);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "policy/rankCandidates",
+    "state": "passed",
+    "timestamp": 1797143563391,
+    "sourceHash": "sha256:42782154e18ead4c7a0672f47067988a8de3a6e27b6f6e482cd007ea6e01756a",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "forge_policy_core.ts",
+  "exported": true,
+  "code": [
+    "export function rankCandidates(candidates: CandidateScore[], metricOrder: string[]): string[] {",
+    "    const filtered = candidates.filter(c => c.gatesPassed);",
+    "    ",
+    "    const compare = (a: CandidateScore, b: CandidateScore): number => {",
+    "        for (const metric of metricOrder) {",
+    "            let diff = 0;",
+    "            if (metric === 'mutation') {",
+    "                diff = b.mutationScore - a.mutationScore;",
+    "            } else if (metric === 'complexity') {",
+    "                diff = a.complexity - b.complexity;",
+    "            } else if (metric === 'loc') {",
+    "                diff = a.loc - b.loc;",
+    "            } else if (metric === 'tokens') {",
+    "                diff = a.tokens - b.tokens;",
+    "            } else if (metric === 'latency') {",
+    "                diff = a.durationMs - b.durationMs;",
+    "            }",
+    "            if (diff !== 0) return diff;",
+    "        }",
+    "        return a.id.localeCompare(b.id);",
+    "    };",
+    "    ",
+    "    filtered.sort(compare);",
+    "    return filtered.map(c => c.id);",
+    "}"
+  ]
+}

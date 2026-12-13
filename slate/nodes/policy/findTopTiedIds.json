@@ -1,0 +1,150 @@
+{
+  "slate": 3,
+  "name": "findTopTiedIds",
+  "language": "typescript",
+  "intent": "Return passing candidate IDs tied for first across metricOrder.",
+  "contract": "Filter gatesPassed===true. Find best under metricOrder (mutation higher wins; complexity/loc/tokens/latency lower wins). Return all passing IDs equal to best on every metric in metricOrder, sorted by id. Empty if none pass.",
+  "context": [
+    "policy/CandidateScore"
+  ],
+  "cases": [
+    {
+      "name": "returns_tied_pair",
+      "inputs": {
+        "candidates": [
+          {
+            "id": "b",
+            "gatesPassed": true,
+            "mutationScore": 1,
+            "complexity": 2,
+            "loc": 5,
+            "tokens": 90,
+            "durationMs": 10
+          },
+          {
+            "id": "a",
+            "gatesPassed": true,
+            "mutationScore": 1,
+            "complexity": 2,
+            "loc": 5,
+            "tokens": 80,
+            "durationMs": 20
+          },
+          {
+            "id": "c",
+            "gatesPassed": true,
+            "mutationScore": 1,
+            "complexity": 3,
+            "loc": 4,
+            "tokens": 50,
+            "durationMs": 5
+          }
+        ],
+        "metricOrder": [
+          "mutation",
+          "complexity",
+          "loc"
+        ]
+      },
+      "expected": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "name": "empty_when_none_pass",
+      "inputs": {
+        "candidates": [
+          {
+            "id": "a",
+            "gatesPassed": false,
+            "mutationScore": 1,
+            "complexity": 1,
+            "loc": 1,
+            "tokens": 1,
+            "durationMs": 1
+          }
+        ],
+        "metricOrder": [
+          "mutation",
+          "loc"
+        ]
+      },
+      "expected": []
+    }
+  ],
+  "check": [
+    "test('findTopTiedIds', () => {",
+    "    // Case \"returns_tied_pair\"",
+    "    const candidates1 = [",
+    "        { id: \"b\", gatesPassed: true, mutationScore: 1, complexity: 2, loc: 5, tokens: 90, durationMs: 10 },",
+    "        { id: \"a\", gatesPassed: true, mutationScore: 1, complexity: 2, loc: 5, tokens: 80, durationMs: 20 },",
+    "        { id: \"c\", gatesPassed: true, mutationScore: 1, complexity: 3, loc: 4, tokens: 50, durationMs: 5 }",
+    "    ];",
+    "    const metricOrder1 = [\"mutation\", \"complexity\", \"loc\"];",
+    "    expect(findTopTiedIds(candidates1, metricOrder1)).toEqual([\"a\", \"b\"]);",
+    "",
+    "    // Case \"empty_when_none_pass\"",
+    "    const candidates2 = [",
+    "        { id: \"a\", gatesPassed: false, mutationScore: 1, complexity: 1, loc: 1, tokens: 1, durationMs: 1 }",
+    "    ];",
+    "    const metricOrder2 = [\"mutation\", \"loc\"];",
+    "    expect(findTopTiedIds(candidates2, metricOrder2)).toEqual([]);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "policy/findTopTiedIds",
+    "state": "passed",
+    "timestamp": 1797143564259,
+    "sourceHash": "sha256:986ec8aacfd3637f39fca1f4e26f9869b81b504494057c55e68792a40beba8ed",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "forge_policy_core.ts",
+  "exported": true,
+  "code": [
+    "export function findTopTiedIds(candidates: CandidateScore[], metricOrder: string[]): string[] {",
+    "    const passing = candidates.filter(c => c.gatesPassed);",
+    "    if (passing.length === 0) return [];",
+    "",
+    "    const metricMap: Record<string, (c: CandidateScore) => number> = {",
+    "        mutation: c => c.mutationScore,",
+    "        complexity: c => c.complexity,",
+    "        loc: c => c.loc,",
+    "        tokens: c => c.tokens,",
+    "        latency: c => c.durationMs",
+    "    };",
+    "",
+    "    const metrics = metricOrder.filter(m => m in metricMap);",
+    "    if (metrics.length === 0) return passing.map(c => c.id).sort();",
+    "",
+    "    // Sort candidates by metricOrder (mutation higher wins, others lower wins)",
+    "    const sorted = [...passing].sort((a, b) => {",
+    "        for (const metric of metrics) {",
+    "            const cmp = metric === 'mutation' ",
+    "                ? metricMap[metric](b) - metricMap[metric](a) // higher wins",
+    "                : metricMap[metric](a) - metricMap[metric](b); // lower wins",
+    "            if (cmp !== 0) return cmp;",
+    "        }",
+    "        return 0;",
+    "    });",
+    "",
+    "    // Find best values for each metric",
+    "    const bestValues: Record<string, number> = {};",
+    "    for (const metric of metrics) {",
+    "        bestValues[metric] = metricMap[metric](sorted[0]);",
+    "    }",
+    "",
+    "    // Collect all candidates tied on all metrics",
+    "    const tied = sorted.filter(c => ",
+    "        metrics.every(metric => metricMap[metric](c) === bestValues[metric])",
+    "    );",
+    "",
+    "    return tied.map(c => c.id).sort();",
+    "}"
+  ]
+}

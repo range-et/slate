@@ -1,0 +1,61 @@
+{
+  "slate": 3,
+  "name": "shouldFlagWeakCases",
+  "language": "typescript",
+  "intent": "Decide whether to flag a stub for insufficient test cases.",
+  "contract": "Return true only when casesSufficient is false, probability and minConfidence are finite in [0,1], and probability >= minConfidence.",
+  "cases": [
+    {
+      "name": "flags_weak_cases",
+      "inputs": {
+        "casesSufficient": false,
+        "probability": 0.82,
+        "minConfidence": 0.7
+      },
+      "expected": true
+    },
+    {
+      "name": "ignores_sufficient_or_low_conf",
+      "inputs": {
+        "casesSufficient": true,
+        "probability": 0.95,
+        "minConfidence": 0.7
+      },
+      "expected": false
+    }
+  ],
+  "check": [
+    "test('shouldFlagWeakCases', () => {",
+    "    expect(shouldFlagWeakCases(false, 0.82, 0.7)).toBe(true);",
+    "    expect(shouldFlagWeakCases(true, 0.95, 0.7)).toBe(false);",
+    "    expect(shouldFlagWeakCases(false, 0.6, 0.7)).toBe(false);",
+    "    expect(shouldFlagWeakCases(false, 1.5, 0.7)).toBe(false);",
+    "    expect(shouldFlagWeakCases(false, 0.8, -0.1)).toBe(false);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "policy/shouldFlagWeakCases",
+    "state": "passed",
+    "timestamp": 1797143559900,
+    "sourceHash": "sha256:318364441872d19b42dca5ccf098db9f82b248edd817c34cb5c2f29d1ca25065",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "forge_policy_core.ts",
+  "exported": true,
+  "code": [
+    "export function shouldFlagWeakCases(casesSufficient: boolean, probability: number, minConfidence: number): boolean {",
+    "    if (!Number.isFinite(probability) || !Number.isFinite(minConfidence)) {",
+    "        return false;",
+    "    }",
+    "    if (probability < 0 || probability > 1 || minConfidence < 0 || minConfidence > 1) {",
+    "        return false;",
+    "    }",
+    "    return !casesSufficient && probability >= minConfidence;",
+    "}"
+  ]
+}

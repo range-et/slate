@@ -71,6 +71,46 @@ export interface SlateConfig {
     verification?: SlateVerificationConfig;
     /** Non-secret LLM provider/endpoint settings for local or remote OpenAI-compatible servers. */
     llm?: SlateLlmConfig;
+    /** Optional Best-of-N forge policy and Jev-style decision reviewer settings (#82, #83). */
+    forge?: SlateForgeConfig;
+}
+
+export type SlateForgePolicyMetric = 'mutation' | 'complexity' | 'loc' | 'tokens' | 'latency';
+export type SlateForgeReviewerProvider = 'jev' | 'openai' | 'openrouter' | 'llama.cpp';
+export type SlateForgeReviewerWhen = 'tie' | 'all-failed' | 'always';
+
+export interface SlateForgeReviewerConfig {
+    /** Opt-in flag; disabled by default so nothing is sent unless explicitly enabled. */
+    enabled?: boolean;
+    /** Decision provider adapter (`jev` native API or OpenAI/OpenRouter/llama.cpp structured fallback). */
+    provider?: SlateForgeReviewerProvider;
+    /** Base URL for the reviewer endpoint. */
+    endpoint?: string;
+    /** Optional model identifier (for OpenAI/OpenRouter/llama.cpp fallback). */
+    model?: string;
+    /** Environment variable name holding the reviewer API key (never raw secrets). */
+    apiKeyEnv?: string;
+    /** When to consult the reviewer (`tie`, `all-failed`, or `always`; default `tie`). */
+    when?: SlateForgeReviewerWhen;
+    /** Minimum calibrated probability in `[0, 1]` required to apply a verdict (default `0.7`). */
+    minConfidence?: number;
+    /** Per-review request timeout in seconds (`1..120`, default `15`). */
+    timeoutSeconds?: number;
+}
+
+export interface SlateForgePolicyConfig {
+    /** Number of Best-of-N candidates to fan out per stub (`1..8`, default `1`). */
+    candidates?: number;
+    /** Deterministic ranking priority among passing candidates (default `['mutation', 'complexity', 'loc', 'tokens']`). */
+    metric?: SlateForgePolicyMetric[];
+    /** Auto-merge the winning passing candidate into `slate/nodes/` (default `true`). */
+    autoMerge?: boolean;
+    /** Optional Jev-style typed decision reviewer settings (#83). */
+    reviewer?: SlateForgeReviewerConfig;
+}
+
+export interface SlateForgeConfig {
+    policy?: SlateForgePolicyConfig;
 }
 
 export interface SlateLayout {
@@ -132,6 +172,9 @@ function optionalString(value: unknown, label: string): string {
 }
 
 const LLM_PROVIDERS = new Set<SlateLlmProvider>(['llama.cpp', 'ollama', 'openrouter', 'openai-compatible']);
+const FORGE_METRICS = new Set<SlateForgePolicyMetric>(['mutation', 'complexity', 'loc', 'tokens', 'latency']);
+const REVIEWER_PROVIDERS = new Set<SlateForgeReviewerProvider>(['jev', 'openai', 'openrouter', 'llama.cpp']);
+const REVIEWER_WHEN = new Set<SlateForgeReviewerWhen>(['tie', 'all-failed', 'always']);
 const SECRET_LLM_KEYS = new Set(['apikey', 'api_key', 'token', 'secret', 'authorization']);
 const ENV_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -355,6 +398,110 @@ function parsePythonPath(value: unknown): string {
     return value.trim();
 }
 
+function parseForgeReviewerConfig(value: unknown, label = 'slate.json forge.policy.reviewer'): SlateForgeReviewerConfig {
+    if (!isRecord(value)) throw new SlateFormatError(`${label} must be an object`);
+    for (const key of Object.keys(value)) {
+        if (SECRET_LLM_KEYS.has(key.toLowerCase())) {
+            throw new SlateFormatError(`${label} must not contain raw secret field "${key}"; use "apiKeyEnv" instead`);
+        }
+    }
+    const reviewer: SlateForgeReviewerConfig = {};
+    if (value.enabled !== undefined) {
+        if (typeof value.enabled !== 'boolean') throw new SlateFormatError(`${label}.enabled must be a boolean`);
+        reviewer.enabled = value.enabled;
+    }
+    if (value.provider !== undefined) {
+        if (typeof value.provider !== 'string' || !REVIEWER_PROVIDERS.has(value.provider as SlateForgeReviewerProvider)) {
+            throw new SlateFormatError(`${label}.provider must be one of: ${Array.from(REVIEWER_PROVIDERS).join(', ')}`);
+        }
+        reviewer.provider = value.provider as SlateForgeReviewerProvider;
+    }
+    if (value.endpoint !== undefined) {
+        if (typeof value.endpoint !== 'string' || !value.endpoint.trim()) {
+            throw new SlateFormatError(`${label}.endpoint must be a non-empty string`);
+        }
+        const trimmed = value.endpoint.trim();
+        let parsed: URL;
+        try {
+            parsed = new URL(trimmed);
+        } catch {
+            throw new SlateFormatError(`${label}.endpoint must be a valid http:// or https:// URL`);
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new SlateFormatError(`${label}.endpoint must use http:// or https://`);
+        }
+        reviewer.endpoint = trimmed;
+    }
+    if (value.model !== undefined) {
+        if (typeof value.model !== 'string' || !value.model.trim()) {
+            throw new SlateFormatError(`${label}.model must be a non-empty string`);
+        }
+        reviewer.model = value.model.trim();
+    }
+    if (value.apiKeyEnv !== undefined) {
+        if (typeof value.apiKeyEnv !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(value.apiKeyEnv.trim())) {
+            throw new SlateFormatError(`${label}.apiKeyEnv must be an environment variable name like JEV_API_KEY`);
+        }
+        reviewer.apiKeyEnv = value.apiKeyEnv.trim();
+    }
+    if (value.when !== undefined) {
+        if (typeof value.when !== 'string' || !REVIEWER_WHEN.has(value.when as SlateForgeReviewerWhen)) {
+            throw new SlateFormatError(`${label}.when must be one of: ${Array.from(REVIEWER_WHEN).join(', ')}`);
+        }
+        reviewer.when = value.when as SlateForgeReviewerWhen;
+    }
+    if (value.minConfidence !== undefined) {
+        if (typeof value.minConfidence !== 'number' || !Number.isFinite(value.minConfidence) || value.minConfidence < 0 || value.minConfidence > 1) {
+            throw new SlateFormatError(`${label}.minConfidence must be a number between 0 and 1`);
+        }
+        reviewer.minConfidence = value.minConfidence;
+    }
+    if (value.timeoutSeconds !== undefined) {
+        reviewer.timeoutSeconds = boundedInteger(value.timeoutSeconds, `${label}.timeoutSeconds`, 1, 120);
+    }
+    return reviewer;
+}
+
+export function parseForgeConfig(value: unknown): SlateForgeConfig {
+    if (!isRecord(value)) throw new SlateFormatError('slate.json forge must be an object');
+    const forge: SlateForgeConfig = {};
+    if (value.policy !== undefined) {
+        if (!isRecord(value.policy)) throw new SlateFormatError('slate.json forge.policy must be an object');
+        const policy: SlateForgePolicyConfig = {};
+        if (value.policy.candidates !== undefined) {
+            policy.candidates = boundedInteger(value.policy.candidates, 'slate.json forge.policy.candidates', 1, 8);
+        }
+        if (value.policy.metric !== undefined) {
+            if (!Array.isArray(value.policy.metric) || value.policy.metric.length === 0) {
+                throw new SlateFormatError('slate.json forge.policy.metric must be a non-empty list of metrics');
+            }
+            const seen = new Set<string>();
+            const metrics: SlateForgePolicyMetric[] = [];
+            for (const item of value.policy.metric) {
+                if (typeof item !== 'string' || !FORGE_METRICS.has(item as SlateForgePolicyMetric)) {
+                    throw new SlateFormatError(`slate.json forge.policy.metric entries must be one of: ${Array.from(FORGE_METRICS).join(', ')}`);
+                }
+                if (!seen.has(item)) {
+                    seen.add(item);
+                    metrics.push(item as SlateForgePolicyMetric);
+                }
+            }
+            policy.metric = metrics;
+        }
+        if (value.policy.autoMerge !== undefined) {
+            if (typeof value.policy.autoMerge !== 'boolean') {
+                throw new SlateFormatError('slate.json forge.policy.autoMerge must be a boolean');
+            }
+            policy.autoMerge = value.policy.autoMerge;
+        }
+        if (value.policy.reviewer !== undefined) {
+            policy.reviewer = parseForgeReviewerConfig(value.policy.reviewer);
+        }
+        forge.policy = policy;
+    }
+    return forge;
+}
+
 export function parseConfig(text: string): SlateConfig {
     let value: unknown;
     try {
@@ -379,6 +526,7 @@ export function parseConfig(text: string): SlateConfig {
     if (value.ci !== undefined) config.ci = parseCiConfig(value.ci);
     if (value.verification !== undefined) config.verification = parseVerificationConfig(value.verification);
     if (value.llm !== undefined) config.llm = parseLlmConfig(value.llm);
+    if (value.forge !== undefined) config.forge = parseForgeConfig(value.forge);
     return config;
 }
 
@@ -394,6 +542,7 @@ export function serializeConfig(config: SlateConfig): string {
     if (config.ci !== undefined) value.ci = parseCiConfig(config.ci);
     if (config.verification !== undefined) value.verification = parseVerificationConfig(config.verification);
     if (config.llm !== undefined) value.llm = parseLlmConfig(config.llm);
+    if (config.forge !== undefined) value.forge = parseForgeConfig(config.forge);
     return `${JSON.stringify(value, null, 2)}\n`;
 }
 

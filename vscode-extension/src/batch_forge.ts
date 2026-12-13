@@ -20,6 +20,20 @@ import {
 } from './forge_worker_pool';
 import { checkMergeFingerprint } from './generated/forge_pool_core';
 import {
+    findTopTiedIds,
+    rankCandidates,
+    type CandidateScore,
+} from './generated/forge_policy_core';
+import {
+    breakCandidateTieWithReviewer,
+    resolveDecisionReviewer,
+    reviewForgedCandidate,
+    type CandidateReviewVerdict,
+    type ResolvedDecisionReviewer,
+    type TieBreakVerdict,
+} from './decision_reviewer';
+import type { SlateForgePolicyMetric } from './slate_model';
+import {
     streamLlamaCompletion,
     type LlmConfigInput,
     type UsageSink,
@@ -69,6 +83,28 @@ export type ForgeNodeLifecycleState =
     | 'cancelled'
     | 'skipped';
 
+export const DEFAULT_FORGE_POLICY_METRICS: readonly SlateForgePolicyMetric[] = [
+    'mutation',
+    'complexity',
+    'loc',
+    'tokens',
+];
+
+export interface CandidateGates {
+    syntaxAndContract: boolean;
+    jpl60: boolean;
+    importsDeclared: boolean;
+    testsPassed: boolean;
+}
+
+export interface CandidateScorecard extends CandidateScore {
+    gates: CandidateGates;
+    workerId?: string;
+    model?: string;
+    selected?: boolean;
+    failureReason?: string;
+}
+
 export interface BatchForgeOptions {
     workspaceRoot: string;
     nodeIds?: string[];
@@ -101,6 +137,10 @@ export interface BatchForgeOptions {
     onNodeState?: (nodeId: string, state: ForgeNodeLifecycleState, detail?: Partial<BatchForgeNodeResult>) => void;
     /** Optional host writer (e.g. VS Code WorkspaceEdit) used during merge (#81). */
     writeNode?: (nodeId: string, node: SlateNode, expectedNodeFingerprint: string) => Promise<'merged' | 'conflict' | 'missing'>;
+    /** Number of Best-of-N candidates to fan out per stub (`1..8`, overrides `forge.policy.candidates`) (#82). */
+    candidates?: number;
+    /** Optional pre-resolved Jev/LLM decision reviewer (overrides `forge.policy.reviewer`) (#83). */
+    reviewer?: ResolvedDecisionReviewer | null;
 }
 
 export interface BatchForgeNodeResult {
@@ -123,6 +163,14 @@ export interface BatchForgeNodeResult {
     model?: string;
     /** Merge outcome when running with a staging overlay (#81). */
     mergeState?: 'merged' | 'conflict' | 'missing' | 'staged';
+    /** Per-candidate scorecard when Best-of-N (`candidates > 1`) runs (#82). */
+    scorecard?: CandidateScorecard[];
+    /** Optional Jev-style reviewer verdict (#83). */
+    reviewVerdict?: CandidateReviewVerdict;
+    /** Optional reviewer tie-break record when candidates tied on all deterministic metrics (#83). */
+    tieBreak?: TieBreakVerdict;
+    /** True when the reviewer flagged stub test cases as insufficient with high confidence (#83). */
+    casesFlagged?: boolean;
 }
 
 export interface BatchForgeResult {
@@ -401,6 +449,10 @@ export function compactBatchForgeResult(result: BatchForgeResult): Record<string
                 ...(item.workerId ? { workerId: item.workerId } : {}),
                 ...(item.model ? { model: item.model } : {}),
                 ...(item.mergeState ? { mergeState: item.mergeState } : {}),
+                ...(item.scorecard ? { scorecard: item.scorecard } : {}),
+                ...(item.reviewVerdict ? { reviewVerdict: item.reviewVerdict } : {}),
+                ...(item.tieBreak ? { tieBreak: item.tieBreak } : {}),
+                ...(item.casesFlagged ? { casesFlagged: true } : {}),
                 ...(verification ? { verification } : {}),
                 ...(item.status !== 'forged' && item.reason ? { reason: compactFailureReason(item.reason) } : {}),
                 ...(!item.written && item.status === 'forged' && item.proposedCode !== undefined ? { proposedCode: item.proposedCode } : {}),
@@ -568,6 +620,62 @@ function summarizeVerificationFailure(verification: NodeVerificationResult): str
     return verification.traceback || verification.diagnostics?.join('; ') || 'Verification failed.';
 }
 
+interface EvaluatedCandidate {
+    id: string;
+    passed: boolean;
+    scorecard: CandidateScorecard;
+    normalizedImpl?: string;
+    check?: string;
+    hoistedImports: string[];
+    mergedTargetImports: string[];
+    lineCount?: number;
+    checkLineCount?: number;
+    estimatedInputTokens?: number;
+    verification?: NodeVerificationResult;
+    workerId?: string;
+    model?: string;
+    failureReason?: string;
+    retryFeedback?: string;
+    packetFatal?: boolean;
+    aborted?: boolean;
+}
+
+function candidateLabel(index: number): string {
+    return String.fromCharCode(65 + (index % 26)) + (index >= 26 ? String(Math.floor(index / 26)) : '');
+}
+
+function computeCandidateMetrics(
+    code: string,
+    language: string,
+    fallbackLineCount: number,
+): { complexity: number; loc: number } {
+    try {
+        const adapter = getLanguageAdapter(language);
+        const m = adapter.computeUnitMetrics?.({ code: codeLines(code) });
+        if (m) {
+            return {
+                complexity: Math.max(1, m.cyclomatic ?? 1),
+                loc: Math.max(1, m.executableLines || m.loc || fallbackLineCount),
+            };
+        }
+    } catch {
+        // Fall back to line count if adapter metrics fail.
+    }
+    const nonBlank = code.split(/\r?\n/).filter(l => l.trim().length > 0).length;
+    return { complexity: 1, loc: Math.max(1, nonBlank || fallbackLineCount) };
+}
+
+function computeMutationScore(verification?: NodeVerificationResult): number {
+    if (!verification) return 1;
+    if (verification.state === 'failed' || verification.state === 'mutant_survived') return 0;
+    const total = verification.totalMutants ?? 0;
+    const surviving = verification.survivingMutants ?? 0;
+    if (total > 0) {
+        return Math.max(0, Math.min(1, (total - surviving) / total));
+    }
+    return 1;
+}
+
 async function forgeSingleTarget(
     target: IndexedTarget,
     snapshot: HarnessSnapshot,
@@ -583,7 +691,23 @@ async function forgeSingleTarget(
     const primaryLlm = pool.primary.config;
     const shouldVerify = options.verify !== false;
     const shouldWrite = options.write !== false;
-    const shouldAutoMerge = options.stagingDir ? options.autoMerge !== false : true;
+    const policyAutoMerge = config.forge?.policy?.autoMerge;
+    const shouldAutoMerge = options.stagingDir
+        ? (options.autoMerge ?? policyAutoMerge ?? true) !== false
+        : (options.autoMerge ?? policyAutoMerge ?? true) !== false;
+    const candidateCount = clampInt(options.candidates ?? config.forge?.policy?.candidates, 1, 8, 1);
+    const metricOrder: readonly string[] = config.forge?.policy?.metric?.length
+        ? config.forge.policy.metric
+        : DEFAULT_FORGE_POLICY_METRICS;
+    const reviewer = options.reviewer !== undefined
+        ? options.reviewer
+        : resolveDecisionReviewer({
+            reviewer: config.forge?.policy?.reviewer,
+            env: options.env as NodeJS.ProcessEnv | undefined,
+            isTrusted: options.isTrusted === true,
+            approvedCredentialPairings: options.approvedCredentialPairings,
+            usageSink: options.usageSink,
+        });
     const stubifyTarget = options.overwrite === true && !validateNodeStub(target.node, target.language).valid;
     const hasPreAuthoredCheck = Boolean(
         target.node.check
@@ -600,29 +724,22 @@ async function forgeSingleTarget(
     let lastEstimatedTokens: number | undefined;
     let lastWorkerId: string | undefined;
     let lastModel: string | undefined;
+    let lastScorecard: CandidateScorecard[] | undefined;
+    let lastReviewVerdict: CandidateReviewVerdict | undefined;
     let attemptsRun = 0;
 
-    for (let attempt = 1; attempt <= maxRevisions; attempt++) {
-        if (options.signal?.aborted) {
-            options.onNodeState?.(target.nodeId, 'cancelled', { attempts: attemptsRun, reason: 'Batch forge cancelled.' });
-            return {
-                nodeId: target.nodeId,
-                status: 'failed',
-                reason: 'Batch forge cancelled.',
-                attempts: attemptsRun,
-                written: false,
-                durationMs: Date.now() - startMs,
-            };
-        }
-
-        attemptsRun = attempt;
-        options.onNodeState?.(target.nodeId, 'forging', { attempts: attemptsRun });
-
+    const evaluateCandidate = async (attempt: number, candidateIndex: number): Promise<EvaluatedCandidate> => {
+        const id = candidateLabel(candidateIndex);
+        const candStartMs = Date.now();
+        const temperature = candidateIndex === 0 ? 0.1 : Math.min(0.85, Number((0.1 + candidateIndex * 0.18).toFixed(2)));
         let raw: string;
         let finishReason: string | undefined;
         let activeOutputTokens = primaryLlm.outputTokens;
         let activeInputBudgetTokens = primaryLlm.inputBudgetTokens;
+        let estInputTokens = 0;
         let packetError: Error | undefined;
+        let workerId: string | undefined;
+        let model: string | undefined;
         try {
             const exec = await pool.execute(
                 async worker => {
@@ -648,7 +765,7 @@ async function forgeSingleTarget(
                             effectiveInputBudget,
                             stubifyTarget,
                         );
-                        lastEstimatedTokens = packet.estimatedInputTokens;
+                        estInputTokens = packet.estimatedInputTokens;
                     } catch (err) {
                         packetError = err instanceof Error ? err : new Error(String(err));
                         throw packetError;
@@ -661,6 +778,7 @@ async function forgeSingleTarget(
                             outputTokens: worker.config.outputTokens,
                             timeoutMs: worker.config.timeoutMs,
                             apiKey: worker.config.apiKey,
+                            temperature,
                             system: getLanguageAdapter(target.language).forgeSystemPrompt,
                             onFinishReason: reason => { finishReason = reason; },
                             ...(options.usageSink ? {
@@ -681,43 +799,106 @@ async function forgeSingleTarget(
                 { signal: options.signal },
             );
             raw = exec.value;
-            lastWorkerId = exec.workerId;
-            lastModel = exec.model;
+            workerId = exec.workerId;
+            model = exec.model;
         } catch (error) {
-            lastReason = error instanceof Error ? error.message : String(error);
-            if (options.signal?.aborted) {
-                options.onNodeState?.(target.nodeId, 'cancelled', { attempts: attemptsRun, reason: lastReason });
-                break;
-            }
-            if (packetError) {
-                break;
-            }
-            continue;
+            const msg = error instanceof Error ? error.message : String(error);
+            const dur = Date.now() - candStartMs;
+            return {
+                id,
+                passed: false,
+                scorecard: {
+                    id,
+                    gatesPassed: false,
+                    gates: { syntaxAndContract: false, jpl60: false, importsDeclared: false, testsPassed: false },
+                    mutationScore: 0,
+                    complexity: Number.MAX_SAFE_INTEGER,
+                    loc: Number.MAX_SAFE_INTEGER,
+                    tokens: estInputTokens,
+                    durationMs: dur,
+                    failureReason: compactFailureReason(msg),
+                },
+                hoistedImports: [],
+                mergedTargetImports: [...target.node.imports],
+                estimatedInputTokens: estInputTokens || undefined,
+                failureReason: msg,
+                packetFatal: Boolean(packetError),
+                aborted: Boolean(options.signal?.aborted),
+            };
         }
 
+        const estTotalTokens = estInputTokens + Math.ceil(raw.length / 4);
         const candidate = parseForgeCandidate(raw, target.language);
         const validation = validateForgeCandidate(target.unit, candidate, target.language);
+        const jpl60Ok = validation.lineCount <= 60;
+        const importsOk = !validation.diagnostics.some(d => /import/i.test(d));
+
         if (finishReason === 'length') {
             const detail = validation.valid
                 ? 'Response hit max_tokens before completing both Implementation and Unit Check.'
                 : validation.diagnostics.join('; ');
-            lastReason = `Output truncated at max_tokens=${activeOutputTokens} (finish_reason=length): ${detail}`;
-            retryFeedback = `Previous output was truncated at max_tokens=${activeOutputTokens} before finishing. Omit docstrings/comments and write compact, programmatic unit tests (e.g. comprehensions instead of large literal grids). ${validation.valid ? 'Ensure both sections finish cleanly.' : `Validation error: ${detail}`}`;
-            continue;
+            const reason = `Output truncated at max_tokens=${activeOutputTokens} (finish_reason=length): ${detail}`;
+            return {
+                id,
+                passed: false,
+                scorecard: {
+                    id,
+                    gatesPassed: false,
+                    gates: { syntaxAndContract: false, jpl60: jpl60Ok, importsDeclared: importsOk, testsPassed: false },
+                    mutationScore: 0,
+                    complexity: Number.MAX_SAFE_INTEGER,
+                    loc: validation.lineCount,
+                    tokens: estTotalTokens,
+                    durationMs: Date.now() - candStartMs,
+                    workerId,
+                    model,
+                    failureReason: compactFailureReason(reason),
+                },
+                hoistedImports: [],
+                mergedTargetImports: [...target.node.imports],
+                estimatedInputTokens: estInputTokens,
+                workerId,
+                model,
+                failureReason: reason,
+                retryFeedback: `Previous output was truncated at max_tokens=${activeOutputTokens} before finishing. Omit docstrings/comments and write compact, programmatic unit tests (e.g. comprehensions instead of large literal grids). ${validation.valid ? 'Ensure both sections finish cleanly.' : `Validation error: ${detail}`}`,
+            };
         }
         if (!validation.valid) {
-            lastReason = validation.diagnostics.join('; ');
-            retryFeedback = `Candidate validation failed:\n${lastReason}`;
-            continue;
+            const reason = validation.diagnostics.join('; ');
+            return {
+                id,
+                passed: false,
+                scorecard: {
+                    id,
+                    gatesPassed: false,
+                    gates: { syntaxAndContract: false, jpl60: jpl60Ok, importsDeclared: importsOk, testsPassed: false },
+                    mutationScore: 0,
+                    complexity: Number.MAX_SAFE_INTEGER,
+                    loc: validation.lineCount,
+                    tokens: estTotalTokens,
+                    durationMs: Date.now() - candStartMs,
+                    workerId,
+                    model,
+                    failureReason: compactFailureReason(reason),
+                },
+                hoistedImports: [],
+                mergedTargetImports: [...target.node.imports],
+                estimatedInputTokens: estInputTokens,
+                workerId,
+                model,
+                failureReason: reason,
+                retryFeedback: `Candidate validation failed:\n${reason}`,
+            };
         }
 
         const normalizedImpl = validation.normalizedImplementation ?? candidate.implementation;
         const hoistedImports = validation.hoistedImports ?? [];
         const mergedTargetImports = Array.from(new Set([...target.node.imports, ...hoistedImports]));
+        const { complexity, loc } = computeCandidateMetrics(normalizedImpl, target.language, validation.lineCount);
 
         let verification: NodeVerificationResult | undefined;
         if (shouldVerify) {
-            options.onNodeState?.(target.nodeId, 'verifying', { attempts: attemptsRun, workerId: lastWorkerId, model: lastModel });
+            options.onNodeState?.(target.nodeId, 'verifying', { attempts: attempt, workerId, model });
             const candidateExtra = validateCallMode && target.node.extra?.validateCall === undefined
                 ? { ...(target.node.extra ?? {}), validateCall: validateCallMode }
                 : target.node.extra;
@@ -741,19 +922,192 @@ async function forgeSingleTarget(
                 language: target.language,
                 executeCommand: options.executeCommand,
                 signal: options.signal,
+                ...(candidateCount > 1 ? { isolationKey: `cand_${id}_${attempt}` } : {}),
             });
-            lastVerification = verification;
 
             if (verification.state === 'failed' || verification.state === 'mutant_survived') {
                 const failureSummary = summarizeVerificationFailure(verification);
-                lastReason = failureSummary;
                 const feedbackMaxChars = activeInputBudgetTokens && activeInputBudgetTokens > 600
                     ? Math.min(2400, Math.floor(activeInputBudgetTokens * 1.2))
                     : 480;
-                retryFeedback = verification.state === 'mutant_survived'
-                    ? failureSummary
-                    : compactFailureReason(failureSummary, feedbackMaxChars);
-                continue;
+                return {
+                    id,
+                    passed: false,
+                    scorecard: {
+                        id,
+                        gatesPassed: false,
+                        gates: { syntaxAndContract: true, jpl60: jpl60Ok, importsDeclared: importsOk, testsPassed: false },
+                        mutationScore: computeMutationScore(verification),
+                        complexity,
+                        loc,
+                        tokens: estTotalTokens,
+                        durationMs: Date.now() - candStartMs,
+                        workerId,
+                        model,
+                        failureReason: compactFailureReason(failureSummary),
+                    },
+                    normalizedImpl,
+                    check: candidate.check,
+                    hoistedImports,
+                    mergedTargetImports,
+                    lineCount: validation.lineCount,
+                    checkLineCount: validation.checkLineCount,
+                    estimatedInputTokens: estInputTokens,
+                    verification,
+                    workerId,
+                    model,
+                    failureReason: failureSummary,
+                    retryFeedback: verification.state === 'mutant_survived'
+                        ? failureSummary
+                        : compactFailureReason(failureSummary, feedbackMaxChars),
+                };
+            }
+        }
+
+        const mutationScore = computeMutationScore(verification);
+        return {
+            id,
+            passed: true,
+            scorecard: {
+                id,
+                gatesPassed: true,
+                gates: { syntaxAndContract: true, jpl60: jpl60Ok, importsDeclared: importsOk, testsPassed: true },
+                mutationScore,
+                complexity,
+                loc,
+                tokens: estTotalTokens,
+                durationMs: Date.now() - candStartMs,
+                workerId,
+                model,
+            },
+            normalizedImpl,
+            check: candidate.check,
+            hoistedImports,
+            mergedTargetImports,
+            lineCount: validation.lineCount,
+            checkLineCount: validation.checkLineCount,
+            estimatedInputTokens: estInputTokens,
+            verification,
+            workerId,
+            model,
+        };
+    };
+
+    for (let attempt = 1; attempt <= maxRevisions; attempt++) {
+        if (options.signal?.aborted) {
+            options.onNodeState?.(target.nodeId, 'cancelled', { attempts: attemptsRun, reason: 'Batch forge cancelled.' });
+            return {
+                nodeId: target.nodeId,
+                status: 'failed',
+                reason: 'Batch forge cancelled.',
+                attempts: attemptsRun,
+                written: false,
+                durationMs: Date.now() - startMs,
+            };
+        }
+
+        attemptsRun = attempt;
+        options.onNodeState?.(target.nodeId, 'forging', { attempts: attemptsRun });
+
+        const evaluated = candidateCount === 1
+            ? [await evaluateCandidate(attempt, 0)]
+            : await Promise.all(Array.from({ length: candidateCount }, (_, k) => evaluateCandidate(attempt, k)));
+
+        if (evaluated.some(e => e.aborted) || options.signal?.aborted) {
+            lastReason = evaluated.find(e => e.aborted)?.failureReason ?? 'Batch forge cancelled.';
+            options.onNodeState?.(target.nodeId, 'cancelled', { attempts: attemptsRun, reason: lastReason });
+            break;
+        }
+
+        const scores = evaluated.map(e => e.scorecard);
+        if (candidateCount > 1) lastScorecard = scores;
+        const rankedIds = rankCandidates(scores, [...metricOrder]);
+
+        if (rankedIds.length === 0) {
+            const firstFail = evaluated[0];
+            lastEstimatedTokens = firstFail?.estimatedInputTokens ?? lastEstimatedTokens;
+            lastWorkerId = firstFail?.workerId ?? lastWorkerId;
+            lastModel = firstFail?.model ?? lastModel;
+            lastVerification = evaluated.find(e => e.verification)?.verification ?? lastVerification;
+            lastReason = evaluated.map(e => e.failureReason).filter(Boolean).join(' | ') || lastReason;
+            if (evaluated.every(e => e.packetFatal)) {
+                break;
+            }
+            const baseFeedback = evaluated.find(e => e.retryFeedback)?.retryFeedback ?? lastReason;
+            let reviewerHint = '';
+            if (reviewer && (reviewer.when === 'all-failed' || reviewer.when === 'always')) {
+                const sample = evaluated.find(e => e.normalizedImpl) ?? firstFail;
+                const verdict = await reviewForgedCandidate(reviewer, {
+                    nodeId: target.nodeId,
+                    signature: target.unit.signature ?? target.node.code[0] ?? '',
+                    intent: target.node.intent,
+                    contract: target.node.contract,
+                    body: sample?.normalizedImpl,
+                    caseResults: compactFailureReason(lastReason, 400),
+                }, options.signal);
+                if (verdict) {
+                    lastReviewVerdict = verdict;
+                    reviewerHint = verdict.retryHint;
+                }
+            }
+            retryFeedback = reviewerHint ? `${reviewerHint}\n${baseFeedback}` : baseFeedback;
+            continue;
+        }
+
+        let winnerId = rankedIds[0];
+        let tieBreak: TieBreakVerdict | undefined;
+        if (candidateCount > 1 && reviewer && (reviewer.when === 'tie' || reviewer.when === 'always')) {
+            const tiedIds = findTopTiedIds(scores, [...metricOrder]);
+            if (tiedIds.length >= 2) {
+                const tb = await breakCandidateTieWithReviewer(reviewer, {
+                    nodeId: target.nodeId,
+                    signature: target.unit.signature ?? target.node.code[0] ?? '',
+                    intent: target.node.intent,
+                    contract: target.node.contract,
+                    candidates: tiedIds.map(id => {
+                        const cand = evaluated.find(e => e.id === id)!;
+                        return {
+                            id,
+                            body: cand.normalizedImpl ?? '',
+                            metrics: `mutation=${cand.scorecard.mutationScore.toFixed(2)}, complexity=${cand.scorecard.complexity}, loc=${cand.scorecard.loc}`,
+                        };
+                    }),
+                }, tiedIds, options.signal);
+                if (tb) {
+                    tieBreak = tb;
+                    if (tb.applied && tiedIds.includes(tb.winnerId)) {
+                        winnerId = tb.winnerId;
+                    }
+                }
+            }
+        }
+
+        const winner = evaluated.find(e => e.id === winnerId)!;
+        winner.scorecard.selected = true;
+        const normalizedImpl = winner.normalizedImpl!;
+        const hoistedImports = winner.hoistedImports;
+        const mergedTargetImports = winner.mergedTargetImports;
+        const verification = winner.verification;
+        const candidate = { implementation: normalizedImpl, check: winner.check };
+        const validation = { lineCount: winner.lineCount ?? 0, checkLineCount: winner.checkLineCount };
+        lastEstimatedTokens = winner.estimatedInputTokens;
+        lastWorkerId = winner.workerId;
+        lastModel = winner.model;
+        lastVerification = verification;
+
+        let reviewVerdict: CandidateReviewVerdict | undefined;
+        if (reviewer && reviewer.when === 'always') {
+            const verdict = await reviewForgedCandidate(reviewer, {
+                nodeId: target.nodeId,
+                signature: target.unit.signature ?? target.node.code[0] ?? '',
+                intent: target.node.intent,
+                contract: target.node.contract,
+                body: normalizedImpl,
+                caseResults: verification ? `${verification.state} (${verification.testsPassed ?? 0}/${verification.testsTotal ?? 0})` : 'not verified',
+            }, options.signal);
+            if (verdict) {
+                reviewVerdict = verdict;
+                lastReviewVerdict = verdict;
             }
         }
 
@@ -1039,6 +1393,10 @@ async function forgeSingleTarget(
             workerId: lastWorkerId,
             model: lastModel,
             ...(mergeState ? { mergeState } : {}),
+            ...(lastScorecard ? { scorecard: lastScorecard } : {}),
+            ...(reviewVerdict ? { reviewVerdict } : {}),
+            ...(tieBreak ? { tieBreak } : {}),
+            ...(reviewVerdict?.casesFlagged ? { casesFlagged: true } : {}),
             ...(shouldWrite && shouldAutoMerge ? {} : {
                 proposedCode: normalizedImpl,
                 ...(!hasPreAuthoredCheck && candidate.check ? { proposedCheck: candidate.check } : {}),
@@ -1066,6 +1424,9 @@ async function forgeSingleTarget(
         durationMs: Date.now() - startMs,
         ...(lastWorkerId ? { workerId: lastWorkerId } : {}),
         ...(lastModel ? { model: lastModel } : {}),
+        ...(lastScorecard ? { scorecard: lastScorecard } : {}),
+        ...(lastReviewVerdict ? { reviewVerdict: lastReviewVerdict } : {}),
+        ...(lastReviewVerdict?.casesFlagged ? { casesFlagged: true } : {}),
     };
 }
 

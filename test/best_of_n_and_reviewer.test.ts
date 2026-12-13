@@ -1,0 +1,392 @@
+import * as fs from 'fs';
+import * as http from 'http';
+import * as os from 'os';
+import * as path from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { batchForgeWorkspace } from '../vscode-extension/src/batch_forge';
+import {
+    JevDecisionProvider,
+    resolveDecisionReviewer,
+    StructuredLlmDecisionProvider,
+    validateDecisionAnswers,
+} from '../vscode-extension/src/decision_reviewer';
+import {
+    findTopTiedIds,
+    formatReviewerFeedback,
+    rankCandidates,
+    shouldFlagWeakCases,
+    type CandidateScore,
+} from '../vscode-extension/src/generated/forge_policy_core';
+import type { UsageRecord } from '../vscode-extension/src/harness_protocol';
+import { parseConfig, parseNode, serializeConfig, serializeNode } from '../vscode-extension/src/slate_folder';
+import { startFakeLlamaServer, type FakeLlamaServer } from './support/fake_llama_server';
+
+function makeCandidate(overrides: Partial<CandidateScore> & { id: string }): CandidateScore {
+    return {
+        gatesPassed: true,
+        mutationScore: 1,
+        complexity: 1,
+        loc: 4,
+        tokens: 100,
+        durationMs: 20,
+        ...overrides,
+    };
+}
+
+describe('Slate-forged forge_policy_core atoms (#82, #83)', () => {
+    it('rankCandidates excludes failed gates and ranks deterministically with tie-breaks', () => {
+        const items: CandidateScore[] = [
+            makeCandidate({ id: 'A', gatesPassed: false, mutationScore: 1, complexity: 1, loc: 1 }),
+            makeCandidate({ id: 'B', mutationScore: 0.75, complexity: 1, loc: 3 }),
+            makeCandidate({ id: 'C', mutationScore: 1.0, complexity: 3, loc: 5 }),
+            makeCandidate({ id: 'D', mutationScore: 1.0, complexity: 2, loc: 8 }),
+            makeCandidate({ id: 'E', mutationScore: 1.0, complexity: 2, loc: 4, tokens: 120 }),
+            makeCandidate({ id: 'F', mutationScore: 1.0, complexity: 2, loc: 4, tokens: 90 }),
+        ];
+        expect(rankCandidates(items, ['mutation', 'complexity', 'loc', 'tokens'])).toEqual(['F', 'E', 'D', 'C', 'B']);
+
+        // Identical metrics break ties lexicographically by id.
+        const tied: CandidateScore[] = [
+            makeCandidate({ id: 'B' }),
+            makeCandidate({ id: 'A' }),
+        ];
+        expect(rankCandidates(tied, ['mutation', 'complexity', 'loc', 'tokens', 'latency'])).toEqual(['A', 'B']);
+    });
+
+    it('findTopTiedIds returns only passing candidates tied for first across metricOrder', () => {
+        const items: CandidateScore[] = [
+            makeCandidate({ id: 'C', mutationScore: 1, complexity: 2, loc: 5, tokens: 120 }),
+            makeCandidate({ id: 'A', mutationScore: 1, complexity: 2, loc: 5, tokens: 90 }),
+            makeCandidate({ id: 'B', mutationScore: 1, complexity: 3, loc: 4, tokens: 50 }),
+            makeCandidate({ id: 'Z', gatesPassed: false, mutationScore: 1, complexity: 1, loc: 1 }),
+        ];
+        expect(findTopTiedIds(items, ['mutation', 'complexity', 'loc'])).toEqual(['A', 'C']);
+        expect(findTopTiedIds(items, ['mutation', 'complexity', 'loc', 'tokens'])).toEqual(['A']);
+        expect(findTopTiedIds([makeCandidate({ id: 'X', gatesPassed: false })], ['mutation'])).toEqual([]);
+    });
+
+    it('formatReviewerFeedback and shouldFlagWeakCases enforce confidence and bounds', () => {
+        expect(formatReviewerFeedback('off_by_one', 0.85, 0.7)).toBe('Reviewer hint: likely_issue=off_by_one (p=0.85).');
+        expect(formatReviewerFeedback('none', 0.99, 0.7)).toBe('');
+        expect(formatReviewerFeedback('', 0.99, 0.7)).toBe('');
+        expect(formatReviewerFeedback('off_by_one', 0.69, 0.7)).toBe('');
+        expect(formatReviewerFeedback('off_by_one', 1.2, 0.7)).toBe('');
+        expect(formatReviewerFeedback('off_by_one', Number.NaN, 0.7)).toBe('');
+
+        expect(shouldFlagWeakCases(false, 0.8, 0.7)).toBe(true);
+        expect(shouldFlagWeakCases(false, 0.65, 0.7)).toBe(false);
+        expect(shouldFlagWeakCases(true, 0.99, 0.7)).toBe(false);
+        expect(shouldFlagWeakCases(false, -0.1, 0.7)).toBe(false);
+    });
+});
+
+describe('slate.json forge.policy schema (#82, #83)', () => {
+    it('round-trips valid forge.policy and rejects raw secrets and invalid bounds', () => {
+        const config = parseConfig(JSON.stringify({
+            slate: 3,
+            name: 'policy-demo',
+            language: 'python',
+            forge: {
+                policy: {
+                    candidates: 3,
+                    metric: ['mutation', 'complexity', 'loc', 'tokens'],
+                    autoMerge: true,
+                    reviewer: {
+                        enabled: true,
+                        provider: 'jev',
+                        endpoint: 'https://api.jevai.net/v1',
+                        apiKeyEnv: 'JEV_API_KEY',
+                        when: 'tie',
+                        minConfidence: 0.75,
+                        timeoutSeconds: 10,
+                    },
+                },
+            },
+        }));
+        expect(config.forge?.policy?.candidates).toBe(3);
+        expect(config.forge?.policy?.reviewer?.minConfidence).toBe(0.75);
+        expect(parseConfig(serializeConfig(config))).toEqual(config);
+
+        expect(() => parseConfig(JSON.stringify({
+            slate: 3, name: 'bad', language: 'python',
+            forge: { policy: { candidates: 9 } },
+        }))).toThrow(/candidates/);
+
+        expect(() => parseConfig(JSON.stringify({
+            slate: 3, name: 'bad', language: 'python',
+            forge: { policy: { reviewer: { apiKey: 'sk-raw-secret' } } },
+        }))).toThrow(/raw secret/);
+
+        expect(() => parseConfig(JSON.stringify({
+            slate: 3, name: 'bad', language: 'python',
+            forge: { policy: { reviewer: { minConfidence: 1.5 } } },
+        }))).toThrow(/minConfidence/);
+    });
+});
+
+describe('Decision reviewer validation & adapters (#83)', () => {
+    const servers: http.Server[] = [];
+
+    afterEach(async () => {
+        while (servers.length > 0) {
+            const s = servers.pop()!;
+            await new Promise<void>(resolve => s.close(() => resolve()));
+        }
+    });
+
+    it('is disabled by default and strictly validates choices and [0, 1] probabilities', () => {
+        expect(resolveDecisionReviewer({ isTrusted: true })).toBeNull();
+        expect(resolveDecisionReviewer({ reviewer: { enabled: false, provider: 'jev' }, isTrusted: true })).toBeNull();
+        expect(resolveDecisionReviewer({ reviewer: { enabled: true, provider: 'jev', endpoint: 'http://127.0.0.1:9999' }, isTrusted: false })).toBeNull();
+
+        const questions = [{ id: 'q1', prompt: 'Pick', choices: ['A', 'B'] }];
+        expect(validateDecisionAnswers(questions, [{ questionId: 'q1', answer: 'A', probability: 0.9 }]))
+            .toEqual([{ questionId: 'q1', answer: 'A', probability: 0.9 }]);
+        expect(() => validateDecisionAnswers(questions, [{ questionId: 'q1', answer: 'C', probability: 0.9 }]))
+            .toThrow(/outside declared choices/);
+        expect(() => validateDecisionAnswers(questions, [{ questionId: 'q1', answer: 'A', probability: 1.5 }]))
+            .toThrow(/finite number in \[0, 1\]/);
+        expect(() => validateDecisionAnswers(questions, [{ questionId: 'q1', answer: 'A', probability: -0.01 }]))
+            .toThrow(/finite number in \[0, 1\]/);
+        expect(() => validateDecisionAnswers(questions, [])).toThrow(/omitted answer/);
+    });
+
+    it('supports both Jev native adapter and OpenAI/OpenRouter structured JSON fallback and records usage', async () => {
+        const jevServer = http.createServer((req, res) => {
+            req.on('data', () => {});
+            req.on('end', () => {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({
+                    answers: [{ questionId: 'best_candidate', answer: 'B', probability: 0.88 }],
+                    usage: { prompt_tokens: 42, completion_tokens: 8, cost: 0.0001 },
+                }));
+            });
+        });
+        await new Promise<void>(resolve => jevServer.listen(0, '127.0.0.1', resolve));
+        servers.push(jevServer);
+        const jevPort = (jevServer.address() as { port: number }).port;
+
+        const llmServer = http.createServer((req, res) => {
+            req.on('data', () => {});
+            req.on('end', () => {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({
+                    choices: [{
+                        message: {
+                            content: JSON.stringify({
+                                answers: [{ questionId: 'best_candidate', answer: 'A', probability: 0.77 }],
+                            }),
+                        },
+                    }],
+                    usage: { prompt_tokens: 60, completion_tokens: 15 },
+                }));
+            });
+        });
+        await new Promise<void>(resolve => llmServer.listen(0, '127.0.0.1', resolve));
+        servers.push(llmServer);
+        const llmPort = (llmServer.address() as { port: number }).port;
+
+        const usageRecords: UsageRecord[] = [];
+        const usageSink = { record: (rec: UsageRecord) => usageRecords.push(rec) };
+        const state = { nodeId: 'fn', signature: 'def fn(x: int) -> int', intent: 'Add 1', contract: 'x + 1' };
+        const questions = [{ id: 'best_candidate', prompt: 'Pick best', choices: ['A', 'B'] }];
+
+        const jev = new JevDecisionProvider({
+            provider: 'jev',
+            endpoint: `http://127.0.0.1:${jevPort}`,
+            model: 'jev-1',
+            timeoutMs: 5000,
+            usageSink,
+        });
+        expect(await jev.decide(state, questions)).toEqual([{ questionId: 'best_candidate', answer: 'B', probability: 0.88 }]);
+
+        const llm = new StructuredLlmDecisionProvider({
+            provider: 'openrouter',
+            endpoint: `http://127.0.0.1:${llmPort}`,
+            model: 'qwen/qwen3-coder-next',
+            timeoutMs: 5000,
+            usageSink,
+        });
+        expect(await llm.decide(state, questions)).toEqual([{ questionId: 'best_candidate', answer: 'A', probability: 0.77 }]);
+
+        expect(usageRecords).toHaveLength(2);
+        expect(usageRecords[0]).toMatchObject({ operation: 'review', provider: 'jev', promptTokens: 42, completionTokens: 8 });
+        expect(usageRecords[1]).toMatchObject({ operation: 'review', provider: 'openrouter', promptTokens: 60, completionTokens: 15 });
+    });
+});
+
+describe('Best-of-N & Jev reviewer batchForgeWorkspace integration (#82, #83)', () => {
+    let tmpDir: string;
+    let llama: FakeLlamaServer | undefined;
+    let jevServer: http.Server | undefined;
+
+    beforeEach(() => {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slate-bestofn-'));
+        fs.mkdirSync(path.join(tmpDir, 'slate', 'nodes'), { recursive: true });
+    });
+
+    afterEach(async () => {
+        await llama?.close();
+        llama = undefined;
+        if (jevServer) {
+            await new Promise<void>(resolve => jevServer!.close(() => resolve()));
+            jevServer = undefined;
+        }
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it('picks the best passing candidate among 3 (1 fails case, 2 pass with different complexity/LOC) and auto-merges it', async () => {
+        let callIdx = 0;
+        const replies = [
+            // Candidate A: fails test case (returns x + 2 instead of x + 1)
+            '### Implementation\n```python\ndef add_one(x: int) -> int:\n    return x + 2\n```\n\n### Unit Check\n```python\ndef test_add_one():\n    assert add_one(4) == 5\n```',
+            // Candidate B: passes, but higher cyclomatic complexity and more LOC
+            '### Implementation\n```python\ndef add_one(x: int) -> int:\n    if x == 0:\n        return 1\n    elif x > 0:\n        return x + 1\n    else:\n        return x + 1\n```\n\n### Unit Check\n```python\ndef test_add_one():\n    assert add_one(4) == 5\n```',
+            // Candidate C: passes, lowest complexity & fewest LOC -> deterministic winner!
+            '### Implementation\n```python\ndef add_one(x: int) -> int:\n    return x + 1\n```\n\n### Unit Check\n```python\ndef test_add_one():\n    assert add_one(4) == 5\n```',
+        ];
+        llama = await startFakeLlamaServer(() => replies[callIdx++ % replies.length]);
+
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'slate.json'), JSON.stringify({
+            slate: 3,
+            name: 'best-of-3',
+            language: 'python',
+            llm: { provider: 'llama.cpp', endpoint: llama.url, model: 'qwen-local', concurrency: 3 },
+            forge: {
+                policy: {
+                    candidates: 3,
+                    metric: ['mutation', 'complexity', 'loc', 'tokens'],
+                    autoMerge: true,
+                },
+            },
+        }, null, 2));
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'nodes', 'add_one.json'), serializeNode({
+            name: 'add_one',
+            intent: 'Return x + 1',
+            contract: 'Returns x + 1 for any int x',
+            imports: [],
+            uses: [],
+            context: [],
+            code: ['def add_one(x: int) -> int:', '    raise NotImplementedError'],
+            cases: [{ name: 'c1', inputs: { x: 4 }, expected: 5 }],
+            examples: [],
+            locked: false,
+            extra: {},
+        }));
+
+        const res = await batchForgeWorkspace({
+            workspaceRoot: tmpDir,
+            nodeIds: ['add_one'],
+            isTrusted: true,
+            verify: true,
+        });
+        expect(res.ok).toBe(true);
+        const item = res.results[0];
+        expect(item.status).toBe('forged');
+        expect(item.written).toBe(true);
+        expect(item.scorecard).toHaveLength(3);
+        const failedCard = item.scorecard!.find(c => !c.gatesPassed);
+        const selectedCard = item.scorecard!.find(c => c.selected);
+        expect(failedCard).toBeDefined();
+        expect(selectedCard?.complexity).toBe(1);
+        expect(selectedCard?.loc).toBe(2);
+
+        const merged = parseNode(fs.readFileSync(path.join(tmpDir, 'slate', 'nodes', 'add_one.json'), 'utf8'));
+        expect(merged.code).toEqual(['def add_one(x: int) -> int:', '    return x + 1']);
+    });
+
+    it('keeps node as stub when all candidates fail, injects reviewer retryHint, flags weak cases, and never blocks merge on reviewer 500', async () => {
+        let revCalls = 0;
+        const promptsSeen: string[] = [];
+        llama = await startFakeLlamaServer(req => {
+            const prompt = req.messages.map(m => m.content).join('\n');
+            promptsSeen.push(prompt);
+            revCalls += 1;
+            // First 2 calls (attempt 1, 2 candidates): both fail case
+            if (revCalls <= 2) {
+                return '### Implementation\n```python\ndef inc(x: int) -> int:\n    return x - 1\n```\n\n### Unit Check\n```python\ndef test_inc():\n    assert inc(4) == 5\n```';
+            }
+            // Attempt 2: both pass with identical complexity/LOC (tied!)
+            return '### Implementation\n```python\ndef inc(x: int) -> int:\n    return x + 1\n```\n\n### Unit Check\n```python\ndef test_inc():\n    assert inc(4) == 5\n```';
+        });
+
+        let jevCallCount = 0;
+        jevServer = http.createServer((req, res) => {
+            let body = '';
+            req.on('data', chunk => { body += String(chunk); });
+            req.on('end', () => {
+                jevCallCount += 1;
+                const parsed = JSON.parse(body) as { questions: Array<{ id: string }> };
+                const qIds = parsed.questions.map(q => q.id);
+                if (qIds.includes('best_candidate')) {
+                    // Simulate reviewer HTTP 500 on tie-break -> must NOT block merge!
+                    res.writeHead(500, { 'content-type': 'application/json' });
+                    res.end('internal error');
+                    return;
+                }
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({
+                    answers: [
+                        { questionId: 'satisfies_contract', answer: revCalls > 2 ? 'true' : 'false', probability: 0.9 },
+                        { questionId: 'likely_issue', answer: revCalls > 2 ? 'none' : 'off_by_one', probability: 0.85 },
+                        { questionId: 'cases_sufficient', answer: 'false', probability: 0.82 },
+                    ],
+                }));
+            });
+        });
+        await new Promise<void>(resolve => jevServer!.listen(0, '127.0.0.1', resolve));
+        const jevPort = (jevServer.address() as { port: number }).port;
+
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'slate.json'), JSON.stringify({
+            slate: 3,
+            name: 'reviewer-e2e',
+            language: 'python',
+            llm: { provider: 'llama.cpp', endpoint: llama.url, model: 'qwen-local', concurrency: 2 },
+            forge: {
+                policy: {
+                    candidates: 2,
+                    metric: ['mutation', 'complexity', 'loc'],
+                    autoMerge: true,
+                    reviewer: {
+                        enabled: true,
+                        provider: 'jev',
+                        endpoint: `http://127.0.0.1:${jevPort}`,
+                        when: 'always',
+                        minConfidence: 0.7,
+                    },
+                },
+            },
+        }, null, 2));
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'nodes', 'inc.json'), serializeNode({
+            name: 'inc',
+            intent: 'Return x + 1',
+            contract: 'Returns x + 1',
+            imports: [],
+            uses: [],
+            context: [],
+            code: ['def inc(x: int) -> int:', '    raise NotImplementedError'],
+            cases: [{ name: 'c1', inputs: { x: 4 }, expected: 5 }],
+            examples: [],
+            locked: false,
+            extra: {},
+        }));
+
+        const res = await batchForgeWorkspace({
+            workspaceRoot: tmpDir,
+            nodeIds: ['inc'],
+            isTrusted: true,
+            verify: true,
+            maxRevisions: 2,
+        });
+        expect(res.ok).toBe(true);
+        expect(res.results[0].status).toBe('forged');
+        expect(res.results[0].written).toBe(true);
+        expect(res.results[0].attempts).toBe(2);
+        // Attempt 2 prompt received the one-line reviewer retry hint from attempt 1's all-failed verdict!
+        expect(promptsSeen[2]).toContain('Reviewer hint: likely_issue=off_by_one (p=0.85).');
+        // High-confidence cases_sufficient=false flagged the stub!
+        expect(res.results[0].casesFlagged).toBe(true);
+        expect(jevCallCount).toBeGreaterThanOrEqual(2);
+    });
+});

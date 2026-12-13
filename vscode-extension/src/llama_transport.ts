@@ -34,6 +34,8 @@ export interface LlamaOptions {
     maxRateLimitRetries?: number;
     /** Base exponential backoff delay in ms for HTTP 429 retries (default 1200, clamped 0..15000). */
     rateLimitBaseDelayMs?: number;
+    /** Sampling temperature (`0..2`, default `0.1`). Used by Best-of-N candidate diversity (#82). */
+    temperature?: number;
     /** Optional token-usage capture (#84): exactly one record per dispatched request. */
     usage?: LlamaUsageOptions;
 }
@@ -818,7 +820,9 @@ export async function streamLlamaCompletion(
             stream: true,
             stream_options: { include_usage: true },
             ...(isOpenRouterEndpoint(options.endpoint) ? { usage: { include: true } } : {}),
-            temperature: 0.1,
+            temperature: typeof options.temperature === 'number' && Number.isFinite(options.temperature)
+                ? Math.max(0, Math.min(2, options.temperature))
+                : 0.1,
             max_tokens: options.outputTokens,
         });
         let response: Response;

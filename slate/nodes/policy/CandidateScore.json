@@ -1,0 +1,16 @@
+{
+  "slate": 3,
+  "name": "CandidateScore",
+  "language": "typescript",
+  "kind": "type",
+  "intent": "Typed scoring record for one forged candidate.",
+  "contract": "Read-only score fields used to rank passing forge candidates.",
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "forge_policy_core.ts",
+  "exported": true,
+  "code": [
+    "export interface CandidateScore { id: string; gatesPassed: boolean; mutationScore: number; complexity: number; loc: number; tokens: number; durationMs: number; }"
+  ]
+}

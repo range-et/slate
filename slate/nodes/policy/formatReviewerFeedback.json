@@ -1,0 +1,81 @@
+{
+  "slate": 3,
+  "name": "formatReviewerFeedback",
+  "language": "typescript",
+  "intent": "Format a one-line retry hint from a reviewer verdict.",
+  "contract": "Return empty string if likelyIssue is empty or equals none (trimmed), or probability/minConfidence is non-finite or out of [0,1], or probability < minConfidence. Otherwise return Reviewer hint: likely_issue=<trimmed> (p=<2-decimal>).",
+  "cases": [
+    {
+      "name": "confident_issue",
+      "inputs": {
+        "likelyIssue": "off_by_one",
+        "probability": 0.85,
+        "minConfidence": 0.7
+      },
+      "expected": "Reviewer hint: likely_issue=off_by_one (p=0.85)."
+    },
+    {
+      "name": "none_issue",
+      "inputs": {
+        "likelyIssue": "none",
+        "probability": 0.99,
+        "minConfidence": 0.7
+      },
+      "expected": ""
+    },
+    {
+      "name": "below_threshold",
+      "inputs": {
+        "likelyIssue": "off_by_one",
+        "probability": 0.5,
+        "minConfidence": 0.7
+      },
+      "expected": ""
+    }
+  ],
+  "check": [
+    "test('formatReviewerFeedback', () => {",
+    "    expect(formatReviewerFeedback(\"off_by_one\", 0.85, 0.7)).toBe(\"Reviewer hint: likely_issue=off_by_one (p=0.85).\");",
+    "    expect(formatReviewerFeedback(\"none\", 0.99, 0.7)).toBe(\"\");",
+    "    expect(formatReviewerFeedback(\"off_by_one\", 0.5, 0.7)).toBe(\"\");",
+    "    expect(formatReviewerFeedback(\"  off_by_one  \", 0.9, 0.8)).toBe(\"Reviewer hint: likely_issue=off_by_one (p=0.90).\");",
+    "    expect(formatReviewerFeedback(\"\", 0.9, 0.8)).toBe(\"\");",
+    "    expect(formatReviewerFeedback(\"some_issue\", NaN, 0.8)).toBe(\"\");",
+    "    expect(formatReviewerFeedback(\"some_issue\", 0.9, NaN)).toBe(\"\");",
+    "    expect(formatReviewerFeedback(\"some_issue\", 1.5, 0.8)).toBe(\"\");",
+    "    expect(formatReviewerFeedback(\"some_issue\", 0.9, -0.1)).toBe(\"\");",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "policy/formatReviewerFeedback",
+    "state": "passed",
+    "timestamp": 1797143612724,
+    "sourceHash": "sha256:8f9d50f85c51bdbd451e81be2b860ae362c1f8cad76d1ba42ffd22b48181f778",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "forge_policy_core.ts",
+  "exported": true,
+  "code": [
+    "export function formatReviewerFeedback(likelyIssue: string, probability: number, minConfidence: number): string {",
+    "    const trimmedIssue = likelyIssue.trim();",
+    "    if (trimmedIssue === '' || trimmedIssue.toLowerCase() === 'none') {",
+    "        return '';",
+    "    }",
+    "    if (!Number.isFinite(probability) || !Number.isFinite(minConfidence)) {",
+    "        return '';",
+    "    }",
+    "    if (probability < 0 || probability > 1 || minConfidence < 0 || minConfidence > 1) {",
+    "        return '';",
+    "    }",
+    "    if (probability < minConfidence) {",
+    "        return '';",
+    "    }",
+    "    return `Reviewer hint: likely_issue=${trimmedIssue} (p=${probability.toFixed(2)}).`;",
+    "}"
+  ]
+}
