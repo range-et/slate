@@ -2853,22 +2853,29 @@ export class SlateMcpServer {
 
         const stripExt = (p: string) => p.replace(/\.(?:py|tsx?|jsx?|mjs|cjs)$/i, '');
         const scopePrefixes = new Set<string>();
+        const stampedTargets = new Set<string>();
         for (const mod of moduleFilters) {
             scopePrefixes.add(mod);
             scopePrefixes.add(stripExt(mod));
         }
         for (const nid of nodeIdFilters) {
             const nodeObj = nodes.get(nid);
-            const modPathHint = typeof nodeObj?.extra?.modulePath === 'string' ? nodeObj.extra.modulePath.trim().replace(/\\/g, '/').replace(/^\.\//, '') : '';
+            const ownerId = nodeObj?.classOwner && nodes.has(nodeObj.classOwner) ? nodeObj.classOwner : undefined;
+            const effectiveId = ownerId ?? nid;
+            stampedTargets.add(`slate: nodes/${nid}`);
+            if (ownerId) stampedTargets.add(`slate: nodes/${ownerId}`);
+            const effectiveNode = ownerId ? nodes.get(ownerId) : nodeObj;
+            const modPathHint = typeof effectiveNode?.extra?.modulePath === 'string'
+                ? effectiveNode.extra.modulePath.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+                : '';
             if (modPathHint) {
                 scopePrefixes.add(modPathHint);
                 scopePrefixes.add(stripExt(modPathHint));
             }
-            if (nid.includes('/')) {
-                const folder = nid.slice(0, nid.lastIndexOf('/'));
-                scopePrefixes.add(folder);
+            if (effectiveId.includes('/')) {
+                scopePrefixes.add(effectiveId.slice(0, effectiveId.lastIndexOf('/')));
             } else {
-                scopePrefixes.add(nid);
+                scopePrefixes.add(effectiveId);
                 scopePrefixes.add('main');
                 scopePrefixes.add('index');
             }
@@ -2876,6 +2883,10 @@ export class SlateMcpServer {
 
         const matchesScope = (relFile: string): boolean => {
             if (!isScoped) return true;
+            const content = normalizedFiles.get(relFile) ?? '';
+            for (const stamp of stampedTargets) {
+                if (content.includes(stamp)) return true;
+            }
             const stem = stripExt(relFile);
             for (const prefix of scopePrefixes) {
                 if (relFile === prefix || stem === prefix || relFile.startsWith(`${prefix}/`) || stem.startsWith(`${prefix}/`)) {
@@ -3094,13 +3105,15 @@ export class SlateMcpServer {
             return idA.localeCompare(idB);
         });
 
+        const configTextForLayout = await this.readTextIfExists(CONFIG_PATH);
+        const projectLangForLayout = configTextForLayout ? parseConfig(configTextForLayout).language : DEFAULT_NODE_LANGUAGE;
+
         const METHOD_W = 260;
-        const METHOD_H = 110;
+        const METHOD_H = 128;
         const METHOD_GAP_X = 24;
         const METHOD_GAP_Y = 20;
         const FRAME_PAD_X = 24;
-        const FRAME_HEADER_H = 60;
-        const FRAME_PAD_BOTTOM = 24;
+        const FRAME_PAD_BOTTOM = 18;
 
         interface GroupPlan {
             folder: string;
@@ -3118,19 +3131,24 @@ export class SlateMcpServer {
             const items: GroupPlan['items'] = [];
             for (const [id, node] of entries) {
                 if (node.kind === 'class') {
+                    const classMeta = extractClassFrameMetadata(node.code, node.language ?? projectLangForLayout);
+                    const frameHeaderH = 84
+                        + (classMeta.decorators.length ? 22 : 0)
+                        + (classMeta.fields.length ? Math.min(classMeta.fields.length, 4) * 20 + 22 : 0)
+                        + (node.intent.trim() ? 26 : 0);
                     const methods = sortEntries(ownedMethodsByClass.get(id) ?? []);
                     const mCols = classFrameColumns(methods.length);
                     const mSizes: LayoutSize[] = methods.map(() => ({ width: METHOD_W, height: METHOD_H }));
                     const inner = layoutGrid(mSizes, mCols, METHOD_GAP_X, METHOD_GAP_Y);
-                    const frameW = Math.max(320, inner.width + FRAME_PAD_X * 2);
-                    const frameH = Math.max(160, inner.height + FRAME_HEADER_H + FRAME_PAD_BOTTOM);
+                    const frameW = Math.max(336, inner.width + FRAME_PAD_X * 2);
+                    const frameH = Math.max(frameHeaderH + 36, frameHeaderH + inner.height + FRAME_PAD_BOTTOM);
                     items.push({
                         id,
                         size: { width: frameW, height: frameH },
                         methods: methods.map(([mid], idx) => ({
                             id: mid,
                             relX: FRAME_PAD_X + inner.positions[idx].x,
-                            relY: FRAME_HEADER_H + inner.positions[idx].y,
+                            relY: frameHeaderH + inner.positions[idx].y,
                         })),
                     });
                 } else {

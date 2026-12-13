@@ -28,7 +28,8 @@ import {
     type LlmConfigInput,
     type UsageSink,
 } from './llama_transport';
-import { assertPathInsideRealDir, assertSafeCompileOutDir } from './path_safety';
+import { assertPathInsideRealDir, assertSafeCompileOutDir, caseCollisionKey } from './path_safety';
+import { projectModuleName } from './compile/python';
 import { findForbiddenSlateImports, parseModule } from './python_adapter';
 import { formatCasesAsPython } from './verification_runner';
 
@@ -161,18 +162,85 @@ async function loadWorkspaceNodes(workspaceRoot: string): Promise<{
     return { config, nodes, diagnostics };
 }
 
-/** Resolves the dotted Python import module path for a node (e.g. `mesh/build_grid` -> `mesh`, root -> `main`). */
-export function pythonModuleNameForNode(nodeId: string, node: SlateNode, allNodes: ReadonlyMap<string, SlateNode>): string {
+/** Resolves the dotted Python import module path for a node using the Python compiler's naming rule. */
+export function pythonModuleNameForNode(
+    nodeId: string,
+    node: SlateNode,
+    allNodes: ReadonlyMap<string, SlateNode>,
+    config?: Pick<SlateConfig, 'name'>,
+): string {
     const baseId = node.classOwner && allNodes.has(node.classOwner) ? node.classOwner : nodeId;
     if (!baseId.includes('/')) {
-        return 'main';
+        return projectModuleName(config?.name ?? 'project');
     }
     const folder = baseId.slice(0, baseId.lastIndexOf('/'));
     return folder.split('/').filter(Boolean).join('.');
 }
 
-function moduleSlug(moduleName: string): string {
-    return moduleName.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'main';
+function testRelPathForModule(moduleName: string, suffix: 'contract' | 'blind'): string {
+    const parts = moduleName
+        .split('.')
+        .filter(Boolean)
+        .map(seg => seg.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'mod');
+    if (parts.length <= 1) {
+        return `test_${parts[0] ?? 'project'}_${suffix}.py`;
+    }
+    return `${parts.slice(0, -1).join('/')}/test_${parts[parts.length - 1]}_${suffix}.py`;
+}
+
+function nodeTestPrefix(nodeId: string): string {
+    const leaf = nodeId.includes('/') ? nodeId.slice(nodeId.lastIndexOf('/') + 1) : nodeId;
+    return leaf.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'node';
+}
+
+function namespaceBlindTestFunctions(snippet: string, nodeId: string): string {
+    const prefix = `test_${nodeTestPrefix(nodeId)}_`;
+    return snippet.replace(/^((?:async\s+)?def\s+)(test_[A-Za-z0-9_]*)(\s*\()/gm, (_m, defKw: string, fnName: string, openParen: string) => {
+        if (fnName.startsWith(prefix)) return `${defKw}${fnName}${openParen}`;
+        const suffix = fnName.slice('test_'.length);
+        return `${defKw}${prefix}${suffix}${openParen}`;
+    });
+}
+
+function parseExistingBlindBlocks(existingContent: string): {
+    symbols: string[];
+    blocks: Map<string, string>;
+} {
+    const symbols: string[] = [];
+    const importMatch = existingContent.match(/^from\s+\S+\s+import\s+(.+)$/m);
+    if (importMatch) {
+        for (const sym of importMatch[1].split(',').map(s => s.trim()).filter(Boolean)) {
+            if (PY_IDENT_RE.test(sym) && !symbols.includes(sym)) symbols.push(sym);
+        }
+    }
+    const blocks = new Map<string, string>();
+    const markerRe = /^# slate-blind:\s*(\S+)\s*$/gm;
+    const matches: Array<{ nodeId: string; start: number }> = [];
+    for (const m of existingContent.matchAll(markerRe)) {
+        if (m.index !== undefined) {
+            matches.push({ nodeId: m[1], start: m.index });
+        }
+    }
+    for (let i = 0; i < matches.length; i++) {
+        const end = i + 1 < matches.length ? matches[i + 1].start : existingContent.length;
+        const block = existingContent.slice(matches[i].start, end).trim();
+        if (block) blocks.set(matches[i].nodeId, block);
+    }
+    return { symbols, blocks };
+}
+
+function findDuplicateTopLevelDefs(source: string): string[] {
+    const parsed = parseModule(`${source}\n`, '<assembled-blind-test>');
+    const seen = new Set<string>();
+    const dupes = new Set<string>();
+    for (const unit of parsed.units) {
+        if (unit.parentId !== null) continue;
+        if (unit.kind === 'function' || unit.kind === 'class') {
+            if (seen.has(unit.name)) dupes.add(unit.name);
+            else seen.add(unit.name);
+        }
+    }
+    return Array.from(dupes).sort();
 }
 
 function matchesSelection(
@@ -233,7 +301,8 @@ export async function exportContractTests(options: ContractTestExportOptions): P
     const moduleFilters = (options.modules ?? []).filter(m => typeof m === 'string' && m.trim().length > 0);
     const dryRun = options.dryRun === true;
 
-    const byModule = new Map<string, Array<{ nodeId: string; node: SlateNode; ownerNode?: SlateNode }>>();
+    const allByModule = new Map<string, Array<{ nodeId: string; node: SlateNode; ownerNode?: SlateNode }>>();
+    const affectedModules = new Set<string>();
 
     for (const [nodeId, node] of Array.from(nodes.entries()).sort(([a], [b]) => a.localeCompare(b))) {
         const lang = (node.language ?? config.language ?? DEFAULT_NODE_LANGUAGE).toLowerCase();
@@ -241,16 +310,27 @@ export async function exportContractTests(options: ContractTestExportOptions): P
         if (node.kind === 'class' || node.kind === 'prelude' || node.kind === 'epilogue' || node.kind === 'type') continue;
         if (!Array.isArray(node.cases) || node.cases.length === 0) continue;
 
-        const moduleName = pythonModuleNameForNode(nodeId, node, nodes);
-        if (!matchesSelection(nodeId, moduleName, nodeIdFilters, moduleFilters)) continue;
-
+        const moduleName = pythonModuleNameForNode(nodeId, node, nodes, config);
         const ownerNode = node.classOwner ? nodes.get(node.classOwner) : undefined;
-        const list = byModule.get(moduleName) ?? [];
+        const list = allByModule.get(moduleName) ?? [];
         list.push({ nodeId, node, ownerNode });
-        byModule.set(moduleName, list);
+        allByModule.set(moduleName, list);
+
+        if (matchesSelection(nodeId, moduleName, nodeIdFilters, moduleFilters)) {
+            affectedModules.add(moduleName);
+        }
+    }
+
+    const byModule = new Map<string, Array<{ nodeId: string; node: SlateNode; ownerNode?: SlateNode }>>();
+    for (const moduleName of Array.from(affectedModules).sort()) {
+        const entries = allByModule.get(moduleName);
+        if (entries && entries.length > 0) {
+            byModule.set(moduleName, entries);
+        }
     }
 
     const plannedFiles = new Map<string, string>();
+    const seenCaseKeys = new Map<string, string>();
     let totalNodes = 0;
 
     for (const [moduleName, entries] of Array.from(byModule.entries()).sort(([a], [b]) => a.localeCompare(b))) {
@@ -283,12 +363,22 @@ export async function exportContractTests(options: ContractTestExportOptions): P
 
         if (testBlocks.length === 0) continue;
         const symbolsSorted = Array.from(importedSymbols).sort();
-        const fileName = `test_${moduleSlug(moduleName)}_contract.py`;
+        const fileName = testRelPathForModule(moduleName, 'contract');
         const normRel = normalizeCompileOutputPath(fileName);
         if (!normRel) {
             diagnostics.push({ severity: 'error', message: `Refusing unsafe test filename "${fileName}".` });
             continue;
         }
+        const cKey = caseCollisionKey(normRel);
+        const prior = seenCaseKeys.get(cKey);
+        if (prior) {
+            diagnostics.push({
+                severity: 'error',
+                message: `Refusing colliding contract test destination "${normRel}" (conflicts with "${prior}").`,
+            });
+            continue;
+        }
+        seenCaseKeys.set(cKey, normRel);
         const contentLines = [
             '# Generated by Slate — do not edit by hand.',
             `# Contract-only tests exported deterministically from slate/nodes (${moduleName}).`,
@@ -340,6 +430,7 @@ export async function exportContractTests(options: ContractTestExportOptions): P
                 skippedUnchangedFiles.push(relFile);
                 continue;
             }
+            await fs.mkdir(path.dirname(absOut), { recursive: true });
             await fs.writeFile(absOut, nextContent, 'utf8');
             writtenFiles.push(relFile);
         }
@@ -458,14 +549,14 @@ export async function forgeBlindTests(options: BlindTestForgeOptions): Promise<B
         const adapter = tryGetLanguageAdapter(lang);
         if (!adapter || lang !== 'python') continue;
         if (node.kind === 'class' || node.kind === 'prelude' || node.kind === 'epilogue' || node.kind === 'type') continue;
-        const moduleName = pythonModuleNameForNode(nodeId, node, nodes);
+        const moduleName = pythonModuleNameForNode(nodeId, node, nodes, config);
         if (!matchesSelection(nodeId, moduleName, nodeIdFilters, moduleFilters)) continue;
         const ownerNode = node.classOwner ? nodes.get(node.classOwner) : undefined;
         selected.push({ nodeId, node, moduleName, ownerNode });
     }
 
     const results: BlindTestNodeOutcome[] = [];
-    const byModule = new Map<string, { symbols: Set<string>; snippets: string[] }>();
+    const byModule = new Map<string, { symbols: Set<string>; blocksByNode: Map<string, string> }>();
 
     for (const item of selected) {
         const sigInfo = extractPythonSignatureInfo(item.node);
@@ -506,7 +597,7 @@ export async function forgeBlindTests(options: BlindTestForgeOptions): Promise<B
                 options.signal ?? new AbortController().signal,
                 () => {},
             );
-            const snippet = extractPythonCodeFromLlm(raw);
+            const snippet = namespaceBlindTestFunctions(extractPythonCodeFromLlm(raw), item.nodeId);
             const validation = validateBlindTestSnippet(snippet, targetSymbol);
             if (!validation.valid) {
                 results.push({
@@ -517,11 +608,11 @@ export async function forgeBlindTests(options: BlindTestForgeOptions): Promise<B
                 });
                 continue;
             }
-            const bucket = byModule.get(item.moduleName) ?? { symbols: new Set<string>(), snippets: [] };
+            const bucket = byModule.get(item.moduleName) ?? { symbols: new Set<string>(), blocksByNode: new Map<string, string>() };
             if (PY_IDENT_RE.test(targetSymbol)) {
                 bucket.symbols.add(targetSymbol);
             }
-            bucket.snippets.push(`# slate-blind: ${item.nodeId}\n${snippet}`);
+            bucket.blocksByNode.set(item.nodeId, `# slate-blind: ${item.nodeId}\n${snippet}`);
             byModule.set(item.moduleName, bucket);
             results.push({
                 nodeId: item.nodeId,
@@ -540,37 +631,74 @@ export async function forgeBlindTests(options: BlindTestForgeOptions): Promise<B
     }
 
     const plannedFiles = new Map<string, string>();
+    const seenCaseKeys = new Map<string, string>();
     for (const [moduleName, bucket] of Array.from(byModule.entries()).sort(([a], [b]) => a.localeCompare(b))) {
-        const fileName = `test_${moduleSlug(moduleName)}_blind.py`;
+        const fileName = testRelPathForModule(moduleName, 'blind');
         const normRel = normalizeCompileOutputPath(fileName);
         if (!normRel) {
             diagnostics.push({ severity: 'error', message: `Refusing unsafe test filename "${fileName}".` });
             continue;
         }
-        const symbolsSorted = Array.from(bucket.symbols).sort();
+        const cKey = caseCollisionKey(normRel);
+        const prior = seenCaseKeys.get(cKey);
+        if (prior) {
+            diagnostics.push({
+                severity: 'error',
+                message: `Refusing colliding blind test destination "${normRel}" (conflicts with "${prior}").`,
+            });
+            continue;
+        }
+        seenCaseKeys.set(cKey, normRel);
+
+        const absOut = path.resolve(resolvedOut, normRel);
+        await assertPathInsideRealDir(realOut, absOut, false);
+        const existing = await fs.readFile(absOut, 'utf8').catch(() => undefined);
+        if (existing !== undefined && !isSlateGeneratedContent(existing)) {
+            diagnostics.push({
+                severity: 'error',
+                message: `Refusing to overwrite existing non-generated test file "${normRel}" (missing Slate generated header).`,
+            });
+            continue;
+        }
+
+        const mergedSymbols = new Set<string>(bucket.symbols);
+        const mergedBlocks = new Map<string, string>();
+        if (existing !== undefined) {
+            const parsedExisting = parseExistingBlindBlocks(existing);
+            for (const sym of parsedExisting.symbols) mergedSymbols.add(sym);
+            for (const [prevNodeId, prevBlock] of parsedExisting.blocks.entries()) {
+                mergedBlocks.set(prevNodeId, prevBlock);
+            }
+        }
+        for (const [newNodeId, newBlock] of bucket.blocksByNode.entries()) {
+            mergedBlocks.set(newNodeId, newBlock);
+        }
+
+        const symbolsSorted = Array.from(mergedSymbols).sort();
+        const orderedBlocks = Array.from(mergedBlocks.entries())
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([, block]) => block);
         const contentLines = [
             '# Generated by Slate — do not edit by hand.',
             `# Blind contract tests forged from stub specifications only (${moduleName}).`,
             'import pytest',
             ...(symbolsSorted.length > 0 ? [`from ${moduleName} import ${symbolsSorted.join(', ')}`] : []),
             '',
-            ...bucket.snippets.flatMap(s => [s, '']),
+            ...orderedBlocks.flatMap(s => [s, '']),
         ];
-        plannedFiles.set(normRel, `${contentLines.join('\n').trimEnd()}\n`);
+        const fullContent = `${contentLines.join('\n').trimEnd()}\n`;
+        const duplicateNames = findDuplicateTopLevelDefs(fullContent);
+        if (duplicateNames.length > 0) {
+            diagnostics.push({
+                severity: 'error',
+                message: `Duplicate top-level definition(s) [${duplicateNames.join(', ')}] in blind test file "${normRel}".`,
+            });
+            continue;
+        }
+        plannedFiles.set(normRel, fullContent);
     }
 
     const generatedPaths = Array.from(plannedFiles.keys()).sort();
-    for (const relFile of generatedPaths) {
-        const absOut = path.resolve(resolvedOut, relFile);
-        await assertPathInsideRealDir(realOut, absOut, false);
-        const existing = await fs.readFile(absOut, 'utf8').catch(() => undefined);
-        if (existing !== undefined && !isSlateGeneratedContent(existing)) {
-            diagnostics.push({
-                severity: 'error',
-                message: `Refusing to overwrite existing non-generated test file "${relFile}" (missing Slate generated header).`,
-            });
-        }
-    }
 
     const writtenFiles: string[] = [];
     const skippedUnchangedFiles: string[] = [];
@@ -590,6 +718,7 @@ export async function forgeBlindTests(options: BlindTestForgeOptions): Promise<B
                 skippedUnchangedFiles.push(relFile);
                 continue;
             }
+            await fs.mkdir(path.dirname(absOut), { recursive: true });
             await fs.writeFile(absOut, nextContent, 'utf8');
             writtenFiles.push(relFile);
         }

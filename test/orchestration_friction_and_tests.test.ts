@@ -465,4 +465,109 @@ describe('Orchestration friction fixes (#90), headless ergonomics (#91), and con
             await blindSrv.close();
         }
     });
+
+    it('Greptile regressions: root module naming, scoped compile by nodeId, collision-free test paths, sibling preservation, duplicate blind test namespacing, and class frame header clearance', async () => {
+        // 1. Root-level node uses projectModuleName(config.name) = "friction_proj" in both scoped compile & contract test export
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'nodes', 'inc.json'),
+            JSON.stringify({
+                slate: 3, name: 'inc', intent: 'Increment', contract: 'x + 1',
+                cases: [{ inputs: { x: 1 }, expected: 2 }],
+                code: ['def inc(x: int) -> int:', '    return x + 1'],
+            }, null, 2),
+            'utf8',
+        );
+        const scopedRoot = JSON.parse((await server.callTool('slate_compile', { nodeIds: ['inc'] })).content[0].text);
+        expect(scopedRoot.ok).toBe(true);
+        expect(scopedRoot.writtenFiles).toContain('friction_proj.py');
+
+        const rootExport = await exportContractTests({ workspaceRoot: tmpDir, nodeIds: ['inc'], outDir: 'tests' });
+        expect(rootExport.ok).toBe(true);
+        expect(rootExport.writtenFiles).toEqual(['test_friction_proj_contract.py']);
+        const rootTestText = await fs.readFile(path.join(tmpDir, 'tests', 'test_friction_proj_contract.py'), 'utf8');
+        expect(rootTestText).toContain('from friction_proj import inc');
+
+        // 2. Distinct modules mesh.build vs mesh_build write distinct test files without colliding
+        await server.callTool('slate_define_stub', {
+            stubs: [
+                { module: 'mesh/build', name: 'fn_a', signature: 'def fn_a(x: int) -> int', intent: 'A', cases: [{ inputs: { x: 1 }, expected: 1 }] },
+                { module: 'mesh_build', name: 'fn_b', signature: 'def fn_b(x: int) -> int', intent: 'B', cases: [{ inputs: { x: 2 }, expected: 2 }] },
+            ],
+        });
+        const distExport = await exportContractTests({ workspaceRoot: tmpDir, modules: ['mesh/build', 'mesh_build'], outDir: 'tests' });
+        expect(distExport.ok).toBe(true);
+        expect(distExport.writtenFiles).toEqual(['mesh/test_build_contract.py', 'test_mesh_build_contract.py']);
+
+        // 3. Scoped exportContractTests by single nodeId rebuilds complete affected module (preserves sibling round)
+        await server.callTool('slate_define_stub', {
+            stubs: [
+                { module: 'math_ops', name: 'clamp', signature: 'def clamp(x: int) -> int', intent: 'Clamp', cases: [{ inputs: { x: 1 }, expected: 1 }] },
+                { module: 'math_ops', name: 'round_val', signature: 'def round_val(x: int) -> int', intent: 'Round', cases: [{ inputs: { x: 2 }, expected: 2 }] },
+            ],
+        });
+        await exportContractTests({ workspaceRoot: tmpDir, modules: ['math_ops'], outDir: 'tests' });
+        const singleNodeExport = await exportContractTests({ workspaceRoot: tmpDir, nodeIds: ['math_ops/clamp'], outDir: 'tests' });
+        expect(singleNodeExport.ok).toBe(true);
+        const mathContract = await fs.readFile(path.join(tmpDir, 'tests', 'test_math_ops_contract.py'), 'utf8');
+        expect(mathContract).toContain('test_structured_cases_clamp');
+        expect(mathContract).toContain('test_structured_cases_round_val');
+
+        // 4. Blind test-forge namespaces duplicate test names across sibling nodes and preserves prior blocks on partial regeneration
+        const dupeSrv = await startFakeJsonServer(() => ({
+            payload: {
+                choices: [{
+                    finish_reason: 'stop',
+                    message: { content: 'def test_invalid_input():\n    assert True\n' },
+                }],
+            },
+        }));
+        try {
+            const blindBoth = await forgeBlindTests({
+                workspaceRoot: tmpDir,
+                modules: ['math_ops'],
+                outDir: 'tests',
+                isTrusted: true,
+                llmOverride: { provider: 'openai-compatible', endpoint: dupeSrv.url, model: 'm' },
+            });
+            expect(blindBoth.ok).toBe(true);
+            const blindText = await fs.readFile(path.join(tmpDir, 'tests', 'test_math_ops_blind.py'), 'utf8');
+            expect(blindText).toContain('def test_clamp_invalid_input():');
+            expect(blindText).toContain('def test_round_val_invalid_input():');
+
+            // Regenerating only clamp preserves round_val block
+            const blindOne = await forgeBlindTests({
+                workspaceRoot: tmpDir,
+                nodeIds: ['math_ops/clamp'],
+                outDir: 'tests',
+                isTrusted: true,
+                llmOverride: { provider: 'openai-compatible', endpoint: dupeSrv.url, model: 'm' },
+            });
+            expect(blindOne.ok).toBe(true);
+            const blindAfterOne = await fs.readFile(path.join(tmpDir, 'tests', 'test_math_ops_blind.py'), 'utf8');
+            expect(blindAfterOne).toContain('def test_clamp_invalid_input():');
+            expect(blindAfterOne).toContain('def test_round_val_invalid_input():');
+        } finally {
+            await dupeSrv.close();
+        }
+
+        // 5. Class frame auto-layout clears dynamic header (84 + decorators + fields + intent) and uses 148px row pitch
+        await server.callTool('slate_define_class', {
+            name: 'models/Grid',
+            signature: 'class Grid',
+            intent: '2D structured grid',
+            decorators: ['@dataclass'],
+            fields: ['nx: int', 'ny: int'],
+        });
+        await server.callTool('slate_define_stub', {
+            stubs: [
+                { name: 'models/Grid/m1', signature: 'def m1(self) -> int', intent: 'M1', classOwner: 'models/Grid' },
+                { name: 'models/Grid/m2', signature: 'def m2(self) -> int', intent: 'M2', classOwner: 'models/Grid' },
+            ],
+        });
+        await server.callTool('slate_auto_layout', {});
+        const layout = JSON.parse(await fs.readFile(path.join(tmpDir, 'slate', 'layout.json'), 'utf8'));
+        // Expected header: 84 + 22 (decorator) + (2*20 + 22) (fields) + 26 (intent) = 194
+        expect(layout.positions['models/Grid/m1'].y).toBe(194);
+        expect(layout.positions['models/Grid/m2'].y - layout.positions['models/Grid/m1'].y).toBe(148);
+    });
 });
