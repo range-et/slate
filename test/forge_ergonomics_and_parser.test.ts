@@ -700,6 +700,8 @@ describe('Issues #64/#65/#66: batch forge orchestration, budgets, and guardrails
             '@input("prompt")',
             '@breakpoint()',
             '@builtins.eval("1")',
+            '@pandas.eval("1+1")',
+            '@io.open("/tmp/pwn", "w")',
             '@foo.__subclasses__()',
             '@pkg.obj.__globals__',
         ];
@@ -718,6 +720,7 @@ describe('Issues #64/#65/#66: batch forge orchestration, budgets, and guardrails
             '@property',
             '@functools.lru_cache(maxsize=16)',
             '@dataclass(frozen=True)',
+            '@torch.compile(mode="reduce-overhead")',
         ];
         for (const dec of safe) {
             const node = makeStubNode('ok_dec', 'def ok_dec(x: int) -> int', 'Test', undefined, {

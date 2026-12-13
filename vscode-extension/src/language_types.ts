@@ -664,20 +664,34 @@ export const FORBIDDEN_DECORATOR_IDENTIFIERS: ReadonlySet<string> = new Set([
 ]);
 
 const DUNDER_SEGMENT_RE = /^__.*__$/;
+/** Execution, reflection, and I/O identifiers blocked even when reached via a non-root attribute (e.g. `@pandas.eval`, `@io.open`, `@obj.require`). */
+const FORBIDDEN_DECORATOR_ATTR_SEGMENTS: ReadonlySet<string> = new Set([
+    'eval', 'exec', 'execfile', '__import__', 'open',
+    'getattr', 'setattr', 'delattr', 'globals', 'locals', 'vars', 'input', 'breakpoint',
+    'Function', 'AsyncFunction', 'GeneratorFunction',
+    'fetch', 'XMLHttpRequest', 'WebSocket',
+    'setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask',
+    'require',
+]);
 
 /**
- * Returns the first forbidden builtin/runtime root identifier or dunder (`__*__`) segment in a
+ * Returns the first forbidden builtin/runtime identifier or dunder (`__*__`) segment in a
  * dotted decorator callee path, or `null` when all segments are safe (#68).
- * Only checks `FORBIDDEN_DECORATOR_IDENTIFIERS` on the root segment so legitimate framework
- * attributes like `@torch.compile(mode='reduce-overhead')` remain allowed while `@compile(...)`,
- * `@builtins.compile(...)`, and any `__*__` dunder segment anywhere in the path are rejected.
+ * Blocks all `FORBIDDEN_DECORATOR_IDENTIFIERS` on the root segment, blocks execution/IO/reflection
+ * identifiers (`FORBIDDEN_DECORATOR_ATTR_SEGMENTS`, e.g. `@pandas.eval`, `@io.open`, `@obj.require`)
+ * and any `__*__` dunder segment anywhere in the path, while allowing benign framework attributes
+ * such as `@torch.compile(...)` or `@Framework.compile()`.
  */
 export function findForbiddenDecoratorSegment(parts: readonly string[]): string | null {
     if (parts.length > 0 && FORBIDDEN_DECORATOR_IDENTIFIERS.has(parts[0])) {
         return parts[0];
     }
-    for (const part of parts) {
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
         if (DUNDER_SEGMENT_RE.test(part)) {
+            return part;
+        }
+        if (i > 0 && FORBIDDEN_DECORATOR_ATTR_SEGMENTS.has(part)) {
             return part;
         }
     }
