@@ -1,3 +1,8 @@
+---
+name: monad-system
+description: "Use when building or styling interfaces, themes, or design artifacts with the Monad System. Covers the four tiers (Strata, Monad, Atomos, Threshold), token rules from colors.json, NASA-style typography, and signal colors."
+---
+
 # Monad System — AI Design Skill
 
 ## What This Is
