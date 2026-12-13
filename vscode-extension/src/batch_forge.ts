@@ -208,10 +208,27 @@ interface WaveForgeContext {
     waveStartNodes: ReadonlyMap<string, SlateNode>;
     waveWrittenText: Map<string, string>;
     withWriteLock: <T>(fn: () => Promise<T>) => Promise<T>;
+    withVerifySlot: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
-function createWaveContext(nodesById: ReadonlyMap<string, SlateNode>): WaveForgeContext {
+function createWaveContext(nodesById: ReadonlyMap<string, SlateNode>, maxVerifyConcurrency: number): WaveForgeContext {
     let lockChain: Promise<void> = Promise.resolve();
+    const limit = Math.max(1, maxVerifyConcurrency);
+    let activeVerifies = 0;
+    const verifyWaiters: Array<() => void> = [];
+    const acquireVerify = async (): Promise<void> => {
+        if (activeVerifies < limit) {
+            activeVerifies += 1;
+            return;
+        }
+        await new Promise<void>(resolve => { verifyWaiters.push(resolve); });
+        activeVerifies += 1;
+    };
+    const releaseVerify = (): void => {
+        activeVerifies = Math.max(0, activeVerifies - 1);
+        const next = verifyWaiters.shift();
+        if (next) next();
+    };
     return {
         waveStartNodes: new Map<string, SlateNode>(nodesById),
         waveWrittenText: new Map<string, string>(),
@@ -219,6 +236,14 @@ function createWaveContext(nodesById: ReadonlyMap<string, SlateNode>): WaveForge
             const run = lockChain.then(fn, fn);
             lockChain = run.then(() => undefined, () => undefined);
             return run;
+        },
+        withVerifySlot: async <T>(fn: () => Promise<T>): Promise<T> => {
+            await acquireVerify();
+            try {
+                return await fn();
+            } finally {
+                releaseVerify();
+            }
         },
     };
 }
@@ -911,7 +936,7 @@ async function forgeSingleTarget(
                     : (candidate.check ? codeLines(candidate.check) : target.node.check),
                 ...(candidateExtra !== target.node.extra ? { extra: candidateExtra } : {}),
             };
-            verification = await runNodeVerification({
+            verification = await waveContext.withVerifySlot(() => runNodeVerification({
                 workspaceRoot: options.workspaceRoot,
                 node: candidateNode,
                 nodeId: target.nodeId,
@@ -923,7 +948,7 @@ async function forgeSingleTarget(
                 executeCommand: options.executeCommand,
                 signal: options.signal,
                 ...(candidateCount > 1 ? { isolationKey: `cand_${id}_${attempt}` } : {}),
-            });
+            }));
 
             if (verification.state === 'failed' || verification.state === 'mutant_survived') {
                 const failureSummary = summarizeVerificationFailure(verification);
@@ -1043,6 +1068,8 @@ async function forgeSingleTarget(
                     intent: target.node.intent,
                     contract: target.node.contract,
                     body: sample?.normalizedImpl,
+                    cases: target.node.cases?.length ? JSON.stringify(target.node.cases) : '[]',
+                    check: (hasPreAuthoredCheck ? target.node.check?.join('\n') : sample?.check) ?? '',
                     caseResults: compactFailureReason(lastReason, 400),
                 }, options.signal);
                 if (verdict) {
@@ -1103,6 +1130,8 @@ async function forgeSingleTarget(
                 intent: target.node.intent,
                 contract: target.node.contract,
                 body: normalizedImpl,
+                cases: target.node.cases?.length ? JSON.stringify(target.node.cases) : '[]',
+                check: (hasPreAuthoredCheck ? target.node.check?.join('\n') : candidate.check) ?? '',
                 caseResults: verification ? `${verification.state} (${verification.testsPassed ?? 0}/${verification.testsTotal ?? 0})` : 'not verified',
             }, options.signal);
             if (verdict) {
@@ -1380,6 +1409,8 @@ async function forgeSingleTarget(
             await options.onNodeForged?.(target.nodeId);
         }
 
+        const finalVerdict = reviewVerdict ?? lastReviewVerdict;
+        const finalCasesFlagged = Boolean(reviewVerdict?.casesFlagged || lastReviewVerdict?.casesFlagged);
         return {
             nodeId: target.nodeId,
             status: 'forged',
@@ -1394,9 +1425,9 @@ async function forgeSingleTarget(
             model: lastModel,
             ...(mergeState ? { mergeState } : {}),
             ...(lastScorecard ? { scorecard: lastScorecard } : {}),
-            ...(reviewVerdict ? { reviewVerdict } : {}),
+            ...(finalVerdict ? { reviewVerdict: finalVerdict } : {}),
             ...(tieBreak ? { tieBreak } : {}),
-            ...(reviewVerdict?.casesFlagged ? { casesFlagged: true } : {}),
+            ...(finalCasesFlagged ? { casesFlagged: true } : {}),
             ...(shouldWrite && shouldAutoMerge ? {} : {
                 proposedCode: normalizedImpl,
                 ...(!hasPreAuthoredCheck && candidate.check ? { proposedCheck: candidate.check } : {}),
@@ -1720,7 +1751,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
             runnableWave.push(item);
         }
 
-        const waveContext = createWaveContext(nodesById);
+        const waveContext = createWaveContext(nodesById, concurrency);
 
         let cursor = 0;
         const workerCount = Math.min(concurrency, runnableWave.length);
@@ -1752,8 +1783,9 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                 const res = resultById.get(item.target.nodeId);
                 if (!res || res.status !== 'forged') continue;
 
+                const resolvedAutoMerge = (options.autoMerge ?? config.forge?.policy?.autoMerge ?? true) !== false;
                 let nextText: string | null = null;
-                if (options.write !== false && (options.stagingDir ? options.autoMerge !== false : true)) {
+                if (options.write !== false && resolvedAutoMerge && res.written) {
                     try {
                         nextText = await fs.promises.readFile(item.target.fullPath, 'utf8');
                     } catch {

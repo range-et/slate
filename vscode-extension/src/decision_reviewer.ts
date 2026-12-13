@@ -54,6 +54,8 @@ export interface ReviewerState {
     intent: string;
     contract: string;
     body?: string;
+    cases?: string;
+    check?: string;
     caseResults?: string;
     candidates?: Array<{ id: string; body: string; metrics?: string }>;
 }
@@ -119,6 +121,8 @@ function boundState(state: ReviewerState): ReviewerState {
         intent: truncate(state.intent, 400),
         contract: truncate(state.contract, 400),
         ...(state.body !== undefined ? { body: truncate(state.body, MAX_STATE_TEXT_CHARS) } : {}),
+        ...(state.cases !== undefined ? { cases: truncate(state.cases, 600) } : {}),
+        ...(state.check !== undefined ? { check: truncate(state.check, 600) } : {}),
         ...(state.caseResults !== undefined ? { caseResults: truncate(state.caseResults, 600) } : {}),
         ...(state.candidates ? {
             candidates: state.candidates.slice(0, 8).map(c => ({
@@ -454,21 +458,27 @@ export function resolveDecisionReviewer(input: ResolveDecisionProviderInput): Re
 
     const providerKind: SlateForgeReviewerProvider = cfg.provider ?? 'jev';
     const endpoint = (cfg.endpoint?.trim() || defaultEndpointFor(providerKind));
-    validateLlmEndpointUrl(endpoint);
-
-    const projectLlm = {
-        provider: llmProviderFor(providerKind),
-        endpoint,
-        model: cfg.model ?? (providerKind === 'jev' ? 'jev-1' : 'qwen/qwen3-coder-next'),
-        ...(cfg.apiKeyEnv ? { apiKeyEnv: cfg.apiKeyEnv } : {}),
-    };
-    const resolved = resolveLlmConfig(projectLlm, undefined, input.env ?? process.env);
-    const access = evaluateProjectCredentialAccess({
-        projectLlm,
-        resolved,
-        isTrusted: input.isTrusted,
-        approvedPairings: input.approvedCredentialPairings,
-    });
+    let resolved: ReturnType<typeof resolveLlmConfig>;
+    let access: ReturnType<typeof evaluateProjectCredentialAccess>;
+    try {
+        validateLlmEndpointUrl(endpoint);
+        const projectLlm = {
+            provider: llmProviderFor(providerKind),
+            endpoint,
+            model: cfg.model ?? (providerKind === 'jev' ? 'jev-1' : 'qwen/qwen3-coder-next'),
+            ...(cfg.apiKeyEnv ? { apiKeyEnv: cfg.apiKeyEnv } : {}),
+        };
+        resolved = resolveLlmConfig(projectLlm, undefined, input.env ?? process.env);
+        access = evaluateProjectCredentialAccess({
+            projectLlm,
+            resolved,
+            isTrusted: input.isTrusted,
+            approvedPairings: input.approvedCredentialPairings,
+        });
+    } catch {
+        // Invalid or non-HTTPS reviewer endpoint disables the advisory reviewer rather than aborting forging.
+        return null;
+    }
     if (!access.allowRequest || (access.requiresApproval && !access.allowCredential)) {
         return null;
     }

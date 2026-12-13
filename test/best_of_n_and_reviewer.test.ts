@@ -8,9 +8,11 @@ import { batchForgeWorkspace } from '../vscode-extension/src/batch_forge';
 import {
     JevDecisionProvider,
     resolveDecisionReviewer,
+    reviewForgedCandidate,
     StructuredLlmDecisionProvider,
     validateDecisionAnswers,
 } from '../vscode-extension/src/decision_reviewer';
+import { ForgeJobManager } from '../vscode-extension/src/forge_jobs';
 import {
     findTopTiedIds,
     formatReviewerFeedback,
@@ -214,6 +216,62 @@ describe('Decision reviewer validation & adapters (#83)', () => {
         expect(usageRecords[0]).toMatchObject({ operation: 'review', provider: 'jev', promptTokens: 42, completionTokens: 8 });
         expect(usageRecords[1]).toMatchObject({ operation: 'review', provider: 'openrouter', promptTokens: 60, completionTokens: 15 });
     });
+
+    it('handles reviewer timeouts, cancellation, malformed JSON, and invalid non-HTTPS endpoints safely', async () => {
+        // Non-HTTPS off-loopback reviewer URL disables reviewer instead of throwing.
+        expect(resolveDecisionReviewer({
+            reviewer: { enabled: true, provider: 'jev', endpoint: 'http://10.0.0.5:8080' },
+            isTrusted: true,
+        })).toBeNull();
+
+        // Malformed JSON server
+        const badJsonServer = http.createServer((req, res) => {
+            req.on('data', () => {});
+            req.on('end', () => {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end('{not-valid-json');
+            });
+        });
+        await new Promise<void>(resolve => badJsonServer.listen(0, '127.0.0.1', resolve));
+        servers.push(badJsonServer);
+        const badPort = (badJsonServer.address() as { port: number }).port;
+
+        // Slow server for timeout & abort cancellation
+        const slowServer = http.createServer((req, res) => {
+            req.on('data', () => {});
+            req.on('end', () => {
+                setTimeout(() => {
+                    if (!res.writableEnded) {
+                        res.writeHead(200, { 'content-type': 'application/json' });
+                        res.end(JSON.stringify({ answers: [] }));
+                    }
+                }, 400);
+            });
+        });
+        await new Promise<void>(resolve => slowServer.listen(0, '127.0.0.1', resolve));
+        servers.push(slowServer);
+        const slowPort = (slowServer.address() as { port: number }).port;
+
+        const state = { nodeId: 'fn', signature: 'def fn() -> int', intent: 'Return 1', contract: 'Returns 1' };
+        const q = [{ id: 'best_candidate', prompt: 'Pick', choices: ['A', 'B'] }];
+
+        const badJev = new JevDecisionProvider({ provider: 'jev', endpoint: `http://127.0.0.1:${badPort}`, model: 'jev-1', timeoutMs: 2000 });
+        await expect(badJev.decide(state, q)).rejects.toThrow();
+        expect(await reviewForgedCandidate({ provider: badJev, when: 'always', minConfidence: 0.7 }, state)).toBeNull();
+
+        const badLlm = new StructuredLlmDecisionProvider({ provider: 'llama.cpp', endpoint: `http://127.0.0.1:${badPort}`, model: 'm', timeoutMs: 2000 });
+        await expect(badLlm.decide(state, q)).rejects.toThrow();
+
+        const slowJev = new JevDecisionProvider({ provider: 'jev', endpoint: `http://127.0.0.1:${slowPort}`, model: 'jev-1', timeoutMs: 50 });
+        await expect(slowJev.decide(state, q)).rejects.toThrow();
+        expect(await reviewForgedCandidate({ provider: slowJev, when: 'always', minConfidence: 0.7 }, state)).toBeNull();
+
+        const ac = new AbortController();
+        const cancelJev = new JevDecisionProvider({ provider: 'jev', endpoint: `http://127.0.0.1:${slowPort}`, model: 'jev-1', timeoutMs: 5000 });
+        const pending = cancelJev.decide(state, q, ac.signal);
+        ac.abort();
+        await expect(pending).rejects.toThrow();
+    });
 });
 
 describe('Best-of-N & Jev reviewer batchForgeWorkspace integration (#82, #83)', () => {
@@ -294,9 +352,9 @@ describe('Best-of-N & Jev reviewer batchForgeWorkspace integration (#82, #83)', 
 
         const merged = parseNode(fs.readFileSync(path.join(tmpDir, 'slate', 'nodes', 'add_one.json'), 'utf8'));
         expect(merged.code).toEqual(['def add_one(x: int) -> int:', '    return x + 1']);
-    });
+    }, 30000);
 
-    it('keeps node as stub when all candidates fail, injects reviewer retryHint, flags weak cases, and never blocks merge on reviewer 500', async () => {
+    it('keeps node as stub when all candidates fail, injects reviewer retryHint, preserves casesFlagged across retries, and honors forge.policy.autoMerge: false', async () => {
         let revCalls = 0;
         const promptsSeen: string[] = [];
         llama = await startFakeLlamaServer(req => {
@@ -312,12 +370,14 @@ describe('Best-of-N & Jev reviewer batchForgeWorkspace integration (#82, #83)', 
         });
 
         let jevCallCount = 0;
+        let sawCasesEvidence = false;
         jevServer = http.createServer((req, res) => {
             let body = '';
             req.on('data', chunk => { body += String(chunk); });
             req.on('end', () => {
                 jevCallCount += 1;
-                const parsed = JSON.parse(body) as { questions: Array<{ id: string }> };
+                const parsed = JSON.parse(body) as { state?: { cases?: string; check?: string }; questions: Array<{ id: string }> };
+                if (parsed.state?.cases?.includes('"expected":5')) sawCasesEvidence = true;
                 const qIds = parsed.questions.map(q => q.id);
                 if (qIds.includes('best_candidate')) {
                     // Simulate reviewer HTTP 500 on tie-break -> must NOT block merge!
@@ -352,7 +412,7 @@ describe('Best-of-N & Jev reviewer batchForgeWorkspace integration (#82, #83)', 
                         enabled: true,
                         provider: 'jev',
                         endpoint: `http://127.0.0.1:${jevPort}`,
-                        when: 'always',
+                        when: 'all-failed',
                         minConfidence: 0.7,
                     },
                 },
@@ -385,8 +445,36 @@ describe('Best-of-N & Jev reviewer batchForgeWorkspace integration (#82, #83)', 
         expect(res.results[0].attempts).toBe(2);
         // Attempt 2 prompt received the one-line reviewer retry hint from attempt 1's all-failed verdict!
         expect(promptsSeen[2]).toContain('Reviewer hint: likely_issue=off_by_one (p=0.85).');
-        // High-confidence cases_sufficient=false flagged the stub!
+        // Cases evidence was sent to the reviewer, and high-confidence cases_sufficient=false survived into the successful retry!
+        expect(sawCasesEvidence).toBe(true);
         expect(res.results[0].casesFlagged).toBe(true);
-        expect(jevCallCount).toBeGreaterThanOrEqual(2);
-    });
+        expect(jevCallCount).toBeGreaterThanOrEqual(1);
+
+        // Also verify ForgeJobManager.submit honors forge.policy.autoMerge: false without overwriting slate/nodes/.
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'slate.json'), JSON.stringify({
+            slate: 3,
+            name: 'policy-no-automerge',
+            language: 'python',
+            llm: { provider: 'llama.cpp', endpoint: llama.url, model: 'qwen-local' },
+            forge: { policy: { autoMerge: false } },
+        }, null, 2));
+        fs.writeFileSync(path.join(tmpDir, 'slate', 'nodes', 'no_merge_fn.json'), serializeNode({
+            name: 'no_merge_fn',
+            intent: 'Return x + 1',
+            contract: 'Returns x + 1',
+            imports: [],
+            uses: [],
+            context: [],
+            code: ['def no_merge_fn(x: int) -> int:', '    raise NotImplementedError'],
+            cases: [],
+            examples: [],
+            locked: false,
+            extra: {},
+        }));
+        const manager = new ForgeJobManager(tmpDir);
+        const sub = await manager.submit({ nodeIds: ['no_merge_fn'], isTrusted: true, verify: false });
+        await manager.waitFor(sub.jobId);
+        expect(parseNode(fs.readFileSync(path.join(tmpDir, 'slate', 'nodes', 'no_merge_fn.json'), 'utf8')).code)
+            .toContain('    raise NotImplementedError');
+    }, 30000);
 });

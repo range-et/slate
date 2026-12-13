@@ -395,7 +395,7 @@ export class ForgeJobManager {
         for (const id of targetIds) {
             nodes[id] = { nodeId: id, state: 'queued', attempts: 0 };
         }
-        const autoMerge = options.autoMerge !== false;
+        const autoMerge = options.autoMerge ?? config.forge?.policy?.autoMerge ?? true;
         const manifest: ForgeJobManifest = {
             jobId,
             status: computeJobStatus(targetIds.map(() => 'queued')),
