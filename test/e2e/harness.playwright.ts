@@ -173,11 +173,14 @@ test('fallback-placed Compose nodes keep clearance so lower rows never cover con
         }
     }
 
-    const handle = await page.locator('.react-flow__node[data-id="scoring/normalize_score"] [data-handleid="ctx-out"]').boundingBox();
-    if (!handle) throw new Error('context handle did not render');
-    const topmost = await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest('.react-flow__node')?.getAttribute('data-id'),
-        [handle.x + handle.width / 2, handle.y + handle.height / 2]);
-    expect(topmost).toBe('scoring/normalize_score');
+    await expect.poll(async () => page.evaluate(() => {
+        const handle = document.querySelector<HTMLElement>('.react-flow__node[data-id="scoring/normalize_score"] [data-handleid="ctx-out"]');
+        if (!handle) return null;
+        const rect = handle.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+            ?.closest('.react-flow__node')?.getAttribute('data-id') ?? null;
+    })).toBe('scoring/normalize_score');
 });
 
 test('inline intent edits, wires, edge menu, and the context picker all post typed context actions', async ({ page }) => {
