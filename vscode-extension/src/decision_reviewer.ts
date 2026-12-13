@@ -6,6 +6,7 @@
  * reuses endpoint safety / workspace trust / credential pairing guards, records usage in
  * the per-project ledger (`operation: 'review'`), and never blocks a merge on failure/timeout.
  */
+import { z } from 'zod';
 import {
     formatReviewerFeedback,
     shouldFlagWeakCases,
@@ -135,30 +136,80 @@ function boundState(state: ReviewerState): ReviewerState {
     };
 }
 
+const ProbabilitySchema = z.number().refine(n => Number.isFinite(n) && n >= 0 && n <= 1, {
+    message: 'must be a finite number in [0, 1]',
+});
+
+export const RawDecisionAnswerSchema = z.object({
+    questionId: z.string().optional(),
+    id: z.string().optional(),
+    answer: z.union([z.string(), z.boolean()]),
+    probability: ProbabilitySchema,
+});
+
+export const RawDecisionAnswersArraySchema = z.array(RawDecisionAnswerSchema);
+
+const DecisionUsageSchema = z.object({
+    input_tokens: z.number().finite().nonnegative().optional(),
+    output_tokens: z.number().finite().nonnegative().optional(),
+    prompt_tokens: z.number().finite().nonnegative().optional(),
+    completion_tokens: z.number().finite().nonnegative().optional(),
+    cost: z.number().finite().nonnegative().optional(),
+});
+
+const OpenRouterDecisionEntrySchema = z.object({
+    type: z.string().optional(),
+    probability: z.number().optional(),
+    choice: z.string().optional(),
+    answer: z.string().optional(),
+    probabilities: z.record(z.string(), z.number()).optional(),
+    confidence: z.number().optional(),
+});
+
+export const JevApiResponseSchema = z.union([
+    RawDecisionAnswersArraySchema,
+    z.object({
+        answers: z.union([
+            RawDecisionAnswersArraySchema,
+            z.record(z.string(), OpenRouterDecisionEntrySchema),
+        ]),
+        usage: DecisionUsageSchema.optional(),
+    }),
+]);
+
+export const StructuredLlmChoiceResponseSchema = z.object({
+    choices: z.array(z.object({
+        message: z.object({
+            content: z.string().min(1),
+        }),
+    })).min(1),
+    usage: DecisionUsageSchema.optional(),
+});
+
+export const StructuredLlmInnerAnswersSchema = z.object({
+    answers: RawDecisionAnswersArraySchema,
+});
+
 /**
- * Strictly validates raw provider answers against the declared choices and `[0, 1]` probability bounds.
+ * Strictly validates raw provider answers with Zod + declared choices and `[0, 1]` probability bounds.
  * Throws if any expected question is missing, an answer is outside `choices`, or probability is out of range.
  */
 export function validateDecisionAnswers(
     questions: readonly DecisionQuestion[],
     rawAnswers: unknown,
 ): DecisionAnswer[] {
-    if (!Array.isArray(rawAnswers)) {
-        throw new Error('Decision reviewer returned non-array answers.');
+    const parsedResult = RawDecisionAnswersArraySchema.safeParse(rawAnswers);
+    if (!parsedResult.success) {
+        const issue = parsedResult.error.issues[0];
+        throw new Error(`Decision reviewer response failed schema validation: ${issue?.message ?? parsedResult.error.message}`);
     }
     const byId = new Map<string, DecisionQuestion>();
     for (const q of questions) byId.set(q.id, q);
 
     const validated: DecisionAnswer[] = [];
     const seen = new Set<string>();
-    for (const entry of rawAnswers) {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-            throw new Error('Decision reviewer answer entry must be an object.');
-        }
-        const rec = entry as Record<string, unknown>;
-        const qId = typeof rec.questionId === 'string'
-            ? rec.questionId
-            : (typeof rec.id === 'string' ? rec.id : '');
+    for (const rec of parsedResult.data) {
+        const qId = rec.questionId ?? rec.id ?? '';
         const question = byId.get(qId);
         if (!question) {
             throw new Error(`Decision reviewer returned unknown questionId "${qId}".`);
@@ -166,18 +217,12 @@ export function validateDecisionAnswers(
         if (seen.has(qId)) {
             throw new Error(`Decision reviewer returned duplicate answer for "${qId}".`);
         }
-        const answer = typeof rec.answer === 'boolean'
-            ? String(rec.answer)
-            : (typeof rec.answer === 'string' ? rec.answer.trim() : '');
+        const answer = typeof rec.answer === 'boolean' ? String(rec.answer) : rec.answer.trim();
         if (!question.choices.includes(answer)) {
             throw new Error(`Decision reviewer answer "${answer}" for "${qId}" is outside declared choices [${question.choices.join(', ')}].`);
         }
-        const prob = rec.probability;
-        if (typeof prob !== 'number' || !Number.isFinite(prob) || prob < 0 || prob > 1) {
-            throw new Error(`Decision reviewer probability "${String(prob)}" for "${qId}" must be a finite number in [0, 1].`);
-        }
         seen.add(qId);
-        validated.push({ questionId: qId, answer, probability: prob });
+        validated.push({ questionId: qId, answer, probability: rec.probability });
     }
     for (const q of questions) {
         if (!seen.has(q.id)) {
@@ -398,28 +443,23 @@ export class JevDecisionProvider implements DecisionProvider {
             if (status < 200 || status >= 300) {
                 throw new Error(`Jev decision API HTTP ${status}`);
             }
-            const parsed = JSON.parse(text) as Record<string, unknown>;
-            if (parsed.usage && typeof parsed.usage === 'object') {
-                const u = parsed.usage as Record<string, unknown>;
-                const promptTokens = typeof u.input_tokens === 'number'
-                    ? u.input_tokens
-                    : (typeof u.prompt_tokens === 'number' ? u.prompt_tokens : undefined);
-                const completionTokens = typeof u.output_tokens === 'number'
-                    ? u.output_tokens
-                    : (typeof u.completion_tokens === 'number' ? u.completion_tokens : undefined);
-                reported = {
-                    ...(promptTokens !== undefined ? { promptTokens } : {}),
-                    ...(completionTokens !== undefined ? { completionTokens } : {}),
-                    ...(typeof u.cost === 'number' ? { cost: u.cost } : {}),
-                };
-            }
+            const parsed = JevApiResponseSchema.parse(JSON.parse(text));
             let rawAnswers: unknown;
             if (Array.isArray(parsed)) {
                 rawAnswers = parsed;
-            } else if (Array.isArray(parsed.answers)) {
-                rawAnswers = parsed.answers;
-            } else if (parsed.answers && typeof parsed.answers === 'object') {
-                rawAnswers = normalizeOpenRouterDecisionsAnswers(questions, parsed.answers as Record<string, unknown>);
+            } else {
+                if (parsed.usage) {
+                    const promptTokens = parsed.usage.input_tokens ?? parsed.usage.prompt_tokens;
+                    const completionTokens = parsed.usage.output_tokens ?? parsed.usage.completion_tokens;
+                    reported = {
+                        ...(promptTokens !== undefined ? { promptTokens } : {}),
+                        ...(completionTokens !== undefined ? { completionTokens } : {}),
+                        ...(parsed.usage.cost !== undefined ? { cost: parsed.usage.cost } : {}),
+                    };
+                }
+                rawAnswers = Array.isArray(parsed.answers)
+                    ? parsed.answers
+                    : normalizeOpenRouterDecisionsAnswers(questions, parsed.answers);
             }
             const validated = validateDecisionAnswers(questions, rawAnswers);
             succeeded = true;
@@ -516,21 +556,19 @@ export class StructuredLlmDecisionProvider implements DecisionProvider {
             if (status < 200 || status >= 300) {
                 throw new Error(`Decision reviewer LLM HTTP ${status}`);
             }
-            const parsed = JSON.parse(text) as Record<string, unknown>;
-            if (parsed.usage && typeof parsed.usage === 'object') {
-                const u = parsed.usage as Record<string, unknown>;
+            const parsed = StructuredLlmChoiceResponseSchema.parse(JSON.parse(text));
+            if (parsed.usage) {
                 reported = {
-                    ...(typeof u.prompt_tokens === 'number' ? { promptTokens: u.prompt_tokens } : {}),
-                    ...(typeof u.completion_tokens === 'number' ? { completionTokens: u.completion_tokens } : {}),
-                    ...(typeof u.cost === 'number' ? { cost: u.cost } : {}),
+                    ...(parsed.usage.prompt_tokens !== undefined ? { promptTokens: parsed.usage.prompt_tokens } : {}),
+                    ...(parsed.usage.completion_tokens !== undefined ? { completionTokens: parsed.usage.completion_tokens } : {}),
+                    ...(parsed.usage.cost !== undefined ? { cost: parsed.usage.cost } : {}),
                 };
             }
-            const choices = parsed.choices as Array<{ message?: { content?: string } }> | undefined;
-            const content = choices?.[0]?.message?.content;
-            if (typeof content !== 'string' || !content.trim()) {
+            const content = parsed.choices[0].message.content.trim();
+            if (!content) {
                 throw new Error('Decision reviewer LLM returned empty content.');
             }
-            const inner = JSON.parse(content.trim()) as Record<string, unknown>;
+            const inner = StructuredLlmInnerAnswersSchema.parse(JSON.parse(content));
             const validated = validateDecisionAnswers(questions, inner.answers);
             succeeded = true;
             return validated;

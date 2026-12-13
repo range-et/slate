@@ -153,6 +153,7 @@
   "dependencies": {
     "@lezer/common": "^1.5.2",
     "@lezer/python": "^1.1.19",
-    "slate": "file:.."
+    "slate": "file:..",
+    "zod": "^4.6.7"
   }
 }
