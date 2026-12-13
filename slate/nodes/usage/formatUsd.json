@@ -1,0 +1,73 @@
+{
+  "slate": 3,
+  "name": "formatUsd",
+  "language": "typescript",
+  "intent": "Format a provider-reported USD cost for the usage panel, showing tiny non-zero costs as '<$0.01'.",
+  "contract": "If cost is not a finite number or cost <= 0, return '$0.00'. If cost < 0.01 return '<$0.01'. Otherwise return '$' + cost.toFixed(2). Pure.",
+  "cases": [
+    {
+      "inputs": [
+        0
+      ],
+      "expected": "$0.00"
+    },
+    {
+      "inputs": [
+        -1
+      ],
+      "expected": "$0.00"
+    },
+    {
+      "inputs": [
+        0.0004
+      ],
+      "expected": "<$0.01"
+    },
+    {
+      "inputs": [
+        0.01
+      ],
+      "expected": "$0.01"
+    },
+    {
+      "inputs": [
+        1.234
+      ],
+      "expected": "$1.23"
+    }
+  ],
+  "check": [
+    "test('formatUsd', () => {",
+    "    expect(formatUsd(0)).toBe(\"$0.00\");",
+    "    expect(formatUsd(-1)).toBe(\"$0.00\");",
+    "    expect(formatUsd(0.0004)).toBe(\"<$0.01\");",
+    "    expect(formatUsd(0.01)).toBe(\"$0.01\");",
+    "    expect(formatUsd(1.234)).toBe(\"$1.23\");",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "usage/formatUsd",
+    "state": "passed",
+    "timestamp": 1796885437069,
+    "sourceHash": "sha256:a389df25841664e4c5a1a1199dd77c5b58ce5e9ae477ce516d1613fcb19d564b",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "usage_core.ts",
+  "exported": true,
+  "code": [
+    "export function formatUsd(cost: number): string {",
+    "    if (!Number.isFinite(cost) || cost <= 0) {",
+    "        return \"$0.00\";",
+    "    }",
+    "    if (cost < 0.01) {",
+    "        return \"<$0.01\";",
+    "    }",
+    "    return \"$\" + cost.toFixed(2);",
+    "}"
+  ]
+}

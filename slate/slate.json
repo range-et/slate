@@ -1,0 +1,15 @@
+{
+  "slate": 3,
+  "name": "slate-selfhost",
+  "language": "typescript",
+  "compile": {
+    "outDir": "vscode-extension/src/generated"
+  },
+  "llm": {
+    "provider": "openrouter",
+    "endpoint": "https://openrouter.ai/api/v1",
+    "model": "qwen/qwen3-coder-next",
+    "apiKeyEnv": "OPENROUTER_API_KEY",
+    "concurrency": 6
+  }
+}

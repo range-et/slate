@@ -40,6 +40,7 @@ import { checkNodeCode, codeLines, codeText, CONFIG_PATH, LAYOUT_PATH, nodeFromS
 import { SlateFolderHost } from './slate_folder_host';
 import { collectExpandedDependencies, runNodeVerification, runRevisionLoop, isVerificationStale, resolvePythonPath } from './verification_runner';
 import { buildUsageIndex } from './usage_index';
+import { UsageLedger } from './usage_ledger';
 import { analyzeProjectGraph, computeClassCohesion, computeGraphDigest } from './graph_analytics';
 import { runFlow } from './flow_runner';
 import { runNodeGuardrails } from './guardrails_runner';
@@ -113,6 +114,8 @@ export class HarnessPanel implements vscode.Disposable {
     private activeGenerations = new Map<string, AbortController>();
     private batchForgeRun: AbortController | undefined;
     private describeRun: AbortController | undefined;
+    private usageLedgerInstance: UsageLedger | undefined;
+    private usagePushTimer: ReturnType<typeof setTimeout> | undefined;
     private pendingProposals = new Map<string, PendingProposal>();
     private lastAcceptedUnitId: string | undefined;
     private lastAcceptedVersion: number | undefined;
@@ -441,6 +444,10 @@ export class HarnessPanel implements vscode.Disposable {
         }
         if (value.type === 'layout') {
             await this.updateFolderLayout(this.folder, value);
+            return;
+        }
+        if (value.type === 'usageRequest') {
+            await this.postUsageSummary();
             return;
         }
         if (['noteCreate', 'noteUpdate', 'noteDelete'].includes(value.type as string)) {
@@ -892,6 +899,7 @@ export class HarnessPanel implements vscode.Disposable {
             const raw = await streamLlamaCompletion(packet.prompt, {
                 ...settings,
                 system: isForge ? systemPrompt : undefined,
+                ...this.usageOption('generate', unitId),
             }, controller.signal, token => {
                 received += token.length;
                 void this.postMessage({ type: 'generationProgress', unitId, receivedCharacters: received });
@@ -1373,6 +1381,7 @@ export class HarnessPanel implements vscode.Disposable {
                             ...settings,
                             system: revSystem,
                             onFinishReason: reason => { finishReason = reason; },
+                            ...this.usageOption('revision', nodeId),
                         },
                         controller.signal,
                         () => {},
@@ -2982,6 +2991,7 @@ export class HarnessPanel implements vscode.Disposable {
                 approvedCredentialPairings: this.loadApprovedPairings(),
                 fallbackLlm: fallback,
                 signal: controller.signal,
+                usageSink: this.usageLedger(),
                 onNodeForged: async () => {
                     this.scheduleRefresh(50);
                 },
@@ -3036,7 +3046,7 @@ export class HarnessPanel implements vscode.Disposable {
             const report = await describeNodes({
                 nodes,
                 complete: (prompt, signal) => streamLlamaCompletion(
-                    prompt, { ...settings, outputTokens: DESCRIBE_OUTPUT_TOKENS, system: DESCRIBE_SYSTEM }, signal, () => {},
+                    prompt, { ...settings, outputTokens: DESCRIBE_OUTPUT_TOKENS, system: DESCRIBE_SYSTEM, ...this.usageOption('describe') }, signal, () => {},
                 ),
                 write: async (nodeId, described) => {
                     await this.enqueueMutation(async () => {
@@ -3263,9 +3273,40 @@ export class HarnessPanel implements vscode.Disposable {
         }
     }
 
+    /** Per-project token ledger at `.slate/usage/ledger.jsonl` (#84); undefined for non-file workspaces. */
+    private usageLedger(): UsageLedger | undefined {
+        if (this.folder.root.scheme !== 'file') return undefined;
+        if (!this.usageLedgerInstance) {
+            this.usageLedgerInstance = new UsageLedger(this.folder.root.fsPath);
+            const unsubscribe = this.usageLedgerInstance.onRecord(() => {
+                if (this.usagePushTimer) clearTimeout(this.usagePushTimer);
+                this.usagePushTimer = setTimeout(() => { void this.postUsageSummary(); }, 500);
+            });
+            this.disposables.push({ dispose: unsubscribe });
+        }
+        return this.usageLedgerInstance;
+    }
+
+    private usageOption(operation: 'generate' | 'revision' | 'describe', nodeId?: string, attempt?: number) {
+        const sink = this.usageLedger();
+        return sink ? { usage: { sink, operation, ...(nodeId ? { nodeId } : {}), ...(attempt ? { attempt } : {}) } } : {};
+    }
+
+    private async postUsageSummary(): Promise<void> {
+        if (this.disposed) return;
+        const ledger = this.usageLedger();
+        if (!ledger) return;
+        try {
+            await this.postMessage({ type: 'usageSummary', summary: await ledger.summarize() });
+        } catch (error) {
+            slateOutput().appendLine(`Usage summary failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
+
     dispose(): void {
         if (HarnessPanel.current !== this) return;
         this.disposed = true;
+        if (this.usagePushTimer) clearTimeout(this.usagePushTimer);
         HarnessPanel.current = undefined;
         this.panel.dispose();
         if (this.bridgeServer) {

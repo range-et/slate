@@ -1,0 +1,266 @@
+{
+  "slate": 3,
+  "name": "layoutGrid",
+  "language": "typescript",
+  "intent": "Lay out boxes in a row-major grid with the given column count, where each column is as wide as its widest box and each row as tall as its tallest box.",
+  "contract": "Pre: sizes have finite non-negative width/height; gaps finite >= 0. cols = clamp(trunc(columns) or 1, 1, sizes.length). Item i goes to column i % cols, row floor(i / cols). Each column width = max width of its items; each row height = max height of its items. Column x = sum of previous column widths + gapX each; row y likewise with gapY. width = right edge of last column; height = bottom of last row. Empty sizes -> { positions: [], width: 0, height: 0 }. Pure, deterministic.",
+  "context": [
+    "layout/LayoutSize",
+    "layout/GridResult"
+  ],
+  "cases": [
+    {
+      "expected": {
+        "height": 0,
+        "positions": [],
+        "width": 0
+      },
+      "inputs": [
+        [],
+        2,
+        10,
+        10
+      ],
+      "name": "empty input"
+    },
+    {
+      "expected": {
+        "height": 50,
+        "positions": [
+          {
+            "x": 0,
+            "y": 0
+          },
+          {
+            "x": 110,
+            "y": 0
+          }
+        ],
+        "width": 190
+      },
+      "inputs": [
+        [
+          {
+            "height": 50,
+            "width": 100
+          },
+          {
+            "height": 30,
+            "width": 80
+          }
+        ],
+        2,
+        10,
+        20
+      ],
+      "name": "one row of two"
+    },
+    {
+      "expected": {
+        "height": 100,
+        "positions": [
+          {
+            "x": 0,
+            "y": 0
+          },
+          {
+            "x": 110,
+            "y": 0
+          },
+          {
+            "x": 0,
+            "y": 70
+          }
+        ],
+        "width": 190
+      },
+      "inputs": [
+        [
+          {
+            "height": 50,
+            "width": 100
+          },
+          {
+            "height": 30,
+            "width": 80
+          },
+          {
+            "height": 30,
+            "width": 60
+          }
+        ],
+        2,
+        10,
+        20
+      ],
+      "name": "wraps to second row; columns as wide as widest, rows as tall as tallest"
+    },
+    {
+      "expected": {
+        "height": 50,
+        "positions": [
+          {
+            "x": 0,
+            "y": 0
+          },
+          {
+            "x": 110,
+            "y": 0
+          }
+        ],
+        "width": 190
+      },
+      "inputs": [
+        [
+          {
+            "height": 50,
+            "width": 100
+          },
+          {
+            "height": 30,
+            "width": 80
+          }
+        ],
+        9,
+        10,
+        20
+      ],
+      "name": "columns clamped to item count"
+    },
+    {
+      "expected": {
+        "height": 100,
+        "positions": [
+          {
+            "x": 0,
+            "y": 0
+          },
+          {
+            "x": 0,
+            "y": 60
+          }
+        ],
+        "width": 100
+      },
+      "inputs": [
+        [
+          {
+            "height": 50,
+            "width": 100
+          },
+          {
+            "height": 40,
+            "width": 80
+          }
+        ],
+        0,
+        10,
+        10
+      ],
+      "name": "non-positive columns treated as one"
+    }
+  ],
+  "check": [
+    "test('layoutGrid', () => {",
+    "    // Case \"empty input\"",
+    "    expect(layoutGrid([], 2, 10, 10)).toEqual({ height: 0, positions: [], width: 0 });",
+    "",
+    "    // Case \"one row of two\"",
+    "    expect(layoutGrid([{ height: 50, width: 100 }, { height: 30, width: 80 }], 2, 10, 20)).toEqual({",
+    "        height: 50,",
+    "        positions: [{ x: 0, y: 0 }, { x: 110, y: 0 }],",
+    "        width: 190",
+    "    });",
+    "",
+    "    // Case \"wraps to second row\"",
+    "    expect(layoutGrid([{ height: 50, width: 100 }, { height: 30, width: 80 }, { height: 30, width: 60 }], 2, 10, 20)).toEqual({",
+    "        height: 100,",
+    "        positions: [{ x: 0, y: 0 }, { x: 110, y: 0 }, { x: 0, y: 70 }],",
+    "        width: 190",
+    "    });",
+    "",
+    "    // Case \"columns clamped to item count\"",
+    "    expect(layoutGrid([{ height: 50, width: 100 }, { height: 30, width: 80 }], 9, 10, 20)).toEqual({",
+    "        height: 50,",
+    "        positions: [{ x: 0, y: 0 }, { x: 110, y: 0 }],",
+    "        width: 190",
+    "    });",
+    "",
+    "    // Case \"non-positive columns treated as one\"",
+    "    expect(layoutGrid([{ height: 50, width: 100 }, { height: 40, width: 80 }], 0, 10, 10)).toEqual({",
+    "        height: 100,",
+    "        positions: [{ x: 0, y: 0 }, { x: 0, y: 60 }],",
+    "        width: 100",
+    "    });",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "layout/layoutGrid",
+    "state": "passed",
+    "timestamp": 1796884784343,
+    "sourceHash": "sha256:81dc2f77c5795959df087e263173cbd9948aa550f24bf8aba31b1e62537811ba",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "layout_core.ts",
+  "exported": true,
+  "code": [
+    "export function layoutGrid(sizes: LayoutSize[], columns: number, gapX: number, gapY: number): GridResult {",
+    "    if (sizes.length === 0) {",
+    "        return { positions: [], width: 0, height: 0 };",
+    "    }",
+    "",
+    "    const cols = Math.max(1, Math.min(Math.trunc(columns) || 1, sizes.length));",
+    "    const rows = Math.ceil(sizes.length / cols);",
+    "",
+    "    const colWidths = new Array(cols).fill(0);",
+    "    const rowHeights = new Array(rows).fill(0);",
+    "",
+    "    for (let i = 0; i < sizes.length; i++) {",
+    "        const col = i % cols;",
+    "        const row = Math.floor(i / cols);",
+    "        colWidths[col] = Math.max(colWidths[col], sizes[i].width);",
+    "        rowHeights[row] = Math.max(rowHeights[row], sizes[i].height);",
+    "    }",
+    "",
+    "    const positions: { x: number; y: number }[] = [];",
+    "    let width = 0;",
+    "    let height = 0;",
+    "",
+    "    for (let i = 0; i < sizes.length; i++) {",
+    "        const col = i % cols;",
+    "        const row = Math.floor(i / cols);",
+    "",
+    "        let x = 0;",
+    "        for (let c = 0; c < col; c++) {",
+    "            x += colWidths[c] + gapX;",
+    "        }",
+    "",
+    "        let y = 0;",
+    "        for (let r = 0; r < row; r++) {",
+    "            y += rowHeights[r] + gapY;",
+    "        }",
+    "",
+    "        positions.push({ x, y });",
+    "",
+    "        if (col === cols - 1) {",
+    "            width = x + colWidths[col];",
+    "        }",
+    "        if (row === rows - 1) {",
+    "            height = y + rowHeights[row];",
+    "        }",
+    "    }",
+    "",
+    "    if (sizes.length > 0 && cols > 0) {",
+    "        width = colWidths.reduce((sum, w, i) => sum + w + (i < cols - 1 ? gapX : 0), 0);",
+    "        height = rowHeights.reduce((sum, h, i) => sum + h + (i < rows - 1 ? gapY : 0), 0);",
+    "    }",
+    "",
+    "    return { positions, width, height };",
+    "}"
+  ]
+}

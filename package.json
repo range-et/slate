@@ -62,6 +62,7 @@
     "@codemirror/lang-python": "^6.2.1",
     "@xyflow/react": "^12.8.4",
     "codemirror": "^6.0.2",
+    "elkjs": "^0.10.2",
     "react": "^19.1.1",
     "react-dom": "^19.1.1"
   }

@@ -22,8 +22,15 @@ describe('llama request and stream matrix', () => {
         const [url, request] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
         expect(url).toBe('http://localhost:8080/v1/chat/completions');
         expect(request.method).toBe('POST');
-        expect(JSON.parse(request.body as string)).toEqual({ model: 'local', stream: true, temperature: 0.1, max_tokens: 64,
+        expect(JSON.parse(request.body as string)).toEqual({ model: 'local', stream: true, stream_options: { include_usage: true }, temperature: 0.1, max_tokens: 64,
             messages: [{ role: 'system', content: 'Custom contract' }, { role: 'user', content: 'Implement' }] });
+    });
+    it('asks OpenRouter for usage accounting (cost) on top of include_usage', async () => {
+        const fetchMock = vi.fn(async () => stream(token + done));
+        vi.stubGlobal('fetch', fetchMock);
+        await streamLlamaCompletion('Implement', { ...options, endpoint: 'https://openrouter.ai/api/v1' }, new AbortController().signal, () => {});
+        const [, request] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+        expect(JSON.parse(request.body as string)).toMatchObject({ stream_options: { include_usage: true }, usage: { include: true } });
     });
     it.each([1, 2, 7, 1024])('decodes UTF-8 and SSE across %i-byte chunks', async size => {
         vi.stubGlobal('fetch', vi.fn(async () => stream(': heartbeat\r\n\r\n' + (token + done).replace(/\n/g, '\r\n'), size)));

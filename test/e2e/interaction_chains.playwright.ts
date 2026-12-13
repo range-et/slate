@@ -420,7 +420,8 @@ test('chain group port plus dispatch and data-wire removal preserve endpoint syn
     await wire(page, node(page, 'normalize_score').locator('[data-handleid="out"]'), node(page, '__output').locator('[data-handleid="output:+"]'));
     expect(await messages(page)).toContainEqual(expect.objectContaining({ action: { flow: 'report', kind: 'connectData', from: 'normalize_score.out', to: 'output:+' } }));
     const edge = page.locator('.react-flow__edge-interaction').first();
-    await edge.click({ button: 'right', force: true });
+    // The packed fallback flow layout can place a node over this wire's midpoint, so target the wire itself.
+    await edge.dispatchEvent('contextmenu', { button: 2, bubbles: true });
     await page.getByRole('menuitem', { name: 'Remove wire' }).click();
     expect(await messages(page)).toContainEqual(expect.objectContaining({ action: { flow: 'report', kind: 'disconnectData', from: 'input:score', to: 'normalize_score.in:score' } }));
 });
@@ -473,7 +474,12 @@ test('chain multi-drag emits positions for all selected nodes', async ({ page })
     await page.mouse.up();
     const updates = (await messages(page)).filter(v => v.type === 'layout');
     expect(updates).toHaveLength(1);
-    expect(Object.keys(updates[0].positions).sort()).toEqual(['clamp', 'scoring/normalize_score']);
+    const keys = Object.keys(updates[0].positions);
+    expect(keys).toEqual(expect.arrayContaining(['clamp', 'scoring/normalize_score']));
+    // The first drag also pins nodes that were still on fallback spots (never ones the demo layout saved),
+    // so nothing moves afterwards until Auto arrange runs again (#85).
+    const savedInDemo = ['board-note-port', 'ref-clamp', 'placeholder-letter', 'flow:report', 'value'];
+    for (const key of keys) expect(savedInDemo).not.toContain(key);
 });
 
 test('chain trackpad pinch wheel gesture zooms canvas', async ({ page }) => {

@@ -239,6 +239,7 @@ test('QA statusbar palette button, selection palette commands, context menu refs
     await page.locator('.react-flow__node[data-id="clamp"] .slate-node__intent').dispatchEvent('dblclick');
 
     // Empty ContextPicker Enter is a safe no-op.
+    await page.getByRole('button', { name: 'Fit View' }).click();
     await select(page, 'clamp');
     const contextInput = page.getByLabel('Add context');
     await contextInput.fill('zzzz_no_match');
@@ -281,8 +282,9 @@ test('QA statusbar palette button, selection palette commands, context menu refs
     await page.locator('.react-flow__node[data-id="ref-clamp"] strong').click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Go to definition', exact: true }).click();
 
-    // Clear selection so the inspector does not cover flow:report on the right edge, then select and open via Command Palette.
+    // Clear selection and fit the canvas after Go to definition centered on clamp, then select and open flow:report via Command Palette.
     await command(page, 'Clear selection');
+    await page.getByRole('button', { name: 'Fit View' }).click();
     await select(page, 'flow:report');
     await command(page, 'Open flow report');
     await expect(page.locator('.react-flow__node[data-id="shout"]')).toBeVisible();
@@ -361,6 +363,7 @@ test('QA statusbar palette button, selection palette commands, context menu refs
             },
         }, '*');
     });
+    await page.getByRole('button', { name: 'Fit View' }).click();
     await select(page, 'clamp');
     await expect(page.locator('.harness-inspector__diagnostic')).toContainText('File name mismatch');
     await select(page, 'broken');
@@ -686,6 +689,7 @@ test('surfaces Run/Stop flow controls, execution status badge, node execution ba
     await expect(observedPills).toContainText('42');
 
     // 5. Select node and verify Execution & Values section in Inspector
+    await page.getByRole('button', { name: 'Fit View' }).click();
     await select(page, 'clamp');
     const inspectorSection = page.locator('[data-testid="inspector-execution-section"]');
     await expect(inspectorSection).toBeVisible();
@@ -907,6 +911,7 @@ test('surfaces guardrails, cases list, affected flows, and run-guardrails action
     await expect(clampNode.locator('[data-testid="guardrail-badge-passed"]')).toBeVisible();
 
     // 2. Select clamp and check Inspector sections
+    await page.getByRole('button', { name: 'Fit View' }).click();
     await select(page, 'clamp');
     const guardrailsSection = page.locator('[data-testid="inspector-guardrails-section"]');
     await expect(guardrailsSection).toBeVisible();
@@ -1337,6 +1342,7 @@ test('QA OpenRouter Qwen3-Coder-Next preset, concurrent multi-unit generation, a
 
     await select(page, 'scoring/normalize_score');
     await expect(page.locator('.generation-activity')).toContainText('Forging normalize_score…');
+    await page.getByRole('button', { name: 'Fit View' }).click();
     await select(page, 'clamp');
     await expect(page.locator('.generation-activity')).toContainText('Forging clamp…');
 

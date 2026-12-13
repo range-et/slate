@@ -1,0 +1,79 @@
+{
+  "slate": 3,
+  "name": "usageOutcomeFor",
+  "language": "typescript",
+  "intent": "Map how an LLM request ended to a usage ledger outcome.",
+  "contract": "If cancelled -> 'cancelled'; else if finishReason === 'length' -> 'truncated'; else succeeded ? 'ok' : 'error'. Pure.",
+  "cases": [
+    {
+      "expected": "cancelled",
+      "inputs": [
+        true,
+        "length",
+        true
+      ],
+      "name": "cancel wins"
+    },
+    {
+      "expected": "truncated",
+      "inputs": [
+        false,
+        "length",
+        true
+      ],
+      "name": "length finish is truncated"
+    },
+    {
+      "expected": "ok",
+      "inputs": [
+        false,
+        "stop",
+        true
+      ]
+    },
+    {
+      "expected": "error",
+      "inputs": [
+        false,
+        null,
+        false
+      ]
+    }
+  ],
+  "check": [
+    "test('usageOutcomeFor', () => {",
+    "    expect(usageOutcomeFor(true, 'length', true)).toBe('cancelled');",
+    "    expect(usageOutcomeFor(false, 'length', true)).toBe('truncated');",
+    "    expect(usageOutcomeFor(false, 'stop', true)).toBe('ok');",
+    "    expect(usageOutcomeFor(false, null, false)).toBe('error');",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "usage/usageOutcomeFor",
+    "state": "passed",
+    "timestamp": 1796884734620,
+    "sourceHash": "sha256:ed2c5eaad85f43756dec1869a6bfb6cf6aeebc8f092890928908ed11af3d05cf",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "usage_core.ts",
+  "exported": true,
+  "code": [
+    "export function usageOutcomeFor(cancelled: boolean, finishReason: string | null, succeeded: boolean): 'ok' | 'truncated' | 'error' | 'cancelled' {",
+    "    if (cancelled) {",
+    "        return 'cancelled';",
+    "    }",
+    "    if (finishReason === 'length') {",
+    "        return 'truncated';",
+    "    }",
+    "    if (succeeded) {",
+    "        return 'ok';",
+    "    }",
+    "    return 'error';",
+    "}"
+  ]
+}

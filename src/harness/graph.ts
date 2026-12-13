@@ -4,6 +4,7 @@ import {
     flowSignature, inputPorts, MAIN_FLOW, outputPorts, parseEndpoint, regionPorts, unitSignature, type CallableSignature, type Port,
 } from '../../vscode-extension/src/flow';
 import { analyzeProjectGraph, type GraphAnalyticsReport } from '../../vscode-extension/src/graph_analytics';
+import { classFrameColumns, placeUnpositioned } from './auto_layout';
 import type { BoardNote, ClassCohesionMetrics, ClassFrameField, FlowRegion, HarnessDocument, HarnessSnapshot, HarnessUnit, InstanceRunObservation, NodeGuardrailsReport, NodeUsageInfo, NodeVerificationResult, ObservedValue, Placeholder, SemanticGraphEdgeKind, SlateFlow, TestCase, UnitAnalytics, UnitMetrics } from './types';
 
 const GROUP_COLORS = ['var(--strata-info)', 'var(--strata-end)', 'var(--strata-warning)', 'var(--strata-start)'];
@@ -480,16 +481,20 @@ function buildDefinitionNodes(
                 + (intent ? 26 : 0)
             : 58;
         const methodSpacing = 148;
+        const methodColumns = classFrameColumns(ownedDocs.length);
+        const methodColumnWidth = 284;
+        const methodRows = Math.ceil(ownedDocs.length / methodColumns);
         const ports = map ? { inputs: [], outputs: [] } : portsOf(top ? targets.get(top.id)?.signature : undefined);
         const height = isClassFrame && !map
-            ? Math.max(frameHeaderHeight + 36, frameHeaderHeight + ownedDocs.length * methodSpacing + 18)
+            ? Math.max(frameHeaderHeight + 36, frameHeaderHeight + methodRows * methodSpacing + 18)
             : isClass ? Math.max(132, children.length * 96 + 72) : 0;
+        const frameWidth = Math.max(336, 24 + methodColumns * methodColumnWidth);
         rows.set(folder, row + (isClass ? Math.max(1, Math.ceil(height / rowPitch)) : 1) + (!isClass && ports.inputs.length > 2 ? 1 : 0));
         nodes.push({
             id,
             type: 'slate',
             position: positions[id] ?? fallback,
-            style: isClass ? { width: isClassFrame ? 336 : 320, height } : undefined,
+            style: isClass ? { width: isClassFrame ? frameWidth : 320, height } : undefined,
             data: {
                 label: top?.name ?? nodeId,
                 detail: top?.signature ?? (isClassFrame ? `class ${top?.name ?? nodeId}` : (top ? top.qualifiedName : 'unreadable node')),
@@ -533,7 +538,10 @@ function buildDefinitionNodes(
                 type: 'slate',
                 parentId: id,
                 extent: 'parent',
-                position: positions[mTop?.id ?? mId] ?? { x: 24, y: frameHeaderHeight + index * methodSpacing },
+                position: positions[mTop?.id ?? mId] ?? {
+                    x: 24 + (index % methodColumns) * methodColumnWidth,
+                    y: frameHeaderHeight + Math.floor(index / methodColumns) * methodSpacing,
+                },
                 data: {
                     label: mTop?.name ?? mId.split('/').pop() ?? mId,
                     detail: mTop?.signature ?? (mTop ? mTop.qualifiedName : 'unreadable method'),
@@ -888,6 +896,25 @@ function buildFlow(snapshot: HarnessSnapshot, flowId: string, nodes: Node<SlateN
     edges.push(...dataEdges(flow, byId, snapshot));
 }
 
+/** Ids with a saved position on this canvas; everything else gets a packed fallback spot (#85). */
+export function savedPositionIds(snapshot: HarnessSnapshot, scope: CanvasScope): Set<string> {
+    const positions = scope.flow ? snapshot.flowPositions?.[scope.flow]
+        : scope.view === 'map' ? snapshot.mapPositions : snapshot.layout;
+    return new Set(Object.keys(positions ?? {}));
+}
+
+/** Snapshot with `positions` merged into the scope's saved layout (optimistic local copy of a layout write). */
+export function mergeScopePositions(snapshot: HarnessSnapshot, scope: CanvasScope, positions: Record<string, { x: number; y: number }>): HarnessSnapshot {
+    if (!Object.keys(positions).length) return snapshot;
+    if (scope.flow) {
+        const flowPositions = { ...(snapshot.flowPositions ?? {}) };
+        flowPositions[scope.flow] = { ...(flowPositions[scope.flow] ?? {}), ...positions };
+        return { ...snapshot, flowPositions };
+    }
+    if (scope.view === 'map') return { ...snapshot, mapPositions: { ...(snapshot.mapPositions ?? {}), ...positions } };
+    return { ...snapshot, layout: { ...(snapshot.layout ?? {}), ...positions } };
+}
+
 export function buildGraph(
     snapshot: HarnessSnapshot,
     scope: CanvasScope = ROOT_SCOPE,
@@ -895,8 +922,10 @@ export function buildGraph(
 ): { nodes: Node<SlateNodeData>[]; edges: Edge[]; totalContextEdges?: number } {
     const nodes: Node<SlateNodeData>[] = [];
     const edges: Edge[] = [];
+    const saved = savedPositionIds(snapshot, scope);
     if (scope.flow) {
         buildFlow(snapshot, scope.flow, nodes, edges);
+        placeUnpositioned(nodes, saved, { flow: true, edges });
         return { nodes, edges };
     }
     if (scope.view === 'map') {
@@ -905,6 +934,7 @@ export function buildGraph(
             { includePercolation: false, includeImpactSets: false },
         );
         buildDefinitionNodes(snapshot, nodes, true, analytics);
+        placeUnpositioned(nodes, saved);
         const rfIdByNodeId = new Map<string, string>();
         for (const n of nodes) {
             if (n.data.path) rfIdByNodeId.set(n.data.path, n.id);
@@ -960,6 +990,7 @@ export function buildGraph(
         n.data.classCohesion = doc?.classCohesion ?? snapshot.classCohesion?.[n.data.path];
     }
     const totalContextEdges = addNotesAndEdges(snapshot, nodes, edges, options?.contextFilter ?? 'all');
+    placeUnpositioned(nodes, saved);
     return { nodes, edges, ...(options?.contextFilter && options.contextFilter !== 'all' ? { totalContextEdges } : {}) };
 }
 

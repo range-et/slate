@@ -1,0 +1,60 @@
+{
+  "slate": 3,
+  "name": "estimateTokensFromChars",
+  "language": "typescript",
+  "intent": "Rough token estimate (characters / 4, rounded up) used when the server reports no usage.",
+  "contract": "Return Math.ceil(text.length / 4). Pure.",
+  "cases": [
+    {
+      "expected": 0,
+      "inputs": [
+        ""
+      ]
+    },
+    {
+      "expected": 1,
+      "inputs": [
+        "abc"
+      ]
+    },
+    {
+      "expected": 1,
+      "inputs": [
+        "abcd"
+      ]
+    },
+    {
+      "expected": 2,
+      "inputs": [
+        "abcde"
+      ]
+    }
+  ],
+  "check": [
+    "test('estimateTokensFromChars', () => {",
+    "    expect(estimateTokensFromChars(\"\")).toBe(0);",
+    "    expect(estimateTokensFromChars(\"abc\")).toBe(1);",
+    "    expect(estimateTokensFromChars(\"abcd\")).toBe(1);",
+    "    expect(estimateTokensFromChars(\"abcde\")).toBe(2);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "usage/estimateTokensFromChars",
+    "state": "passed",
+    "timestamp": 1796884730865,
+    "sourceHash": "sha256:a21a2318906b17d1e3ec996ddea6cf548d18cda4a66057739a0f7e631504e20b",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "usage_core.ts",
+  "exported": true,
+  "code": [
+    "export function estimateTokensFromChars(text: string): number {",
+    "    return Math.ceil(text.length / 4);",
+    "}"
+  ]
+}

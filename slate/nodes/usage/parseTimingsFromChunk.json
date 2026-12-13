@@ -1,0 +1,128 @@
+{
+  "slate": 3,
+  "name": "parseTimingsFromChunk",
+  "language": "typescript",
+  "intent": "Extract llama.cpp timings token counts (prompt_n, predicted_n) from one parsed streaming JSON chunk as a fallback when no usage object is sent.",
+  "contract": "If payload is not a non-null object or payload.timings is not a non-null object, return null. promptTokens <- timings.prompt_n and completionTokens <- timings.predicted_n, each only when a finite number >= 0 (Math.round-ed). Only include valid keys (never undefined keys). Return null when neither is valid. Never throws.",
+  "context": [
+    "usage/StreamUsageCounts"
+  ],
+  "cases": [
+    {
+      "expected": {
+        "completionTokens": 40,
+        "promptTokens": 120
+      },
+      "inputs": [
+        {
+          "timings": {
+            "predicted_n": 40,
+            "predicted_per_second": 55.1,
+            "prompt_n": 120
+          }
+        }
+      ],
+      "name": "llama.cpp timings"
+    },
+    {
+      "expected": {
+        "promptTokens": 9
+      },
+      "inputs": [
+        {
+          "timings": {
+            "predicted_n": "n/a",
+            "prompt_n": 9
+          }
+        }
+      ],
+      "name": "invalid predicted ignored"
+    },
+    {
+      "expected": null,
+      "inputs": [
+        {
+          "timings": {}
+        }
+      ]
+    },
+    {
+      "expected": null,
+      "inputs": [
+        {
+          "usage": {
+            "prompt_tokens": 1
+          }
+        }
+      ],
+      "name": "no timings"
+    },
+    {
+      "expected": null,
+      "inputs": [
+        "text"
+      ]
+    }
+  ],
+  "check": [
+    "test('parseTimingsFromChunk', () => {",
+    "    // Case \"llama.cpp timings\"",
+    "    expect(parseTimingsFromChunk({ timings: { predicted_n: 40, predicted_per_second: 55.1, prompt_n: 120 } }))",
+    "        .toEqual({ completionTokens: 40, promptTokens: 120 });",
+    "    ",
+    "    // Case \"invalid predicted ignored\"",
+    "    expect(parseTimingsFromChunk({ timings: { predicted_n: \"n/a\", prompt_n: 9 } }))",
+    "        .toEqual({ promptTokens: 9 });",
+    "    ",
+    "    // Case \"case_3\"",
+    "    expect(parseTimingsFromChunk({ timings: {} })).toBeNull();",
+    "    ",
+    "    // Case \"no timings\"",
+    "    expect(parseTimingsFromChunk({ usage: { prompt_tokens: 1 } })).toBeNull();",
+    "    ",
+    "    // Case \"case_5\"",
+    "    expect(parseTimingsFromChunk(\"text\" as unknown)).toBeNull();",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "usage/parseTimingsFromChunk",
+    "state": "passed",
+    "timestamp": 1796884734558,
+    "sourceHash": "sha256:b2be795a36cb9c614a54fcdb0303d4fd86eecb0e4dbdaf01446d57a0fa119c47",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "usage_core.ts",
+  "exported": true,
+  "code": [
+    "export function parseTimingsFromChunk(payload: unknown): StreamUsageCounts | null {",
+    "    if (typeof payload !== 'object' || payload === null) return null;",
+    "    ",
+    "    const timings = (payload as { timings?: unknown }).timings;",
+    "    if (typeof timings !== 'object' || timings === null) return null;",
+    "    ",
+    "    const promptN = (timings as { prompt_n?: unknown }).prompt_n;",
+    "    const predictedN = (timings as { predicted_n?: unknown }).predicted_n;",
+    "    ",
+    "    const promptTokens = typeof promptN === 'number' && Number.isFinite(promptN) && promptN >= 0 ",
+    "        ? Math.round(promptN) ",
+    "        : undefined;",
+    "        ",
+    "    const completionTokens = typeof predictedN === 'number' && Number.isFinite(predictedN) && predictedN >= 0 ",
+    "        ? Math.round(predictedN) ",
+    "        : undefined;",
+    "    ",
+    "    if (promptTokens === undefined && completionTokens === undefined) return null;",
+    "    ",
+    "    const result: StreamUsageCounts = {};",
+    "    if (promptTokens !== undefined) result.promptTokens = promptTokens;",
+    "    if (completionTokens !== undefined) result.completionTokens = completionTokens;",
+    "    ",
+    "    return result;",
+    "}"
+  ]
+}

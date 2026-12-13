@@ -5,6 +5,7 @@ import * as readline from 'readline';
 import { randomUUID } from 'crypto';
 
 import { batchForgeWorkspace, compactBatchForgeResult } from '../batch_forge';
+import { UsageLedger } from '../usage_ledger';
 import { verifyProjectCi } from '../ci_verifier';
 import {
     assertSafeFlowId, connect, disconnect, emptyFlow, FLOWS_DIR, flowIdForPath, MAIN_FLOW,
@@ -516,6 +517,17 @@ export const MCP_TOOLS = [
                     items: { type: 'string' },
                     description: 'Instance IDs to remove from the flow.',
                 },
+            },
+        },
+    },
+    {
+        name: 'slate_usage',
+        description: 'Summarize the per-project token usage ledger (.slate/usage/ledger.jsonl): session, today and all-time prompt/completion tokens, provider cost, tokens wasted on failed attempts, and breakdowns by model, operation and node. Counts reflect Tier-2 forge/describe/generate requests made through Slate, not the calling frontier model\'s own usage.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                recentLimit: { type: 'number', description: 'Most recent records to include (0-200, default 20).' },
+                nodeLimit: { type: 'number', description: 'Top nodes by tokens to include (0-100, default 10).' },
             },
         },
     },
@@ -2060,6 +2072,7 @@ export class SlateMcpServer {
             approvedCredentialPairings: this.getApprovedCredentialPairings(),
             fallbackLlm: this.bridge?.getLlamaConfig ? this.bridge.getLlamaConfig() : undefined,
             llmOverride,
+            usageSink: this.usageLedger(),
             onNodeForged: this.bridge?.onStubDefined
                 ? async nodeId => { await this.bridge!.onStubDefined!(nodeId); }
                 : undefined,
@@ -2069,6 +2082,22 @@ export class SlateMcpServer {
             return result as unknown as Record<string, unknown>;
         }
         return compactBatchForgeResult(result);
+    }
+
+    private usageLedgerInstance: UsageLedger | undefined;
+
+    /** Per-workspace token ledger shared by slate_forge_batch and slate_usage (#84). */
+    private usageLedger(): UsageLedger {
+        this.usageLedgerInstance ??= new UsageLedger(this.workspaceRoot);
+        return this.usageLedgerInstance;
+    }
+
+    private async toolUsage(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+        const summary = await this.usageLedger().summarize({
+            ...(typeof args.recentLimit === 'number' ? { recentLimit: args.recentLimit } : {}),
+            ...(typeof args.nodeLimit === 'number' ? { nodeLimit: args.nodeLimit } : {}),
+        });
+        return { ok: !summary.error, ...summary };
     }
 
     /** Shared workspace graph/index loader for slate_references, slate_blast_radius, and slate_hotspots. */
@@ -2583,6 +2612,9 @@ export class SlateMcpServer {
                     break;
                 case 'slate_llm_status':
                     result = await this.toolLlmStatus(args);
+                    break;
+                case 'slate_usage':
+                    result = await this.toolUsage(args);
                     break;
                 case 'slate_configure_llm':
                     result = await this.runSerialized(() => this.toolConfigureLlm(args as any));

@@ -1,0 +1,192 @@
+{
+  "slate": 3,
+  "name": "bestGridColumns",
+  "language": "typescript",
+  "intent": "Choose the grid column count whose overall shape is closest to a target width/height aspect ratio, preferring fewer columns on ties.",
+  "contract": "Pre: aspect is the target width/height ratio; if not finite or <= 0 use 16/9. For sizes.length <= 1 return 1. Otherwise try every cols from 1..sizes.length, compute grid = layoutGrid(sizes, cols, gapX, gapY), score = |ln((grid.width / max(1, grid.height)) / aspect)|, and return the cols with the lowest score; ties keep the smaller cols (only replace when score < best - 1e-9).",
+  "context": [
+    "layout/LayoutSize",
+    "layout/layoutGrid"
+  ],
+  "cases": [
+    {
+      "expected": 1,
+      "inputs": [
+        [],
+        1.7777777777777777,
+        48,
+        40
+      ],
+      "name": "empty is one column"
+    },
+    {
+      "expected": 1,
+      "inputs": [
+        [
+          {
+            "height": 100,
+            "width": 200
+          }
+        ],
+        1.7777777777777777,
+        48,
+        40
+      ],
+      "name": "single box"
+    },
+    {
+      "expected": 4,
+      "inputs": [
+        [
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          }
+        ],
+        1.7777777777777777,
+        0,
+        0
+      ],
+      "name": "eight squares at 16:9 -> 4 columns (4x2 grid ratio 2 beats 3x3 ratio 1)"
+    },
+    {
+      "expected": 1,
+      "inputs": [
+        [
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          }
+        ],
+        0.2,
+        0,
+        0
+      ],
+      "name": "tall aspect prefers a single column"
+    },
+    {
+      "expected": 2,
+      "inputs": [
+        [
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          },
+          {
+            "height": 100,
+            "width": 100
+          }
+        ],
+        1,
+        0,
+        0
+      ],
+      "name": "square aspect with four squares -> 2 columns"
+    }
+  ],
+  "check": [
+    "test('bestGridColumns', () => {",
+    "    // Case \"empty is one column\"",
+    "    expect(bestGridColumns([], 1.7777777777777777, 48, 40)).toBe(1);",
+    "",
+    "    // Case \"single box\"",
+    "    expect(bestGridColumns([{ height: 100, width: 200 }], 1.7777777777777777, 48, 40)).toBe(1);",
+    "",
+    "    // Case \"eight squares at 16:9 -> 4 columns\"",
+    "    const eightSquares = Array(8).fill({ height: 100, width: 100 });",
+    "    expect(bestGridColumns(eightSquares, 1.7777777777777777, 0, 0)).toBe(4);",
+    "",
+    "    // Case \"tall aspect prefers a single column\"",
+    "    const threeSquares = Array(3).fill({ height: 100, width: 100 });",
+    "    expect(bestGridColumns(threeSquares, 0.2, 0, 0)).toBe(1);",
+    "",
+    "    // Case \"square aspect with four squares -> 2 columns\"",
+    "    const fourSquares = Array(4).fill({ height: 100, width: 100 });",
+    "    expect(bestGridColumns(fourSquares, 1, 0, 0)).toBe(2);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "layout/bestGridColumns",
+    "state": "passed",
+    "timestamp": 1796884790599,
+    "sourceHash": "sha256:f0fbda6f0c847bbd6d11c6fa037192a74a6984a34808a5f36bf6ef5ea07b0ed8",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "layout_core.ts",
+  "exported": true,
+  "code": [
+    "export function bestGridColumns(sizes: LayoutSize[], aspect: number, gapX: number, gapY: number): number {",
+    "    if (!Number.isFinite(aspect) || aspect <= 0) {",
+    "        aspect = 16 / 9;",
+    "    }",
+    "    if (sizes.length <= 1) {",
+    "        return 1;",
+    "    }",
+    "",
+    "    let bestCols = 1;",
+    "    let bestScore = Infinity;",
+    "",
+    "    for (let cols = 1; cols <= sizes.length; cols++) {",
+    "        const grid = layoutGrid(sizes, cols, gapX, gapY);",
+    "        const ratio = grid.width / Math.max(1, grid.height);",
+    "        const score = Math.abs(Math.log(ratio / aspect));",
+    "",
+    "        if (score < bestScore - 1e-9) {",
+    "            bestScore = score;",
+    "            bestCols = cols;",
+    "        }",
+    "    }",
+    "",
+    "    return bestCols;",
+    "}"
+  ]
+}

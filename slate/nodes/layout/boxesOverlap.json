@@ -1,0 +1,121 @@
+{
+  "slate": 3,
+  "name": "boxesOverlap",
+  "language": "typescript",
+  "intent": "Report whether two placed boxes overlap; boxes that only touch along an edge do not count.",
+  "contract": "Return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height. Pure.",
+  "context": [
+    "layout/LayoutBox"
+  ],
+  "cases": [
+    {
+      "expected": true,
+      "inputs": [
+        {
+          "height": 10,
+          "width": 10,
+          "x": 0,
+          "y": 0
+        },
+        {
+          "height": 10,
+          "width": 10,
+          "x": 5,
+          "y": 5
+        }
+      ],
+      "name": "overlapping"
+    },
+    {
+      "expected": false,
+      "inputs": [
+        {
+          "height": 10,
+          "width": 10,
+          "x": 0,
+          "y": 0
+        },
+        {
+          "height": 10,
+          "width": 10,
+          "x": 10,
+          "y": 0
+        }
+      ],
+      "name": "touching edges do not overlap"
+    },
+    {
+      "expected": false,
+      "inputs": [
+        {
+          "height": 10,
+          "width": 10,
+          "x": 0,
+          "y": 0
+        },
+        {
+          "height": 10,
+          "width": 10,
+          "x": 0,
+          "y": 30
+        }
+      ],
+      "name": "separate vertically"
+    },
+    {
+      "expected": true,
+      "inputs": [
+        {
+          "height": 100,
+          "width": 100,
+          "x": 0,
+          "y": 0
+        },
+        {
+          "height": 10,
+          "width": 10,
+          "x": 20,
+          "y": 20
+        }
+      ],
+      "name": "contained"
+    }
+  ],
+  "check": [
+    "test('boxesOverlap', () => {",
+    "    // Case \"overlapping\"",
+    "    expect(boxesOverlap({x: 0, y: 0, width: 10, height: 10}, {x: 5, y: 5, width: 10, height: 10})).toBe(true);",
+    "    ",
+    "    // Case \"touching edges do not overlap\"",
+    "    expect(boxesOverlap({x: 0, y: 0, width: 10, height: 10}, {x: 10, y: 0, width: 10, height: 10})).toBe(false);",
+    "    ",
+    "    // Case \"separate vertically\"",
+    "    expect(boxesOverlap({x: 0, y: 0, width: 10, height: 10}, {x: 0, y: 30, width: 10, height: 10})).toBe(false);",
+    "    ",
+    "    // Case \"contained\"",
+    "    expect(boxesOverlap({x: 0, y: 0, width: 100, height: 100}, {x: 20, y: 20, width: 10, height: 10})).toBe(true);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "layout/boxesOverlap",
+    "state": "passed",
+    "timestamp": 1796884734227,
+    "sourceHash": "sha256:806665bbafd9cf1a29b9744c9642a47d90d1db35f42a5d74cb43e23ddc75552d",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "layout_core.ts",
+  "exported": true,
+  "code": [
+    "export function boxesOverlap(a: LayoutBox, b: LayoutBox): boolean {",
+    "    return a.x < b.x + b.width &&",
+    "           b.x < a.x + a.width &&",
+    "           a.y < b.y + b.height &&",
+    "           b.y < a.y + a.height;",
+    "}"
+  ]
+}

@@ -1,0 +1,180 @@
+{
+  "slate": 3,
+  "name": "parseUsageFromChunk",
+  "language": "typescript",
+  "intent": "Extract OpenAI-style token usage (prompt, completion, cached tokens and cost) from one parsed streaming JSON chunk, ignoring invalid numbers.",
+  "contract": "If payload is not a non-null object or payload.usage is not a non-null object, return null. Read u = payload.usage. A count field is valid only when it is a finite number >= 0 and is then Math.round-ed: promptTokens <- u.prompt_tokens, completionTokens <- u.completion_tokens, cachedTokens <- u.prompt_tokens_details.cached_tokens (only if prompt_tokens_details is a non-null object). cost <- u.cost when a finite number >= 0 (not rounded). Only include keys whose value is valid (never include undefined keys). If no key is valid return null. Never throws.",
+  "context": [
+    "usage/StreamUsageCounts"
+  ],
+  "cases": [
+    {
+      "expected": {
+        "cachedTokens": 3,
+        "completionTokens": 7,
+        "cost": 0.0012,
+        "promptTokens": 12
+      },
+      "inputs": [
+        {
+          "choices": [],
+          "usage": {
+            "completion_tokens": 7,
+            "cost": 0.0012,
+            "prompt_tokens": 12,
+            "prompt_tokens_details": {
+              "cached_tokens": 3
+            }
+          }
+        }
+      ],
+      "name": "OpenAI/OpenRouter usage chunk"
+    },
+    {
+      "expected": {
+        "completionTokens": 4,
+        "promptTokens": 10
+      },
+      "inputs": [
+        {
+          "usage": {
+            "completion_tokens": 4.2,
+            "prompt_tokens": 10
+          }
+        }
+      ],
+      "name": "counts rounded, missing fields omitted"
+    },
+    {
+      "expected": {
+        "completionTokens": 5
+      },
+      "inputs": [
+        {
+          "usage": {
+            "completion_tokens": 5,
+            "cost": "free",
+            "prompt_tokens": -1
+          }
+        }
+      ],
+      "name": "invalid numbers ignored"
+    },
+    {
+      "expected": null,
+      "inputs": [
+        {
+          "choices": [
+            {
+              "delta": {
+                "content": "x"
+              }
+            }
+          ]
+        }
+      ],
+      "name": "no usage"
+    },
+    {
+      "expected": null,
+      "inputs": [
+        {
+          "usage": {
+            "prompt_tokens": "lots"
+          }
+        }
+      ],
+      "name": "usage with nothing valid"
+    },
+    {
+      "expected": null,
+      "inputs": [
+        null
+      ]
+    }
+  ],
+  "check": [
+    "test('parseUsageFromChunk', () => {",
+    "    expect(parseUsageFromChunk({",
+    "        choices: [],",
+    "        usage: {",
+    "            completion_tokens: 7,",
+    "            cost: 0.0012,",
+    "            prompt_tokens: 12,",
+    "            prompt_tokens_details: { cached_tokens: 3 }",
+    "        }",
+    "    })).toEqual({ cachedTokens: 3, completionTokens: 7, cost: 0.0012, promptTokens: 12 });",
+    "",
+    "    expect(parseUsageFromChunk({",
+    "        usage: { completion_tokens: 4.2, prompt_tokens: 10 }",
+    "    })).toEqual({ completionTokens: 4, promptTokens: 10 });",
+    "",
+    "    expect(parseUsageFromChunk({",
+    "        usage: { completion_tokens: 5, cost: \"free\", prompt_tokens: -1 }",
+    "    })).toEqual({ completionTokens: 5 });",
+    "",
+    "    expect(parseUsageFromChunk({",
+    "        choices: [{ delta: { content: \"x\" } }]",
+    "    })).toBeNull();",
+    "",
+    "    expect(parseUsageFromChunk({",
+    "        usage: { prompt_tokens: \"lots\" }",
+    "    })).toBeNull();",
+    "",
+    "    expect(parseUsageFromChunk(null)).toBeNull();",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "usage/parseUsageFromChunk",
+    "state": "passed",
+    "timestamp": 1796884738356,
+    "sourceHash": "sha256:049742a9450f787f1844928c85c2e1a54435ff3c3899c8c7db04ee25bfe4bdcb",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "usage_core.ts",
+  "exported": true,
+  "code": [
+    "export function parseUsageFromChunk(payload: unknown): StreamUsageCounts | null {",
+    "    if (typeof payload !== 'object' || payload === null) return null;",
+    "    const usage = (payload as { usage?: unknown }).usage;",
+    "    if (typeof usage !== 'object' || usage === null) return null;",
+    "",
+    "    const u = usage as { ",
+    "        prompt_tokens?: unknown; ",
+    "        completion_tokens?: unknown; ",
+    "        prompt_tokens_details?: unknown; ",
+    "        cost?: unknown ",
+    "    };",
+    "",
+    "    const result: Partial<StreamUsageCounts> = {};",
+    "",
+    "    const validCount = (v: unknown): number | null => ",
+    "        typeof v === 'number' && isFinite(v) && v >= 0 ? Math.round(v) : null;",
+    "",
+    "    const validCost = (v: unknown): number | null => ",
+    "        typeof v === 'number' && isFinite(v) && v >= 0 ? v : null;",
+    "",
+    "    const pt = validCount(u.prompt_tokens);",
+    "    if (pt !== null) result.promptTokens = pt;",
+    "",
+    "    const ct = validCount(u.completion_tokens);",
+    "    if (ct !== null) result.completionTokens = ct;",
+    "",
+    "    if (typeof u.prompt_tokens_details === 'object' && u.prompt_tokens_details !== null) {",
+    "        const details = u.prompt_tokens_details as { cached_tokens?: unknown };",
+    "        const cached = validCount(details.cached_tokens);",
+    "        if (cached !== null) result.cachedTokens = cached;",
+    "    }",
+    "",
+    "    const cost = validCost(u.cost);",
+    "    if (cost !== null) result.cost = cost;",
+    "",
+    "    return Object.keys(result).length > 0 ? result as StreamUsageCounts : null;",
+    "}"
+  ]
+}

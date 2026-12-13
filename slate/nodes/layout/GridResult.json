@@ -1,0 +1,18 @@
+{
+  "slate": 3,
+  "name": "GridResult",
+  "language": "typescript",
+  "kind": "type",
+  "intent": "Relative positions for each input box (same order) plus the overall width and height of the arrangement.",
+  "context": [
+    "layout/LayoutPoint"
+  ],
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "layout_core.ts",
+  "exported": true,
+  "code": [
+    "export interface GridResult { positions: LayoutPoint[]; width: number; height: number }"
+  ]
+}
