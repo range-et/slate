@@ -19,7 +19,7 @@ import {
     BaseLanguageAdapter,
     codeLines,
     codeText,
-    FORBIDDEN_DECORATOR_IDENTIFIERS,
+    findForbiddenDecoratorSegment,
     formatGeneratedHeaderForLanguage,
     isSlateGeneratedContent,
     normalizeCompileOutputPath,
@@ -317,11 +317,11 @@ function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubV
         };
     }
 
-    const forbiddenRoot = nameParts.length > 0 && FORBIDDEN_DECORATOR_IDENTIFIERS.has(nameParts[0]) ? nameParts[0] : null;
-    if (forbiddenRoot) {
+    const forbiddenSegment = findForbiddenDecoratorSegment(nameParts);
+    if (forbiddenSegment) {
         return {
             valid: false,
-            reason: `Forbidden builtin/runtime identifier "${forbiddenRoot}" in decorator: "${snippet}".`,
+            reason: `Forbidden builtin/runtime or dunder identifier "${forbiddenSegment}" in decorator: "${snippet}".`,
         };
     }
 

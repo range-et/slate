@@ -655,12 +655,28 @@ export const RESERVED_OUTPUT_ROOTS = new Set(['slate', '.slate', '.git', '.vscod
 
 export const FORBIDDEN_DECORATOR_IDENTIFIERS: ReadonlySet<string> = new Set([
     'eval', 'exec', 'execfile', '__import__', 'compile', 'open',
+    'getattr', 'setattr', 'delattr', 'globals', 'locals', 'vars', 'input', 'breakpoint',
     'Function', 'AsyncFunction', 'GeneratorFunction',
     'fetch', 'XMLHttpRequest', 'WebSocket',
     'setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask',
     'require', 'process', 'globalThis', 'global', 'window', 'Reflect', 'Proxy',
     'fs', 'child_process', 'os', 'subprocess', 'sys', 'shutil', 'ctypes', 'builtins', 'importlib', 'runpy', 'pty',
 ]);
+
+const DUNDER_SEGMENT_RE = /^__.*__$/;
+
+/**
+ * Returns the first forbidden builtin/runtime identifier or dunder (`__*__`) segment in a
+ * dotted decorator callee path, or `null` when all segments are safe (#68).
+ */
+export function findForbiddenDecoratorSegment(parts: readonly string[]): string | null {
+    for (const part of parts) {
+        if (FORBIDDEN_DECORATOR_IDENTIFIERS.has(part) || DUNDER_SEGMENT_RE.test(part)) {
+            return part;
+        }
+    }
+    return null;
+}
 
 /**
  * Normalize a language identifier or file extension alias into a canonical Slate language.

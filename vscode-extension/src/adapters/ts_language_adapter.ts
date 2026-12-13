@@ -18,7 +18,7 @@ import {
     BaseLanguageAdapter,
     codeLines,
     codeText,
-    FORBIDDEN_DECORATOR_IDENTIFIERS,
+    findForbiddenDecoratorSegment,
     formatGeneratedHeaderForLanguage,
     isSlateGeneratedContent,
     SlateFormatError,
@@ -158,9 +158,9 @@ function validateTsClassDecorator(dec: ts.Decorator, sf: ts.SourceFile): string 
             ? `Class frame decorator "${dec.getText(sf)}" must target a dotted identifier.`
             : `Class frame decorator "${dec.getText(sf)}" must be a dotted identifier with pure literal arguments.`;
     }
-    const forbiddenRoot = calleeParts.length > 0 && FORBIDDEN_DECORATOR_IDENTIFIERS.has(calleeParts[0]) ? calleeParts[0] : null;
-    if (forbiddenRoot) {
-        return `Forbidden builtin/runtime identifier "${forbiddenRoot}" in class frame decorator "${dec.getText(sf)}".`;
+    const forbiddenSegment = findForbiddenDecoratorSegment(calleeParts);
+    if (forbiddenSegment) {
+        return `Forbidden builtin/runtime or dunder identifier "${forbiddenSegment}" in class frame decorator "${dec.getText(sf)}".`;
     }
     if (ts.isCallExpression(expr)) {
         for (const arg of expr.arguments) {
