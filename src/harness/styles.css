@@ -447,9 +447,9 @@ button, input, textarea, select { font: inherit; }
 .usage-panel__note { margin: 4px 0 12px; font-size: 11px; color: var(--strata-text-secondary); line-height: 1.45; }
 .usage-panel__error { margin: 8px 0; padding: 6px 8px; border: 1px solid var(--strata-warning); color: var(--strata-warning-text); font-size: 11px; }
 .usage-panel__empty { margin: 16px 0; font-size: 12px; color: var(--strata-text-secondary); }
-.usage-panel__cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
-.usage-panel__card { padding: 8px 10px; border: 1px solid var(--strata-border); background: var(--strata-bg); }
-.usage-panel__card strong { display: block; margin-bottom: 6px; font-size: 18px; font-family: var(--font-mono); color: var(--strata-text-primary); }
+.monad-matrix.usage-panel__cards { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 12px; }
+.usage-panel__card.atomos-stat { padding: var(--space-15) var(--space-2); }
+.usage-panel__card .atomos-stat__value { display: block; margin-bottom: var(--space-1); font-size: var(--type-xl); }
 .usage-panel__card dl { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin: 0; font-size: 10px; }
 .usage-panel__card dt { color: var(--strata-text-secondary); }
 .usage-panel__card dd { margin: 0; font-family: var(--font-mono); text-align: right; }

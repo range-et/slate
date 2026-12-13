@@ -27,7 +27,11 @@ export const USAGE_LEDGER_FILENAME = 'ledger.jsonl';
 export const MAX_LEDGER_LINE_BYTES = 4096;
 /** Chunk size used when streaming the ledger into running totals. */
 export const LEDGER_STREAM_CHUNK_BYTES = 64 * 1024;
-/** @deprecated Kept for backwards compatibility; the ledger now streams all records into running totals. */
+/** Hard ceiling on total bytes scanned from an untrusted workspace ledger per summarize() call. */
+export const MAX_LEDGER_SCAN_BYTES = 20 * 1024 * 1024;
+/** Hard ceiling on distinct keys retained per breakdown map to bound memory on untrusted ledgers. */
+export const MAX_BREAKDOWN_MAP_KEYS = 2000;
+/** @deprecated Kept for backwards compatibility; prefer LEDGER_STREAM_CHUNK_BYTES / MAX_LEDGER_SCAN_BYTES. */
 export const MAX_LEDGER_READ_BYTES = 5 * 1024 * 1024;
 export const DEFAULT_RECENT_LIMIT = 20;
 export const DEFAULT_NODE_LIMIT = 10;
@@ -196,12 +200,14 @@ function addBreakdownRow(
     groups: Map<string, UsageBreakdownRow>,
     key: string | undefined,
     record: UsageRecord,
+    maxKeys = MAX_BREAKDOWN_MAP_KEYS,
 ): void {
     if (key === undefined) return;
-    let row = groups.get(key);
+    const effectiveKey = groups.has(key) || groups.size < maxKeys ? key : '(other)';
+    let row = groups.get(effectiveKey);
     if (!row) {
-        row = { key, ...emptyUsageTotals() };
-        groups.set(key, row);
+        row = { key: effectiveKey, ...emptyUsageTotals() };
+        groups.set(effectiveKey, row);
     }
     addUsageToTotals(row, record);
 }
@@ -359,6 +365,7 @@ export interface UsageSummarizeOptions {
 
 export interface UsageLedgerOptions {
     maxReadBytes?: number;
+    maxScanBytes?: number;
 }
 
 /** Appends usage records to the workspace ledger and summarizes it (#84). */
@@ -369,10 +376,12 @@ export class UsageLedger implements UsageSink {
     private queue: Promise<void> = Promise.resolve();
     private writeError: string | undefined;
     private readonly streamChunkBytes: number;
+    private readonly maxScanBytes: number;
 
     constructor(workspaceRoot: string, options: UsageLedgerOptions = {}) {
         this.workspaceRoot = path.resolve(workspaceRoot);
         this.streamChunkBytes = clampLimit(options.maxReadBytes, LEDGER_STREAM_CHUNK_BYTES, MAX_LEDGER_READ_BYTES) || LEDGER_STREAM_CHUNK_BYTES;
+        this.maxScanBytes = clampLimit(options.maxScanBytes, MAX_LEDGER_SCAN_BYTES, MAX_LEDGER_SCAN_BYTES) || MAX_LEDGER_SCAN_BYTES;
     }
 
     get ledgerPath(): string {
@@ -435,7 +444,7 @@ export class UsageLedger implements UsageSink {
         }
     }
 
-    private async streamLedgerInto(acc: StreamingUsageAccumulator): Promise<{ skippedLines: number; error?: string }> {
+    private async streamLedgerInto(acc: StreamingUsageAccumulator): Promise<{ skippedLines: number; error?: string; scanWarning?: string }> {
         const paths = resolveSafeLedgerPaths(this.workspaceRoot, false);
         if (!paths) return { skippedLines: 0 };
         if ('error' in paths) return { skippedLines: 0, error: paths.error };
@@ -467,13 +476,16 @@ export class UsageLedger implements UsageSink {
             handle = await fs.promises.open(paths.ledgerPath, fs.constants.O_RDONLY | NOFOLLOW);
             const stat = await handle.stat();
             if (!stat.isFile()) return { skippedLines: 0, error: 'Usage ledger: ledger path is not a regular file.' };
-            const chunk = Buffer.alloc(Math.max(1024, Math.min(this.streamChunkBytes, stat.size || 1024)));
+            const scanLimit = Math.min(stat.size, this.maxScanBytes);
+            const scanTruncated = stat.size > this.maxScanBytes;
+            const chunk = Buffer.alloc(Math.max(1024, Math.min(this.streamChunkBytes, scanLimit || 1024)));
             let position = 0;
             let pending: Buffer[] = [];
             let pendingBytes = 0;
             let oversized = false;
-            while (position < stat.size) {
-                const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+            while (position < scanLimit) {
+                const toRead = Math.min(chunk.length, scanLimit - position);
+                const { bytesRead } = await handle.read(chunk, 0, toRead, position);
                 if (bytesRead === 0) break;
                 position += bytesRead;
                 let lineStart = 0;
@@ -503,10 +515,13 @@ export class UsageLedger implements UsageSink {
                     }
                 }
             }
-            if (pendingBytes > 0 || oversized) {
+            if (!scanTruncated && (pendingBytes > 0 || oversized)) {
                 ingestLine(oversized ? Buffer.alloc(0) : (pending.length === 1 ? pending[0] : Buffer.concat(pending)), oversized);
             }
-            return { skippedLines };
+            return {
+                skippedLines,
+                ...(scanTruncated ? { scanWarning: `Usage ledger exceeds the ${Math.round(this.maxScanBytes / (1024 * 1024)) || 1} MiB scan limit; totals reflect only the scanned portion.` } : {}),
+            };
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { skippedLines: 0 };
             return { skippedLines, error: `Usage ledger: read failed (${(error as NodeJS.ErrnoException).code ?? 'error'}).` };
@@ -519,8 +534,8 @@ export class UsageLedger implements UsageSink {
     async summarize(options: UsageSummarizeOptions = {}): Promise<UsageSummary> {
         await this.flush();
         const acc = createUsageAccumulator(options);
-        const { skippedLines, error } = await this.streamLedgerInto(acc);
-        const effectiveError = error ?? this.writeError;
+        const { skippedLines, error, scanWarning } = await this.streamLedgerInto(acc);
+        const effectiveError = error ?? scanWarning ?? this.writeError;
         if (error) {
             // When the ledger cannot be read, fall back to session records so the panel is not empty.
             return aggregateUsage(this.sessionRecords, this.sessionRecords, {

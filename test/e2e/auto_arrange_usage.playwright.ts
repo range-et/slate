@@ -150,7 +150,8 @@ test('Token usage chip and panel: request on load, empty, populated, error, refr
     await expect(panel.getByRole('button', { name: 'Close' })).toBeFocused();
     await clear(page);
     await page.keyboard.press('Delete');
-    expect((await messages(page)).filter(m => m.type === 'action')).toHaveLength(0);
+    await page.keyboard.press('Control+Enter');
+    expect((await messages(page)).filter(m => m.type === 'action' || m.type === 'runFlow')).toHaveLength(0);
 
     await page.keyboard.press('Escape');
     await expect(panel).toHaveCount(0);

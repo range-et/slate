@@ -25,9 +25,9 @@ export function UsageChip({ summary, onOpen }: { summary: UsageSummary | null; o
 }
 
 function TotalsCard({ title, totals, testId }: { title: string; totals: UsageTotals; testId: string }) {
-    return <section className="usage-panel__card" data-testid={testId} aria-label={`${title} usage`}>
-        <h3>{title}</h3>
-        <strong>{formatTokenCount(totals.totalTokens)}</strong>
+    return <section className="atomos-stat usage-panel__card" data-testid={testId} aria-label={`${title} usage`}>
+        <h3 className="atomos-stat__eyebrow">{title}</h3>
+        <strong className="atomos-stat__value">{formatTokenCount(totals.totalTokens)}</strong>
         <dl>
             <dt>Requests</dt><dd>{totals.requests}</dd>
             <dt>Prompt / completion</dt><dd>{formatTokenCount(totals.promptTokens)} / {formatTokenCount(totals.completionTokens)}</dd>
@@ -103,7 +103,7 @@ export function UsagePanel({ summary, onRefresh, onClose }: { summary: UsageSumm
             </p>
             {summary?.error && <p className="usage-panel__error" role="alert">{summary.error}</p>}
             {empty ? <p className="usage-panel__empty" data-testid="usage-empty">No LLM requests recorded yet. Forge or generate a node to start counting.</p> : <>
-                <div className="usage-panel__cards">
+                <div className="monad-matrix usage-panel__cards">
                     <TotalsCard title="Session" totals={summary!.session} testId="usage-session" />
                     <TotalsCard title="Today" totals={summary!.today} testId="usage-today" />
                     <TotalsCard title="All time" totals={summary!.allTime} testId="usage-all-time" />

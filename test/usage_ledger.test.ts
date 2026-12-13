@@ -222,6 +222,18 @@ describe('usage ledger', () => {
         expect(summary.byNode.some(row => row.key === 'earliest_node')).toBe(true);
         expect(summary.recent).toHaveLength(3);
         expect(summary.recent[0].nodeId).toBe('node_29');
+
+        // Hard scan ceiling stops early on oversized untrusted ledgers and surfaces an explicit warning.
+        const capped = await new UsageLedger(root, { maxReadBytes: 1024, maxScanBytes: 2048 }).summarize();
+        expect(capped.allTime.requests).toBeLessThan(30);
+        expect(capped.allTime.requests).toBeGreaterThan(0);
+        expect(capped.error).toMatch(/scan limit/i);
+
+        // Distinct breakdown keys are capped and overflow rolls into "(other)".
+        const many = Array.from({ length: 2050 }, (_, i) => rec({ nodeId: `u_${i}`, promptTokens: 1, completionTokens: 0 }));
+        const bounded = aggregateUsage(many, [], { nodeLimit: 5 });
+        expect(bounded.allTime.requests).toBe(2050);
+        expect(bounded.byNode[0]).toMatchObject({ key: '(other)', requests: 50 });
     });
 
     it('refuses a symlinked .slate directory and reports the error instead of writing through it', async () => {

@@ -2234,6 +2234,7 @@ function HarnessApp() {
 
     useEffect(() => {
         const handleRunShortcut = (event: KeyboardEvent) => {
+            if (healthOpen || usageOpen) return;
             if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                 const target = event.target as HTMLElement | null;
                 if (target?.matches('input, textarea, [contenteditable="true"]') || target?.closest('.cm-editor')) return;
@@ -2243,7 +2244,7 @@ function HarnessApp() {
         };
         window.addEventListener('keydown', handleRunShortcut);
         return () => window.removeEventListener('keydown', handleRunShortcut);
-    }, [scope.flow]);
+    }, [scope.flow, healthOpen, usageOpen]);
 
     useEffect(() => {
         if (!boardMenu) return;
