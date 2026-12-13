@@ -373,6 +373,9 @@ export class ForgeWorkerPool {
                     if (excluded.length >= this.workers.length) {
                         throw error;
                     }
+                    // Budget mismatch is a per-worker capability mismatch, not a transport failure;
+                    // do not burn failover attempts so larger-budget workers can still be tried.
+                    attempt -= 1;
                     continue;
                 }
                 const failureKind = classifyWorkerFailure(error);

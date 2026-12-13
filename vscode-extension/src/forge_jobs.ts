@@ -288,8 +288,18 @@ export class ForgeJobManager {
 
     private pruneCompletedJobs(): void {
         if (this.jobs.size <= this.maxRetainedJobs) return;
+        // First prune completed jobs whose manifest was safely persisted to disk.
         for (const [id, record] of this.jobs) {
             if (this.jobs.size <= this.maxRetainedJobs) break;
+            if (record.completed && !record.manifest.persistError) {
+                this.jobs.delete(id);
+            }
+        }
+        // Keep failed-save records recoverable in memory up to a hard 2x safety cap.
+        const hardCap = this.maxRetainedJobs * 2;
+        if (this.jobs.size <= hardCap) return;
+        for (const [id, record] of this.jobs) {
+            if (this.jobs.size <= hardCap) break;
             if (record.completed) {
                 this.jobs.delete(id);
             }

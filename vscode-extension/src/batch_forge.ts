@@ -628,7 +628,13 @@ async function forgeSingleTarget(
                     finishReason = undefined;
                     packetError = undefined;
                     activeOutputTokens = worker.config.outputTokens;
-                    activeInputBudgetTokens = worker.config.inputBudgetTokens;
+                    const contextHeadroom = worker.config.contextWindowTokens > worker.config.outputTokens
+                        ? worker.config.contextWindowTokens - worker.config.outputTokens
+                        : undefined;
+                    const effectiveInputBudget = worker.config.inputBudgetTokens !== undefined && contextHeadroom !== undefined
+                        ? Math.min(worker.config.inputBudgetTokens, contextHeadroom)
+                        : (worker.config.inputBudgetTokens ?? contextHeadroom);
+                    activeInputBudgetTokens = effectiveInputBudget;
                     let packet: GenerationPacket;
                     try {
                         packet = buildBoundedForgePacket(
@@ -637,7 +643,7 @@ async function forgeSingleTarget(
                             target.nodeId,
                             retryFeedback,
                             target.language,
-                            worker.config.inputBudgetTokens,
+                            effectiveInputBudget,
                             stubifyTarget,
                         );
                         lastEstimatedTokens = packet.estimatedInputTokens;
