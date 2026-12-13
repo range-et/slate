@@ -467,7 +467,7 @@ describe('Orchestration friction fixes (#90), headless ergonomics (#91), and con
     });
 
     it('Greptile regressions: root module naming, scoped compile by nodeId, collision-free test paths, sibling preservation, duplicate blind test namespacing, and class frame header clearance', async () => {
-        // 1. Root-level node uses projectModuleName(config.name) = "friction_proj" in both scoped compile & contract test export
+        // 1. Root-level node uses projectModuleName(config.name) = "friction_proj" and exact stamp matching does NOT pull in `increment/helper`
         await fs.writeFile(
             path.join(tmpDir, 'slate', 'nodes', 'inc.json'),
             JSON.stringify({
@@ -477,9 +477,19 @@ describe('Orchestration friction fixes (#90), headless ergonomics (#91), and con
             }, null, 2),
             'utf8',
         );
+        await fs.mkdir(path.join(tmpDir, 'slate', 'nodes', 'increment'), { recursive: true });
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'nodes', 'increment', 'helper.json'),
+            JSON.stringify({
+                slate: 3, name: 'helper', intent: 'Unrelated helper', contract: 'x + 2',
+                code: ['def helper(x: int) -> int:', '    return x + 2'],
+            }, null, 2),
+            'utf8',
+        );
         const scopedRoot = JSON.parse((await server.callTool('slate_compile', { nodeIds: ['inc'] })).content[0].text);
         expect(scopedRoot.ok).toBe(true);
-        expect(scopedRoot.writtenFiles).toContain('friction_proj.py');
+        expect(scopedRoot.writtenFiles).toEqual(['friction_proj.py']);
+        expect(scopedRoot.writtenFiles).not.toContain('increment.py');
 
         const rootExport = await exportContractTests({ workspaceRoot: tmpDir, nodeIds: ['inc'], outDir: 'tests' });
         expect(rootExport.ok).toBe(true);
@@ -487,18 +497,25 @@ describe('Orchestration friction fixes (#90), headless ergonomics (#91), and con
         const rootTestText = await fs.readFile(path.join(tmpDir, 'tests', 'test_friction_proj_contract.py'), 'utf8');
         expect(rootTestText).toContain('from friction_proj import inc');
 
-        // 2. Distinct modules mesh.build vs mesh_build write distinct test files without colliding
+        // 2. Distinct modules mesh.build vs mesh_build and a.mesh vs b.mesh produce unique flat pytest basenames
         await server.callTool('slate_define_stub', {
             stubs: [
                 { module: 'mesh/build', name: 'fn_a', signature: 'def fn_a(x: int) -> int', intent: 'A', cases: [{ inputs: { x: 1 }, expected: 1 }] },
                 { module: 'mesh_build', name: 'fn_b', signature: 'def fn_b(x: int) -> int', intent: 'B', cases: [{ inputs: { x: 2 }, expected: 2 }] },
+                { module: 'a/mesh', name: 'fn_c', signature: 'def fn_c(x: int) -> int', intent: 'C', cases: [{ inputs: { x: 3 }, expected: 3 }] },
+                { module: 'b/mesh', name: 'fn_d', signature: 'def fn_d(x: int) -> int', intent: 'D', cases: [{ inputs: { x: 4 }, expected: 4 }] },
             ],
         });
-        const distExport = await exportContractTests({ workspaceRoot: tmpDir, modules: ['mesh/build', 'mesh_build'], outDir: 'tests' });
+        const distExport = await exportContractTests({ workspaceRoot: tmpDir, modules: ['mesh/build', 'mesh_build', 'a/mesh', 'b/mesh'], outDir: 'tests' });
         expect(distExport.ok).toBe(true);
-        expect(distExport.writtenFiles).toEqual(['mesh/test_build_contract.py', 'test_mesh_build_contract.py']);
+        expect(distExport.writtenFiles).toEqual([
+            'test_a__mesh_contract.py',
+            'test_b__mesh_contract.py',
+            'test_mesh__build_contract.py',
+            'test_mesh_build_contract.py',
+        ]);
 
-        // 3. Scoped exportContractTests by single nodeId rebuilds complete affected module (preserves sibling round)
+        // 3. Scoped exportContractTests by single nodeId rebuilds complete affected module (preserves sibling round_val)
         await server.callTool('slate_define_stub', {
             stubs: [
                 { module: 'math_ops', name: 'clamp', signature: 'def clamp(x: int) -> int', intent: 'Clamp', cases: [{ inputs: { x: 1 }, expected: 1 }] },
@@ -512,12 +529,20 @@ describe('Orchestration friction fixes (#90), headless ergonomics (#91), and con
         expect(mathContract).toContain('test_structured_cases_clamp');
         expect(mathContract).toContain('test_structured_cases_round_val');
 
-        // 4. Blind test-forge namespaces duplicate test names across sibling nodes and preserves prior blocks on partial regeneration
+        // 4. Blind test-forge namespaces duplicate test names, rejects duplicate shared helpers without modifying disk, and drops deleted nodes on regen
         const dupeSrv = await startFakeJsonServer(() => ({
             payload: {
                 choices: [{
                     finish_reason: 'stop',
                     message: { content: 'def test_invalid_input():\n    assert True\n' },
+                }],
+            },
+        }));
+        const helperCollisionSrv = await startFakeJsonServer(() => ({
+            payload: {
+                choices: [{
+                    finish_reason: 'stop',
+                    message: { content: 'def _shared_helper():\n    return 1\n\ndef test_ok():\n    assert _shared_helper() == 1\n' },
                 }],
             },
         }));
@@ -534,7 +559,20 @@ describe('Orchestration friction fixes (#90), headless ergonomics (#91), and con
             expect(blindText).toContain('def test_clamp_invalid_input():');
             expect(blindText).toContain('def test_round_val_invalid_input():');
 
-            // Regenerating only clamp preserves round_val block
+            // Duplicate shared helper across siblings is rejected and leaves existing file untouched
+            const helperCollision = await forgeBlindTests({
+                workspaceRoot: tmpDir,
+                modules: ['math_ops'],
+                outDir: 'tests',
+                isTrusted: true,
+                llmOverride: { provider: 'openai-compatible', endpoint: helperCollisionSrv.url, model: 'm' },
+            });
+            expect(helperCollision.ok).toBe(false);
+            expect(helperCollision.diagnostics.some(d => d.message.includes('Duplicate top-level definition(s) [_shared_helper]'))).toBe(true);
+            const unchangedAfterCollision = await fs.readFile(path.join(tmpDir, 'tests', 'test_math_ops_blind.py'), 'utf8');
+            expect(unchangedAfterCollision).toBe(blindText);
+
+            // Regenerating only clamp preserves round_val block while round_val still exists
             const blindOne = await forgeBlindTests({
                 workspaceRoot: tmpDir,
                 nodeIds: ['math_ops/clamp'],
@@ -546,8 +584,23 @@ describe('Orchestration friction fixes (#90), headless ergonomics (#91), and con
             const blindAfterOne = await fs.readFile(path.join(tmpDir, 'tests', 'test_math_ops_blind.py'), 'utf8');
             expect(blindAfterOne).toContain('def test_clamp_invalid_input():');
             expect(blindAfterOne).toContain('def test_round_val_invalid_input():');
+
+            // Deleting round_val and regenerating math_ops drops round_val block and stale import
+            await fs.unlink(path.join(tmpDir, 'slate', 'nodes', 'math_ops', 'round_val.json'));
+            const blindAfterDelete = await forgeBlindTests({
+                workspaceRoot: tmpDir,
+                modules: ['math_ops'],
+                outDir: 'tests',
+                isTrusted: true,
+                llmOverride: { provider: 'openai-compatible', endpoint: dupeSrv.url, model: 'm' },
+            });
+            expect(blindAfterDelete.ok).toBe(true);
+            const blindClean = await fs.readFile(path.join(tmpDir, 'tests', 'test_math_ops_blind.py'), 'utf8');
+            expect(blindClean).toContain('from math_ops import clamp');
+            expect(blindClean).not.toContain('round_val');
         } finally {
             await dupeSrv.close();
+            await helperCollisionSrv.close();
         }
 
         // 5. Class frame auto-layout clears dynamic header (84 + decorators + fields + intent) and uses 148px row pitch

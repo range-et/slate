@@ -2853,7 +2853,7 @@ export class SlateMcpServer {
 
         const stripExt = (p: string) => p.replace(/\.(?:py|tsx?|jsx?|mjs|cjs)$/i, '');
         const scopePrefixes = new Set<string>();
-        const stampedTargets = new Set<string>();
+        const stampedNodeIds = new Set<string>();
         for (const mod of moduleFilters) {
             scopePrefixes.add(mod);
             scopePrefixes.add(stripExt(mod));
@@ -2862,8 +2862,8 @@ export class SlateMcpServer {
             const nodeObj = nodes.get(nid);
             const ownerId = nodeObj?.classOwner && nodes.has(nodeObj.classOwner) ? nodeObj.classOwner : undefined;
             const effectiveId = ownerId ?? nid;
-            stampedTargets.add(`slate: nodes/${nid}`);
-            if (ownerId) stampedTargets.add(`slate: nodes/${ownerId}`);
+            stampedNodeIds.add(nid);
+            if (ownerId) stampedNodeIds.add(ownerId);
             const effectiveNode = ownerId ? nodes.get(ownerId) : nodeObj;
             const modPathHint = typeof effectiveNode?.extra?.modulePath === 'string'
                 ? effectiveNode.extra.modulePath.trim().replace(/\\/g, '/').replace(/^\.\//, '')
@@ -2881,11 +2881,21 @@ export class SlateMcpServer {
             }
         }
 
+        const extractStampedNodeIds = (content: string): Set<string> => {
+            const found = new Set<string>();
+            for (const match of content.matchAll(/^[ \t]*(?:#|\/\/)[ \t]*slate:[ \t]*nodes\/([^\s#]+)[ \t]*$/gm)) {
+                found.add(match[1]);
+            }
+            return found;
+        };
+
         const matchesScope = (relFile: string): boolean => {
             if (!isScoped) return true;
-            const content = normalizedFiles.get(relFile) ?? '';
-            for (const stamp of stampedTargets) {
-                if (content.includes(stamp)) return true;
+            if (stampedNodeIds.size > 0) {
+                const fileStamps = extractStampedNodeIds(normalizedFiles.get(relFile) ?? '');
+                for (const targetId of stampedNodeIds) {
+                    if (fileStamps.has(targetId)) return true;
+                }
             }
             const stem = stripExt(relFile);
             for (const prefix of scopePrefixes) {

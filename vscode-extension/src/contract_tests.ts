@@ -182,10 +182,11 @@ function testRelPathForModule(moduleName: string, suffix: 'contract' | 'blind'):
         .split('.')
         .filter(Boolean)
         .map(seg => seg.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'mod');
-    if (parts.length <= 1) {
-        return `test_${parts[0] ?? 'project'}_${suffix}.py`;
-    }
-    return `${parts.slice(0, -1).join('/')}/test_${parts[parts.length - 1]}_${suffix}.py`;
+    // Join dotted package segments with `__` so `mesh.build` (`test_mesh__build_...`)
+    // never collides with `mesh_build` (`test_mesh_build_...`), and `a.mesh` vs `b.mesh`
+    // keep distinct pytest module basenames (`test_a__mesh_...` vs `test_b__mesh_...`).
+    const stem = parts.length > 0 ? parts.join('__') : 'project';
+    return `test_${stem}_${suffix}.py`;
 }
 
 function nodeTestPrefix(nodeId: string): string {
@@ -661,17 +662,30 @@ export async function forgeBlindTests(options: BlindTestForgeOptions): Promise<B
             continue;
         }
 
-        const mergedSymbols = new Set<string>(bucket.symbols);
         const mergedBlocks = new Map<string, string>();
         if (existing !== undefined) {
             const parsedExisting = parseExistingBlindBlocks(existing);
-            for (const sym of parsedExisting.symbols) mergedSymbols.add(sym);
             for (const [prevNodeId, prevBlock] of parsedExisting.blocks.entries()) {
+                // Only retain prior blocks for nodes that still exist in this module;
+                // drop deleted/renamed nodes so stale imports cannot break pytest loading.
+                const prevNode = nodes.get(prevNodeId);
+                if (!prevNode) continue;
+                if (pythonModuleNameForNode(prevNodeId, prevNode, nodes, config) !== moduleName) continue;
                 mergedBlocks.set(prevNodeId, prevBlock);
             }
         }
         for (const [newNodeId, newBlock] of bucket.blocksByNode.entries()) {
             mergedBlocks.set(newNodeId, newBlock);
+        }
+
+        // Rebuild imports strictly from the blocks that remain in the module.
+        const mergedSymbols = new Set<string>();
+        for (const remainingNodeId of mergedBlocks.keys()) {
+            const nodeObj = nodes.get(remainingNodeId);
+            if (!nodeObj) continue;
+            const ownerObj = nodeObj.classOwner ? nodes.get(nodeObj.classOwner) : undefined;
+            const sym = ownerObj ? ownerObj.name : nodeObj.name;
+            if (PY_IDENT_RE.test(sym)) mergedSymbols.add(sym);
         }
 
         const symbolsSorted = Array.from(mergedSymbols).sort();
