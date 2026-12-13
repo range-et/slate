@@ -271,6 +271,45 @@ describe('Decision reviewer validation & adapters (#83)', () => {
             promptTokens: 310,
             completionTokens: 0,
         });
+
+        // Boundary & invalid OpenRouter Decisions responses: noul p=0.5 -> true, choice fallback to confidence,
+        // and out-of-range / missing / unknown-choice answers rejected cleanly.
+        let nextOrBody: unknown = {
+            answers: {
+                q_bool: { type: 'noul', probability: 0.5 },
+                q_choice: { type: 'choice', choice: 'B', confidence: 0.74 },
+            },
+        };
+        const edgeOrServer = http.createServer((req, res) => {
+            req.on('data', () => {});
+            req.on('end', () => {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify(nextOrBody));
+            });
+        });
+        await new Promise<void>(resolve => edgeOrServer.listen(0, '127.0.0.1', resolve));
+        servers.push(edgeOrServer);
+        const edgePort = (edgeOrServer.address() as { port: number }).port;
+        const edgeJev = new JevDecisionProvider({
+            provider: 'jev',
+            endpoint: `http://127.0.0.1:${edgePort}/api/alpha/decisions`,
+            model: 'typesafe/jev-1.14',
+            timeoutMs: 5000,
+        });
+        const edgeQs = [
+            { id: 'q_bool', prompt: 'Bool?', choices: ['true', 'false'] },
+            { id: 'q_choice', prompt: 'Pick?', choices: ['A', 'B'] },
+        ];
+        expect(await edgeJev.decide(state, edgeQs)).toEqual([
+            { questionId: 'q_bool', answer: 'true', probability: 0.5 },
+            { questionId: 'q_choice', answer: 'B', probability: 0.74 },
+        ]);
+        nextOrBody = { answers: { q_bool: { type: 'noul', probability: 1.2 }, q_choice: { type: 'choice', choice: 'A', confidence: 0.8 } } };
+        await expect(edgeJev.decide(state, edgeQs)).rejects.toThrow(/\[0, 1\]/);
+        nextOrBody = { answers: { q_bool: { type: 'noul', probability: 0.8 }, q_choice: { type: 'choice', choice: 'Z', confidence: 0.8 } } };
+        await expect(edgeJev.decide(state, edgeQs)).rejects.toThrow(/outside declared choices/);
+        nextOrBody = { answers: { q_bool: { type: 'noul', probability: 0.8 } } };
+        await expect(edgeJev.decide(state, edgeQs)).rejects.toThrow(/omitted answer/);
     });
 
     it('handles reviewer timeouts, cancellation, malformed JSON, and invalid non-HTTPS endpoints safely', async () => {
