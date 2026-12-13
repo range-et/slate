@@ -1,0 +1,81 @@
+{
+  "slate": 3,
+  "name": "checkMergeFingerprint",
+  "language": "typescript",
+  "intent": "Check whether a target node's current source hash still matches the stub hash captured when an async forge job started.",
+  "contract": "If currentHash === null or currentHash.trim() === '', return 'missing'. If currentHash === expectedHash, return 'ok'. Otherwise return 'conflict'. Pure.",
+  "cases": [
+    {
+      "name": "matches",
+      "inputs": [
+        "sha256:abc",
+        "sha256:abc"
+      ],
+      "expected": "ok"
+    },
+    {
+      "name": "modified mid-job",
+      "inputs": [
+        "sha256:abc",
+        "sha256:def"
+      ],
+      "expected": "conflict"
+    },
+    {
+      "name": "deleted mid-job",
+      "inputs": [
+        "sha256:abc",
+        null
+      ],
+      "expected": "missing"
+    },
+    {
+      "name": "blank hash is missing",
+      "inputs": [
+        "sha256:abc",
+        "  "
+      ],
+      "expected": "missing"
+    }
+  ],
+  "check": [
+    "test('checkMergeFingerprint', () => {",
+    "    // Case \"matches\"",
+    "    expect(checkMergeFingerprint(\"sha256:abc\", \"sha256:abc\")).toBe('ok');",
+    "    ",
+    "    // Case \"modified mid-job\"",
+    "    expect(checkMergeFingerprint(\"sha256:abc\", \"sha256:def\")).toBe('conflict');",
+    "    ",
+    "    // Case \"deleted mid-job\"",
+    "    expect(checkMergeFingerprint(\"sha256:abc\", null)).toBe('missing');",
+    "    ",
+    "    // Case \"blank hash is missing\"",
+    "    expect(checkMergeFingerprint(\"sha256:abc\", \"  \")).toBe('missing');",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "forge/checkMergeFingerprint",
+    "state": "passed",
+    "timestamp": 1797138912406,
+    "sourceHash": "sha256:28a276f4c026e574fe6652964787eecab4d662688be3a4c3551e1c59c3cffd24",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "forge_pool_core.ts",
+  "exported": true,
+  "code": [
+    "export function checkMergeFingerprint(expectedHash: string, currentHash: string | null): 'ok' | 'conflict' | 'missing' {",
+    "    if (currentHash === null || currentHash.trim() === '') {",
+    "        return 'missing';",
+    "    }",
+    "    if (currentHash === expectedHash) {",
+    "        return 'ok';",
+    "    }",
+    "    return 'conflict';",
+    "}"
+  ]
+}

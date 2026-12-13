@@ -1,0 +1,117 @@
+{
+  "slate": 3,
+  "name": "computeJobStatus",
+  "language": "typescript",
+  "intent": "Roll up per-node forge job states into a single overall job status.",
+  "contract": "Empty -> 'completed'. Any 'forging'|'verifying' -> 'running'. All 'queued' -> 'queued'. Any 'queued' -> 'running'. All 'cancelled' -> 'cancelled'. All in {'merged','passed','skipped'} -> 'completed'. Any in {'merged','passed'} -> 'partial'. Any 'cancelled' -> 'cancelled'. Else 'failed'.",
+  "cases": [
+    {
+      "inputs": [
+        []
+      ],
+      "expected": "completed"
+    },
+    {
+      "inputs": [
+        [
+          "queued",
+          "queued"
+        ]
+      ],
+      "expected": "queued"
+    },
+    {
+      "inputs": [
+        [
+          "merged",
+          "forging"
+        ]
+      ],
+      "expected": "running"
+    },
+    {
+      "inputs": [
+        [
+          "merged",
+          "skipped"
+        ]
+      ],
+      "expected": "completed"
+    },
+    {
+      "inputs": [
+        [
+          "merged",
+          "conflict"
+        ]
+      ],
+      "expected": "partial"
+    },
+    {
+      "inputs": [
+        [
+          "failed",
+          "cancelled"
+        ]
+      ],
+      "expected": "cancelled"
+    },
+    {
+      "inputs": [
+        [
+          "failed"
+        ]
+      ],
+      "expected": "failed"
+    }
+  ],
+  "check": [
+    "test('computeJobStatus', () => {",
+    "    expect(computeJobStatus([])).toBe('completed');",
+    "    expect(computeJobStatus([\"queued\", \"queued\"])).toBe('queued');",
+    "    expect(computeJobStatus([\"merged\", \"forging\"])).toBe('running');",
+    "    expect(computeJobStatus([\"merged\", \"skipped\"])).toBe('completed');",
+    "    expect(computeJobStatus([\"merged\", \"conflict\"])).toBe('partial');",
+    "    expect(computeJobStatus([\"failed\", \"cancelled\"])).toBe('cancelled');",
+    "    expect(computeJobStatus([\"failed\"])).toBe('failed');",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "forge/computeJobStatus",
+    "state": "passed",
+    "timestamp": 1797138956076,
+    "sourceHash": "sha256:e9d095da1c28f64fbfc6636d0263faa1b03aa784437c472c9ddb0899b01b4269",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2,
+    "retryCount": 3
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "forge_pool_core.ts",
+  "exported": true,
+  "code": [
+    "export function computeJobStatus(nodeStates: string[]): 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled' {",
+    "    if (nodeStates.length === 0) return 'completed';",
+    "    ",
+    "    const states = new Set(nodeStates);",
+    "    ",
+    "    if (states.has('forging') || states.has('verifying')) return 'running';",
+    "    if (states.size === 1 && states.has('queued')) return 'queued';",
+    "    if (states.has('queued')) return 'running';",
+    "    if (states.size === 1 && states.has('cancelled')) return 'cancelled';",
+    "    ",
+    "    const mergedPassedSkipped = new Set(['merged', 'passed', 'skipped']);",
+    "    const allMergedPassedSkipped = [...states].every(s => mergedPassedSkipped.has(s));",
+    "    if (allMergedPassedSkipped) return 'completed';",
+    "    ",
+    "    const hasMergedOrPassed = states.has('merged') || states.has('passed');",
+    "    if (hasMergedOrPassed) return 'partial';",
+    "    ",
+    "    if (states.has('cancelled')) return 'cancelled';",
+    "    ",
+    "    return 'failed';",
+    "}"
+  ]
+}

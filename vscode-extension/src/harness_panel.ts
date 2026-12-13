@@ -6,6 +6,7 @@ import * as vscode from 'vscode';
 
 import { BatchForgeStatus, BoardNote, FlowExecutionSnapshot, FlowInstance, FlowRegion, HarnessDocument, HarnessSnapshot, LiveModeState, LlamaHealthStatus, NodeGuardrailsReport, NodeVerificationResult, ParsedUnit, SlateFlow, SourceProposal, TestCase } from './harness_protocol';
 import { batchForgeWorkspace } from './batch_forge';
+import { checkMergeFingerprint } from './generated/forge_pool_core';
 import { checkGenerationSlot, clampForgeConcurrency, summarizeBatchForge } from './forge_concurrency';
 import { buildForgePacket, buildGenerationPacket, ForgeOptions, GenerationPacket, normalizeNeighborSignature, parseForgeCandidate, stripModelEnvelope, validateForgeCandidate } from './generation';
 import {
@@ -2992,6 +2993,19 @@ export class HarnessPanel implements vscode.Disposable {
                 fallbackLlm: fallback,
                 signal: controller.signal,
                 usageSink: this.usageLedger(),
+                writeNode: async (nodeId, mergedNode, expectedHash) => {
+                    let current: SlateNode;
+                    try {
+                        current = await this.folder.readNode(nodeId);
+                    } catch {
+                        return 'missing';
+                    }
+                    const currentHash = sourceHash(codeText(current));
+                    const check = checkMergeFingerprint(expectedHash, currentHash);
+                    if (check !== 'ok') return check;
+                    await this.folder.writeNode(nodeId, mergedNode);
+                    return 'merged';
+                },
                 onNodeForged: async () => {
                     this.scheduleRefresh(50);
                 },

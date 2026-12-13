@@ -5,6 +5,7 @@ import * as readline from 'readline';
 import { randomUUID } from 'crypto';
 
 import { batchForgeWorkspace, compactBatchForgeResult } from '../batch_forge';
+import { ForgeJobManager } from '../forge_jobs';
 import { UsageLedger } from '../usage_ledger';
 import { verifyProjectCi } from '../ci_verifier';
 import {
@@ -651,6 +652,107 @@ export const MCP_TOOLS = [
                     description: 'Optional env var name override for Bearer auth (never a raw key).',
                 },
             },
+        },
+    },
+    {
+        name: 'slate_forge_submit',
+        description: 'Submit a non-blocking asynchronous forge job (#81) backed by a per-job staging overlay (.slate/staging/<jobId>/) and worker pool (#80). Returns immediately with jobId so the frontier can keep stubbing while workers forge and auto-merge verified nodes with fingerprint conflict checks.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                nodeIds: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Optional list of node IDs to forge. If omitted, selects all unlocked unimplemented atomic stubs.',
+                },
+                allStubs: {
+                    type: 'boolean',
+                    description: 'When true (or when nodeIds is omitted), select all unlocked unimplemented atomic stubs.',
+                },
+                concurrency: {
+                    type: 'number',
+                    description: 'Optional parallel worker count override (1-16).',
+                },
+                maxRevisions: {
+                    type: 'number',
+                    description: 'Optional max forge/verify attempts per node (1-5, default 3).',
+                },
+                verify: {
+                    type: 'boolean',
+                    description: 'Run verification before staging/merging (default true).',
+                },
+                autoMerge: {
+                    type: 'boolean',
+                    description: 'Automatically merge verified staged nodes into slate/nodes/ after fingerprint check (default true).',
+                },
+                overwrite: {
+                    type: 'boolean',
+                    description: 'Allow regenerating nodes that already have non-stub implementations (default false).',
+                },
+                provider: {
+                    type: 'string',
+                    enum: ['llama.cpp', 'ollama', 'openrouter', 'openai-compatible'],
+                    description: 'Optional per-job provider override.',
+                },
+                endpoint: {
+                    type: 'string',
+                    description: 'Optional per-job endpoint override.',
+                },
+                model: {
+                    type: 'string',
+                    description: 'Optional per-job model override.',
+                },
+                apiKeyEnv: {
+                    type: 'string',
+                    description: 'Optional env var name override for Bearer auth (never a raw key).',
+                },
+            },
+        },
+    },
+    {
+        name: 'slate_forge_status',
+        description: 'Poll per-node status (queued, forging, verifying, passed, failed, merged, conflict, cancelled, skipped) for an async forge job submitted via slate_forge_submit.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                jobId: {
+                    type: 'string',
+                    description: 'The jobId returned by slate_forge_submit.',
+                },
+            },
+            required: ['jobId'],
+        },
+    },
+    {
+        name: 'slate_forge_results',
+        description: 'Retrieve compact (or verbose) results digest for an async forge job submitted via slate_forge_submit.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                jobId: {
+                    type: 'string',
+                    description: 'The jobId returned by slate_forge_submit.',
+                },
+                verbose: {
+                    type: 'boolean',
+                    description: 'Return full raw verification payloads instead of compact digests (default false).',
+                },
+            },
+            required: ['jobId'],
+        },
+    },
+    {
+        name: 'slate_forge_cancel',
+        description: 'Cancel an active async forge job and clean up its staged node files without modifying slate/nodes/.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                jobId: {
+                    type: 'string',
+                    description: 'The jobId returned by slate_forge_submit.',
+                },
+            },
+            required: ['jobId'],
         },
     },
     {
@@ -2084,6 +2186,86 @@ export class SlateMcpServer {
         return compactBatchForgeResult(result);
     }
 
+    private forgeJobsInstance: ForgeJobManager | undefined;
+
+    /** Shared per-workspace async forge job manager (#81). */
+    private forgeJobs(): ForgeJobManager {
+        this.forgeJobsInstance ??= new ForgeJobManager(this.workspaceRoot);
+        return this.forgeJobsInstance;
+    }
+
+    /** Tool: slate_forge_submit */
+    async toolForgeSubmit(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+        this.assertNoSecretArgs(args, 'slate_forge_submit');
+        const provider = this.parseProviderArg(args.provider);
+        const apiKeyEnv = this.parseEnvVarArg(args.apiKeyEnv);
+
+        let endpoint: string | undefined;
+        if (typeof args.endpoint === 'string' && args.endpoint.trim()) {
+            const trimmed = args.endpoint.trim();
+            validateLlmEndpointUrl(trimmed);
+            endpoint = trimmed;
+        }
+
+        const hasLlmOverride = Boolean(
+            provider || endpoint || args.model || apiKeyEnv
+            || typeof args.timeoutSeconds === 'number' || typeof args.outputTokens === 'number',
+        );
+        const llmOverride: LlmConfigInput | undefined = hasLlmOverride
+            ? {
+                ...(provider ? { provider } : {}),
+                ...(endpoint ? { endpoint } : {}),
+                ...(typeof args.model === 'string' && args.model.trim() ? { model: args.model.trim() } : {}),
+                ...(apiKeyEnv ? { apiKeyEnv } : {}),
+                ...(typeof args.timeoutSeconds === 'number' ? { timeoutSeconds: args.timeoutSeconds } : {}),
+                ...(typeof args.outputTokens === 'number' ? { outputTokens: args.outputTokens } : {}),
+            }
+            : undefined;
+
+        const submitted = await this.forgeJobs().submit({
+            nodeIds: Array.isArray(args.nodeIds) ? args.nodeIds.filter((x): x is string => typeof x === 'string') : undefined,
+            allStubs: typeof args.allStubs === 'boolean' ? args.allStubs : undefined,
+            concurrency: typeof args.concurrency === 'number' ? args.concurrency : undefined,
+            maxRevisions: typeof args.maxRevisions === 'number' ? args.maxRevisions : undefined,
+            verify: typeof args.verify === 'boolean' ? args.verify : undefined,
+            autoMerge: typeof args.autoMerge === 'boolean' ? args.autoMerge : undefined,
+            overwrite: typeof args.overwrite === 'boolean' ? args.overwrite : undefined,
+            isTrusted: this.isWorkspaceTrusted(),
+            approvedCredentialPairings: this.getApprovedCredentialPairings(),
+            fallbackLlm: this.bridge?.getLlamaConfig ? this.bridge.getLlamaConfig() : undefined,
+            llmOverride,
+            usageSink: this.usageLedger(),
+            onNodeForged: this.bridge?.onStubDefined
+                ? async nodeId => { await this.bridge!.onStubDefined!(nodeId); }
+                : undefined,
+        });
+        return submitted as unknown as Record<string, unknown>;
+    }
+
+    /** Tool: slate_forge_status */
+    async toolForgeStatus(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+        if (typeof args.jobId !== 'string' || !args.jobId.trim()) {
+            throw new Error('slate_forge_status requires a non-empty string "jobId".');
+        }
+        return this.forgeJobs().status(args.jobId.trim()) as unknown as Record<string, unknown>;
+    }
+
+    /** Tool: slate_forge_results */
+    async toolForgeResults(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+        if (typeof args.jobId !== 'string' || !args.jobId.trim()) {
+            throw new Error('slate_forge_results requires a non-empty string "jobId".');
+        }
+        return this.forgeJobs().results(args.jobId.trim(), { verbose: args.verbose === true });
+    }
+
+    /** Tool: slate_forge_cancel */
+    async toolForgeCancel(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+        if (typeof args.jobId !== 'string' || !args.jobId.trim()) {
+            throw new Error('slate_forge_cancel requires a non-empty string "jobId".');
+        }
+        return this.forgeJobs().cancel(args.jobId.trim()) as unknown as Record<string, unknown>;
+    }
+
     private usageLedgerInstance: UsageLedger | undefined;
 
     /** Per-workspace token ledger shared by slate_forge_batch and slate_usage (#84). */
@@ -2621,6 +2803,18 @@ export class SlateMcpServer {
                     break;
                 case 'slate_forge_batch':
                     result = await this.runSerialized(() => this.toolForgeBatch(args as any));
+                    break;
+                case 'slate_forge_submit':
+                    result = await this.toolForgeSubmit(args as any);
+                    break;
+                case 'slate_forge_status':
+                    result = await this.toolForgeStatus(args as any);
+                    break;
+                case 'slate_forge_results':
+                    result = await this.toolForgeResults(args as any);
+                    break;
+                case 'slate_forge_cancel':
+                    result = await this.toolForgeCancel(args as any);
                     break;
                 case 'slate_references':
                     result = await this.toolReferences(args as any);

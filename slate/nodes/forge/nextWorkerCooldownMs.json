@@ -1,0 +1,99 @@
+{
+  "slate": 3,
+  "name": "nextWorkerCooldownMs",
+  "language": "typescript",
+  "intent": "Compute a deterministic bounded cooldown delay in milliseconds before retrying a worker that failed with rate_limit, timeout, or transport error.",
+  "contract": "Let failures = Math.max(1, Number.isFinite(consecutiveFailures) ? Math.trunc(consecutiveFailures) : 1). Let safeBase = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 0. Let safeMax = Number.isFinite(maxMs) && maxMs > 0 ? maxMs : 0. Multiplier: rate_limit -> 2, timeout -> 1.5, transport -> 1. raw = Math.round(safeBase * multiplier * (2 ** Math.min(failures - 1, 6))). Return Math.min(safeMax, Math.max(0, raw)). Pure.",
+  "cases": [
+    {
+      "name": "transport first failure",
+      "inputs": [
+        "transport",
+        1,
+        1000,
+        30000
+      ],
+      "expected": 1000
+    },
+    {
+      "name": "rate_limit first failure",
+      "inputs": [
+        "rate_limit",
+        1,
+        1000,
+        30000
+      ],
+      "expected": 2000
+    },
+    {
+      "name": "timeout second failure",
+      "inputs": [
+        "timeout",
+        2,
+        1000,
+        30000
+      ],
+      "expected": 3000
+    },
+    {
+      "name": "clamped to maxMs",
+      "inputs": [
+        "rate_limit",
+        10,
+        1000,
+        15000
+      ],
+      "expected": 15000
+    },
+    {
+      "name": "zero base yields zero",
+      "inputs": [
+        "transport",
+        3,
+        0,
+        10000
+      ],
+      "expected": 0
+    }
+  ],
+  "check": [
+    "test('nextWorkerCooldownMs', () => {",
+    "    expect(nextWorkerCooldownMs('transport', 1, 1000, 30000)).toBe(1000);",
+    "    expect(nextWorkerCooldownMs('rate_limit', 1, 1000, 30000)).toBe(2000);",
+    "    expect(nextWorkerCooldownMs('timeout', 2, 1000, 30000)).toBe(3000);",
+    "    expect(nextWorkerCooldownMs('rate_limit', 10, 1000, 15000)).toBe(15000);",
+    "    expect(nextWorkerCooldownMs('transport', 3, 0, 10000)).toBe(0);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "forge/nextWorkerCooldownMs",
+    "state": "passed",
+    "timestamp": 1797138914101,
+    "sourceHash": "sha256:2609841ebc8e38360747987db28acda19dc1066dd6b98cb4e599a647833685f6",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "forge_pool_core.ts",
+  "exported": true,
+  "code": [
+    "export function nextWorkerCooldownMs(kind: 'rate_limit' | 'timeout' | 'transport', consecutiveFailures: number, baseMs: number, maxMs: number): number {",
+    "    const failures = Math.max(1, Number.isFinite(consecutiveFailures) ? Math.trunc(consecutiveFailures) : 1);",
+    "    const safeBase = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 0;",
+    "    const safeMax = Number.isFinite(maxMs) && maxMs > 0 ? maxMs : 0;",
+    "    ",
+    "    let multiplier = 1.0;",
+    "    if (kind === 'rate_limit') multiplier = 2.0;",
+    "    else if (kind === 'timeout') multiplier = 1.5;",
+    "    else if (kind === 'transport') multiplier = 1.0;",
+    "    ",
+    "    const exponent = Math.min(failures - 1, 6);",
+    "    const raw = Math.round(safeBase * multiplier * (2 ** exponent));",
+    "    ",
+    "    return Math.min(safeMax, Math.max(0, raw));",
+    "}"
+  ]
+}

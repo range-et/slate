@@ -1,0 +1,175 @@
+{
+  "slate": 3,
+  "name": "selectNextWorker",
+  "language": "typescript",
+  "intent": "Pick the least-busy eligible worker ID, respecting concurrency, cooldowns, weights, and exclusions.",
+  "contract": "Eligible: !excludeIds.includes(w.id), w.concurrency >= 1, w.inFlight < w.concurrency, w.cooldownUntilMs <= nowMs. Score by w.inFlight / (w.concurrency * Math.max(1, w.weight)) asc; break ties by w.inFlight asc, Math.max(1, w.weight) desc, w.id asc. Return null if none.",
+  "context": [
+    "forge/WorkerSlot"
+  ],
+  "cases": [
+    {
+      "inputs": [
+        [],
+        1000,
+        []
+      ],
+      "expected": null
+    },
+    {
+      "inputs": [
+        [
+          {
+            "id": "w1",
+            "concurrency": 4,
+            "weight": 1,
+            "inFlight": 2,
+            "cooldownUntilMs": 0
+          },
+          {
+            "id": "w2",
+            "concurrency": 4,
+            "weight": 1,
+            "inFlight": 1,
+            "cooldownUntilMs": 0
+          }
+        ],
+        1000,
+        []
+      ],
+      "expected": "w2"
+    },
+    {
+      "inputs": [
+        [
+          {
+            "id": "w1",
+            "concurrency": 2,
+            "weight": 1,
+            "inFlight": 0,
+            "cooldownUntilMs": 0
+          },
+          {
+            "id": "w2",
+            "concurrency": 2,
+            "weight": 1,
+            "inFlight": 0,
+            "cooldownUntilMs": 2000
+          },
+          {
+            "id": "w3",
+            "concurrency": 2,
+            "weight": 1,
+            "inFlight": 1,
+            "cooldownUntilMs": 0
+          }
+        ],
+        1000,
+        [
+          "w1"
+        ]
+      ],
+      "expected": "w3"
+    },
+    {
+      "inputs": [
+        [
+          {
+            "id": "z",
+            "concurrency": 4,
+            "weight": 1,
+            "inFlight": 0,
+            "cooldownUntilMs": 0
+          },
+          {
+            "id": "b",
+            "concurrency": 4,
+            "weight": 3,
+            "inFlight": 0,
+            "cooldownUntilMs": 0
+          },
+          {
+            "id": "a",
+            "concurrency": 4,
+            "weight": 3,
+            "inFlight": 0,
+            "cooldownUntilMs": 0
+          }
+        ],
+        1000,
+        []
+      ],
+      "expected": "a"
+    }
+  ],
+  "check": [
+    "test('selectNextWorker', () => {",
+    "    // case_1",
+    "    expect(selectNextWorker([], 1000, [])).toBe(null);",
+    "",
+    "    // case_2",
+    "    expect(selectNextWorker([",
+    "        { id: \"w1\", concurrency: 4, weight: 1, inFlight: 2, cooldownUntilMs: 0 },",
+    "        { id: \"w2\", concurrency: 4, weight: 1, inFlight: 1, cooldownUntilMs: 0 }",
+    "    ], 1000, [])).toBe(\"w2\");",
+    "",
+    "    // case_3",
+    "    expect(selectNextWorker([",
+    "        { id: \"w1\", concurrency: 2, weight: 1, inFlight: 0, cooldownUntilMs: 0 },",
+    "        { id: \"w2\", concurrency: 2, weight: 1, inFlight: 0, cooldownUntilMs: 2000 },",
+    "        { id: \"w3\", concurrency: 2, weight: 1, inFlight: 1, cooldownUntilMs: 0 }",
+    "    ], 1000, [\"w1\"])).toBe(\"w3\");",
+    "",
+    "    // case_4",
+    "    expect(selectNextWorker([",
+    "        { id: \"z\", concurrency: 4, weight: 1, inFlight: 0, cooldownUntilMs: 0 },",
+    "        { id: \"b\", concurrency: 4, weight: 3, inFlight: 0, cooldownUntilMs: 0 },",
+    "        { id: \"a\", concurrency: 4, weight: 3, inFlight: 0, cooldownUntilMs: 0 }",
+    "    ], 1000, [])).toBe(\"a\");",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "forge/selectNextWorker",
+    "state": "passed",
+    "timestamp": 1797138937394,
+    "sourceHash": "sha256:de9d27fe6bbd2128d7e8931dbf80aef4a10ffc14e46598f27a565dd05423ec7b",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "forge_pool_core.ts",
+  "exported": true,
+  "code": [
+    "export function selectNextWorker(workers: WorkerSlot[], nowMs: number, excludeIds: string[]): string | null {",
+    "    if (workers.length === 0) return null;",
+    "",
+    "    const eligible = workers.filter(w => ",
+    "        !excludeIds.includes(w.id) &&",
+    "        w.concurrency >= 1 &&",
+    "        w.inFlight < w.concurrency &&",
+    "        w.cooldownUntilMs <= nowMs",
+    "    );",
+    "",
+    "    if (eligible.length === 0) return null;",
+    "",
+    "    const scored = eligible.map(w => ({",
+    "        id: w.id,",
+    "        score: w.inFlight / (w.concurrency * Math.max(1, w.weight)),",
+    "        inFlight: w.inFlight,",
+    "        weight: Math.max(1, w.weight)",
+    "    }));",
+    "",
+    "    scored.sort((a, b) => {",
+    "        if (a.score !== b.score) return a.score - b.score;",
+    "        if (a.inFlight !== b.inFlight) return a.inFlight - b.inFlight;",
+    "        if (a.weight !== b.weight) return b.weight - a.weight;",
+    "        return a.id.localeCompare(b.id);",
+    "    });",
+    "",
+    "    return scored[0].id;",
+    "}"
+  ]
+}

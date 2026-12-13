@@ -112,7 +112,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             });
         });
 
-        it('tools/list enumerates all 15 required frontier architect tools', async () => {
+        it('tools/list enumerates all 19 required frontier architect tools', async () => {
             const resp = await server.handleRequest({
                 jsonrpc: '2.0',
                 id: 3,
@@ -120,7 +120,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             });
             expect(resp).not.toBeNull();
             const tools = (resp as any).result.tools;
-            expect(tools).toHaveLength(15);
+            expect(tools).toHaveLength(19);
             const toolNames = tools.map((t: any) => t.name);
             expect(toolNames).toEqual([
                 'slate_find',
@@ -133,6 +133,10 @@ describe('Frontier Architect MCP Server (S-510)', () => {
                 'slate_llm_status',
                 'slate_configure_llm',
                 'slate_forge_batch',
+                'slate_forge_submit',
+                'slate_forge_status',
+                'slate_forge_results',
+                'slate_forge_cancel',
                 'slate_references',
                 'slate_compile',
                 'slate_verify_ci',
@@ -1107,6 +1111,69 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             } finally {
                 if (prevEnv === undefined) delete process.env.SLATE_MCP_BATCH_KEY;
                 else process.env.SLATE_MCP_BATCH_KEY = prevEnv;
+                await fakeServer.close();
+            }
+        }, 20_000);
+
+        it('slate_forge_submit runs non-blocking while frontier keeps stubbing, then polls status/results and supports cancel (#81)', async () => {
+            server.setBridge({
+                isWorkspaceTrusted: () => true,
+                getApprovedCredentialPairings: () => approvedPairings,
+            });
+            await server.callTool('slate_define_stub', {
+                name: 'double_it',
+                signature: 'def double_it(x: int) -> int',
+                intent: 'Double an integer',
+                contract: 'Returns x * 2',
+                cases: [{ name: 'c1', input: { x: 3 }, expected: 6 }],
+            });
+
+            const fakeServer = await startFakeLlamaServer(
+                ['### Implementation\n```python\ndef double_it(x: int) -> int:\n    return x * 2\n```\n\n### Unit Check\n```python\ndef test_double_it():\n    assert double_it(3) == 6\n```'],
+                { delayMs: 60 },
+            );
+            try {
+                const submitRes = await server.callTool('slate_forge_submit', {
+                    nodeIds: ['double_it'],
+                    endpoint: fakeServer.url,
+                    model: 'qwen-local',
+                    verify: false,
+                });
+                expect(submitRes.isError).toBe(false);
+                const submitted = JSON.parse(submitRes.content[0].text);
+                expect(submitted).toMatchObject({ ok: true, total: 1, nodes: ['double_it'] });
+                expect(typeof submitted.jobId).toBe('string');
+
+                // Frontier can immediately define another stub while the async forge job is running.
+                const concurrentStub = await server.callTool('slate_define_stub', {
+                    name: 'triple_it',
+                    signature: 'def triple_it(x: int) -> int',
+                    intent: 'Triple an integer',
+                });
+                expect(concurrentStub.isError).toBe(false);
+
+                // Poll status until done.
+                let status: any;
+                const deadline = Date.now() + 10_000;
+                while (Date.now() < deadline) {
+                    const sRes = await server.callTool('slate_forge_status', { jobId: submitted.jobId });
+                    expect(sRes.isError).toBe(false);
+                    status = JSON.parse(sRes.content[0].text);
+                    if (status.done) break;
+                    await new Promise(resolve => setTimeout(resolve, 30));
+                }
+                expect(status?.done).toBe(true);
+                expect(status?.status).toBe('completed');
+                expect(status?.counts.merged).toBe(1);
+
+                const resPayload = await server.callTool('slate_forge_results', { jobId: submitted.jobId });
+                expect(resPayload.isError).toBe(false);
+                expect(JSON.parse(resPayload.content[0].text)).toMatchObject({ ok: true, forgedCount: 1, done: true, ready: true });
+
+                const cancelDone = await server.callTool('slate_forge_cancel', { jobId: submitted.jobId });
+                expect(cancelDone.isError).toBe(false);
+                expect(JSON.parse(cancelDone.content[0].text)).toMatchObject({ ok: true, cancelled: false });
+            } finally {
                 await fakeServer.close();
             }
         }, 20_000);

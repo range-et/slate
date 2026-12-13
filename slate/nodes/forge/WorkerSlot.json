@@ -1,0 +1,15 @@
+{
+  "slate": 3,
+  "name": "WorkerSlot",
+  "language": "typescript",
+  "kind": "type",
+  "intent": "Snapshot of one forge worker's capacity, weight, active load, and cooldown deadline for deterministic least-busy scheduling.",
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "forge_pool_core.ts",
+  "exported": true,
+  "code": [
+    "export interface WorkerSlot { id: string; concurrency: number; weight: number; inFlight: number; cooldownUntilMs: number }"
+  ]
+}
