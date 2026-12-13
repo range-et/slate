@@ -2437,4 +2437,92 @@ suite('Slate native persistence and proposal QA', () => {
             try { await vscode.workspace.fs.delete(uri(...nodePath('ChildBox'))); } catch {}
         }
     });
+
+    test('batchForge detects mid-job dirty-buffer edits as conflict without overwriting them', async function () {
+        this.timeout(15000);
+        await open();
+
+        const stubNode = {
+            slate: 3,
+            name: 'conflict_stub',
+            intent: 'Add one to input',
+            contract: 'Returns x + 1',
+            context: [],
+            cases: [{ name: 'c1', input: { x: 4 }, expected: 5 }],
+            examples: [],
+            describedBy: 'human',
+            locked: false,
+            imports: [],
+            uses: [],
+            code: ['def conflict_stub(x: int) -> int:', '    raise NotImplementedError'],
+        };
+        const listeners = server.listeners('request') as Array<(...args: any[]) => void>;
+        try {
+            await vscode.workspace.fs.writeFile(uri(...nodePath('conflict_stub')), encode(stubNode));
+            await act({ kind: 'refreshIndex' });
+            await messages();
+
+            let releaseReply!: () => void;
+            let requestArrived = false;
+            const heldReply = new Promise<void>(resolve => { releaseReply = resolve; });
+
+            server.removeAllListeners('request');
+            server.on('request', (req, res) => {
+                if (req.method === 'GET') {
+                    res.writeHead(200, { 'content-type': 'application/json' });
+                    res.end(JSON.stringify({ data: [{ id: 'test-model' }] }));
+                    return;
+                }
+                req.on('data', () => {});
+                req.on('end', () => {
+                    requestArrived = true;
+                    void heldReply.then(() => {
+                        const reply = [
+                            '### Implementation',
+                            '```python',
+                            'def conflict_stub(x: int) -> int:',
+                            '    return x + 1',
+                            '```',
+                            '',
+                            '### Unit Check',
+                            '```python',
+                            'def test_conflict_stub():',
+                            '    assert conflict_stub(4) == 5',
+                            '```',
+                        ].join('\n');
+                        res.writeHead(200, { 'content-type': 'text/event-stream' });
+                        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
+                        res.end('data: [DONE]\n\n');
+                    });
+                });
+            });
+
+            const batchReq = post({ type: 'batchForge', nodeIds: ['conflict_stub'] });
+            await eventually(async () => requestArrived, 'conflict_stub forge request reached server');
+
+            // Edit the open buffer while forge is in flight
+            const dirtyDoc = await editBuffer('conflict_stub', node => {
+                node.code = ['def conflict_stub(x: int) -> int:', '    return x + 99'];
+            });
+            assert.equal(dirtyDoc.isDirty, true);
+
+            releaseReply();
+            await batchReq;
+
+            const outMsgs = await messages();
+            const stateMsg = outMsgs.find(m => m.type === 'batchForgeState' && (m as any).state?.running === false) as any;
+            assert.ok(stateMsg?.state, JSON.stringify(outMsgs));
+            assert.equal(stateMsg.state.forgedCount, 0);
+            assert.equal(stateMsg.state.failedCount, 1);
+            assert.ok(outMsgs.some(m => m.type === 'commandResult' && m.ok === false), JSON.stringify(outMsgs));
+            assert.ok(dirtyDoc.getText().includes('return x + 99'), 'dirty buffer must not be overwritten on merge conflict');
+            const diskNode = await read(...nodePath('conflict_stub'));
+            assert.ok(diskNode.code.join('\n').includes('raise NotImplementedError'), 'disk file must not be overwritten on dirty-buffer conflict');
+        } finally {
+            server.removeAllListeners('request');
+            for (const listener of listeners) server.on('request', listener);
+            await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+            try { await vscode.workspace.fs.delete(uri(...nodePath('conflict_stub'))); } catch {}
+        }
+    });
 });

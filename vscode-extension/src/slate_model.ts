@@ -15,6 +15,20 @@ export const DEFAULT_NODE_LANGUAGE: CanonicalLanguage = 'python';
 
 export type SlateLlmProvider = 'llama.cpp' | 'ollama' | 'openrouter' | 'openai-compatible';
 
+export interface SlateLlmWorkerConfig {
+    id: string;
+    provider?: SlateLlmProvider;
+    endpoint: string;
+    model?: string;
+    apiKeyEnv?: string;
+    concurrency?: number;
+    weight?: number;
+    timeoutSeconds?: number;
+    outputTokens?: number;
+    contextWindow?: number;
+    inputBudgetTokens?: number;
+}
+
 export interface SlateLlmConfig {
     provider?: SlateLlmProvider;
     endpoint?: string;
@@ -25,6 +39,8 @@ export interface SlateLlmConfig {
     outputTokens?: number;
     contextWindow?: number;
     inputBudgetTokens?: number;
+    /** Optional multi-endpoint worker pool (#80). */
+    workers?: SlateLlmWorkerConfig[];
 }
 
 export interface SlateCiConfig {
@@ -127,6 +143,75 @@ function boundedInteger(value: unknown, label: string, min: number, max?: number
     return value;
 }
 
+const WORKER_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+function parseLlmWorkerConfig(value: unknown, index: number): SlateLlmWorkerConfig {
+    const prefix = `slate.json llm.workers[${index}]`;
+    if (!isRecord(value)) throw new SlateFormatError(`${prefix} must be an object`);
+    for (const key of Object.keys(value)) {
+        if (SECRET_LLM_KEYS.has(key.toLowerCase())) {
+            throw new SlateFormatError(`${prefix} must not contain raw API keys; set "apiKeyEnv" to an environment variable name instead.`);
+        }
+    }
+    if (typeof value.id !== 'string' || !WORKER_ID_PATTERN.test(value.id.trim())) {
+        throw new SlateFormatError(`${prefix}.id must be a non-empty identifier (1-64 characters: letters, digits, ".", "_", "-")`);
+    }
+    if (typeof value.endpoint !== 'string') {
+        throw new SlateFormatError(`${prefix}.endpoint must be a string`);
+    }
+    const endpoint = value.endpoint.trim();
+    if (!/^https?:\/\//i.test(endpoint)) {
+        throw new SlateFormatError(`${prefix}.endpoint must start with http:// or https://`);
+    }
+    try {
+        new URL(endpoint);
+    } catch {
+        throw new SlateFormatError(`${prefix}.endpoint must be a valid URL`);
+    }
+    const worker: SlateLlmWorkerConfig = { id: value.id.trim(), endpoint };
+    if (value.provider !== undefined) {
+        if (typeof value.provider !== 'string' || !LLM_PROVIDERS.has(value.provider as SlateLlmProvider)) {
+            throw new SlateFormatError(`${prefix}.provider must be one of "llama.cpp", "ollama", "openrouter", or "openai-compatible"`);
+        }
+        worker.provider = value.provider as SlateLlmProvider;
+    }
+    if (value.model !== undefined) {
+        if (typeof value.model !== 'string' || !value.model.trim()) {
+            throw new SlateFormatError(`${prefix}.model must be a non-empty string`);
+        }
+        worker.model = value.model.trim();
+    }
+    if (value.apiKeyEnv !== undefined) {
+        if (typeof value.apiKeyEnv !== 'string') {
+            throw new SlateFormatError(`${prefix}.apiKeyEnv must be an environment variable name`);
+        }
+        const envName = value.apiKeyEnv.trim();
+        if (/^(?:sk-|bearer\s+)/i.test(envName) || !ENV_VAR_NAME.test(envName)) {
+            throw new SlateFormatError(`${prefix}.apiKeyEnv must be an environment variable name (e.g. "OPENROUTER_API_KEY"), not a raw API key`);
+        }
+        worker.apiKeyEnv = envName;
+    }
+    if (value.concurrency !== undefined) {
+        worker.concurrency = boundedInteger(value.concurrency, `${prefix}.concurrency`, 1, 16);
+    }
+    if (value.weight !== undefined) {
+        worker.weight = boundedInteger(value.weight, `${prefix}.weight`, 1, 16);
+    }
+    if (value.timeoutSeconds !== undefined) {
+        worker.timeoutSeconds = boundedInteger(value.timeoutSeconds, `${prefix}.timeoutSeconds`, 5);
+    }
+    if (value.outputTokens !== undefined) {
+        worker.outputTokens = boundedInteger(value.outputTokens, `${prefix}.outputTokens`, 64);
+    }
+    if (value.contextWindow !== undefined) {
+        worker.contextWindow = boundedInteger(value.contextWindow, `${prefix}.contextWindow`, 1024);
+    }
+    if (value.inputBudgetTokens !== undefined) {
+        worker.inputBudgetTokens = boundedInteger(value.inputBudgetTokens, `${prefix}.inputBudgetTokens`, 256);
+    }
+    return worker;
+}
+
 function parseLlmConfig(value: unknown): SlateLlmConfig {
     if (!isRecord(value)) throw new SlateFormatError('slate.json llm must be an object');
     for (const key of Object.keys(value)) {
@@ -184,6 +269,22 @@ function parseLlmConfig(value: unknown): SlateLlmConfig {
     }
     if (value.inputBudgetTokens !== undefined) {
         llm.inputBudgetTokens = boundedInteger(value.inputBudgetTokens, 'slate.json llm.inputBudgetTokens', 256);
+    }
+    if (value.workers !== undefined) {
+        if (!Array.isArray(value.workers) || value.workers.length === 0 || value.workers.length > 16) {
+            throw new SlateFormatError('slate.json llm.workers must be an array of 1 to 16 worker objects');
+        }
+        const seenIds = new Set<string>();
+        const workers: SlateLlmWorkerConfig[] = [];
+        for (let i = 0; i < value.workers.length; i++) {
+            const parsed = parseLlmWorkerConfig(value.workers[i], i);
+            if (seenIds.has(parsed.id)) {
+                throw new SlateFormatError(`slate.json llm.workers contains duplicate worker id "${parsed.id}"`);
+            }
+            seenIds.add(parsed.id);
+            workers.push(parsed);
+        }
+        llm.workers = workers;
     }
     return llm;
 }

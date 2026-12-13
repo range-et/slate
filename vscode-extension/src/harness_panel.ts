@@ -5,7 +5,9 @@ import { randomUUID } from 'crypto';
 import * as vscode from 'vscode';
 
 import { BatchForgeStatus, BoardNote, FlowExecutionSnapshot, FlowInstance, FlowRegion, HarnessDocument, HarnessSnapshot, LiveModeState, LlamaHealthStatus, NodeGuardrailsReport, NodeVerificationResult, ParsedUnit, SlateFlow, SourceProposal, TestCase } from './harness_protocol';
-import { batchForgeWorkspace } from './batch_forge';
+import { batchForgeWorkspace, computeSingleNodeMergeFingerprint } from './batch_forge';
+import { listUnapprovedWorkerPairings } from './forge_worker_pool';
+import { checkMergeFingerprint } from './generated/forge_pool_core';
 import { checkGenerationSlot, clampForgeConcurrency, summarizeBatchForge } from './forge_concurrency';
 import { buildForgePacket, buildGenerationPacket, ForgeOptions, GenerationPacket, normalizeNeighborSignature, parseForgeCandidate, stripModelEnvelope, validateForgeCandidate } from './generation';
 import {
@@ -2981,6 +2983,32 @@ export class HarnessPanel implements vscode.Disposable {
             try {
                 configOverride = parseConfig(await this.folder.readConfigText());
             } catch {}
+            if (configOverride?.llm?.workers?.length) {
+                const pendingWorkers = listUnapprovedWorkerPairings({
+                    projectLlm: configOverride.llm,
+                    fallback,
+                    env: process.env,
+                    isTrusted: vscode.workspace.isTrusted,
+                    approvedCredentialPairings: this.loadApprovedPairings(),
+                });
+                for (const req of pendingWorkers) {
+                    const sourceLabel = req.apiKeyEnv ? `env:${req.apiKeyEnv}` : 'API key';
+                    const choice = await vscode.window.showWarningMessage(
+                        `Allow Slate to send credentials (${sourceLabel}) to project-configured worker "${req.id}" ("${req.endpoint}")?`,
+                        { modal: true },
+                        'Allow',
+                    );
+                    if (choice !== 'Allow') {
+                        await this.postMessage({
+                            type: 'batchForgeState',
+                            state: { running: false, concurrency: settings.concurrency, message: `Credential use declined for worker "${req.id}".` },
+                        });
+                        this.postCommandResult(false, `Credential use declined for worker "${req.id}" ("${req.endpoint}").`);
+                        return;
+                    }
+                    await this.saveApprovedPairing(req.pairingKey);
+                }
+            }
             const pythonPath = this.resolveProjectPythonPath(configOverride);
             const result = await batchForgeWorkspace({
                 workspaceRoot: this.folder.root.fsPath,
@@ -2992,6 +3020,20 @@ export class HarnessPanel implements vscode.Disposable {
                 fallbackLlm: fallback,
                 signal: controller.signal,
                 usageSink: this.usageLedger(),
+                writeNode: async (nodeId, mergedNode, expectedNodeFingerprint) => {
+                    let current: SlateNode;
+                    try {
+                        current = await this.folder.readNode(nodeId);
+                    } catch {
+                        return 'missing';
+                    }
+                    if (current.locked) return 'conflict';
+                    const currentFingerprint = computeSingleNodeMergeFingerprint(current);
+                    const check = checkMergeFingerprint(expectedNodeFingerprint, currentFingerprint);
+                    if (check !== 'ok') return check;
+                    await this.folder.writeNode(nodeId, mergedNode);
+                    return 'merged';
+                },
                 onNodeForged: async () => {
                     this.scheduleRefresh(50);
                 },

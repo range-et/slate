@@ -4,6 +4,7 @@ import * as path from 'path';
 
 import {
     buildForgePacket,
+    FORGE_INPUT_BUDGET_TOKENS,
     PacketError,
     parseForgeCandidate,
     validateForgeCandidate,
@@ -14,10 +15,12 @@ import {
     clampForgeConcurrency,
 } from './forge_concurrency';
 import {
-    evaluateProjectCredentialAccess,
-    resolveLlmConfig,
+    ForgeWorkerPool,
+    resolveWorkerPool,
+} from './forge_worker_pool';
+import { checkMergeFingerprint } from './generated/forge_pool_core';
+import {
     streamLlamaCompletion,
-    validateLlmEndpointUrl,
     type LlmConfigInput,
     type UsageSink,
 } from './llama_transport';
@@ -55,6 +58,17 @@ function forgeLanguageFor(lang?: string): string | null {
     return adapter && adapter.capabilities.forge ? adapter.language : null;
 }
 
+export type ForgeNodeLifecycleState =
+    | 'queued'
+    | 'forging'
+    | 'verifying'
+    | 'passed'
+    | 'failed'
+    | 'merged'
+    | 'conflict'
+    | 'cancelled'
+    | 'skipped';
+
 export interface BatchForgeOptions {
     workspaceRoot: string;
     nodeIds?: string[];
@@ -77,6 +91,16 @@ export interface BatchForgeOptions {
     onNodeForged?: (nodeId: string) => Promise<void> | void;
     /** Records one token-usage line per forge attempt (#84). */
     usageSink?: UsageSink;
+    /** Optional pre-built multi-endpoint worker pool (#80). */
+    pool?: ForgeWorkerPool;
+    /** Optional per-job staging directory (`.slate/staging/<jobId>`) (#81). */
+    stagingDir?: string;
+    /** When stagingDir is set, auto-merge verified staged nodes into `slate/nodes/` (default true) (#81). */
+    autoMerge?: boolean;
+    /** Optional lifecycle callback for async job tracking (#81). */
+    onNodeState?: (nodeId: string, state: ForgeNodeLifecycleState, detail?: Partial<BatchForgeNodeResult>) => void;
+    /** Optional host writer (e.g. VS Code WorkspaceEdit) used during merge (#81). */
+    writeNode?: (nodeId: string, node: SlateNode, expectedNodeFingerprint: string) => Promise<'merged' | 'conflict' | 'missing'>;
 }
 
 export interface BatchForgeNodeResult {
@@ -93,6 +117,12 @@ export interface BatchForgeNodeResult {
     proposedCode?: string;
     proposedCheck?: string;
     proposedImports?: string[];
+    /** Worker ID that produced the result (#80). */
+    workerId?: string;
+    /** Model identifier that produced the result (#80). */
+    model?: string;
+    /** Merge outcome when running with a staging overlay (#81). */
+    mergeState?: 'merged' | 'conflict' | 'missing' | 'staged';
 }
 
 export interface BatchForgeResult {
@@ -102,6 +132,7 @@ export interface BatchForgeResult {
     model: string;
     hasApiKey: boolean;
     concurrency: number;
+    workers?: number;
     waves: number;
     total: number;
     forgedCount: number;
@@ -120,6 +151,7 @@ interface IndexedTarget {
     node: SlateNode;
     unit: ParsedUnit;
     initialHash: string;
+    initialNodeFingerprint: string;
     initialInputFingerprint: string;
     language: string;
 }
@@ -338,6 +370,7 @@ export function compactBatchForgeResult(result: BatchForgeResult): Record<string
         model: result.model,
         hasApiKey: result.hasApiKey,
         concurrency: result.concurrency,
+        ...(result.workers !== undefined && result.workers > 1 ? { workers: result.workers } : {}),
         waves: result.waves,
         total: result.total,
         forgedCount: result.forgedCount,
@@ -365,6 +398,9 @@ export function compactBatchForgeResult(result: BatchForgeResult): Record<string
                 ...(item.lineCount !== undefined ? { lineCount: item.lineCount } : {}),
                 ...(item.checkLineCount !== undefined ? { checkLineCount: item.checkLineCount } : {}),
                 ...(item.estimatedInputTokens !== undefined ? { estimatedInputTokens: item.estimatedInputTokens } : {}),
+                ...(item.workerId ? { workerId: item.workerId } : {}),
+                ...(item.model ? { model: item.model } : {}),
+                ...(item.mergeState ? { mergeState: item.mergeState } : {}),
                 ...(verification ? { verification } : {}),
                 ...(item.status !== 'forged' && item.reason ? { reason: compactFailureReason(item.reason) } : {}),
                 ...(!item.written && item.status === 'forged' && item.proposedCode !== undefined ? { proposedCode: item.proposedCode } : {}),
@@ -409,6 +445,37 @@ function computeForgeInputFingerprint(
         missingDependencies: [...missingDependencyIds].sort(),
     };
     return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+/**
+ * Full single-node input + lock fingerprint used by host merge writers (#81) so edits to
+ * `contract`, `intent`, `cases`, `imports`, `uses`, `context`, `check`, `locked`, or `code`
+ * in an open dirty buffer are detected as a merge conflict instead of overwritten.
+ */
+export function computeSingleNodeMergeFingerprint(node: SlateNode): string {
+    return computeForgeInputFingerprint(node, new Map(), []);
+}
+
+/**
+ * Shared automatic stub-selection predicate used by both `batchForgeWorkspace` and
+ * `ForgeJobManager` (#81) so async jobs preserve identical exclusions.
+ */
+export function isAutoForgeCandidate(
+    node: SlateNode,
+    doc: HarnessDocument,
+    nodeId: string,
+    defaultLanguage: string,
+    overwrite?: boolean,
+): boolean {
+    const nodeLang = node.language ?? defaultLanguage;
+    const canonicalLang = forgeLanguageFor(nodeLang);
+    if (node.kind || !canonicalLang || node.locked) return false;
+    if (node.extra?.intentionalNotImplemented === true) return false;
+    if (node.verification?.state === 'passed' && node.verification.sourceHash === doc.sourceHash) return false;
+    const unit = doc.units.find(u => u.id === nodeId);
+    if (!unit || unit.identity !== 'durable' || !['function', 'method'].includes(unit.kind)) return false;
+    if (!overwrite && !validateNodeStub(node, canonicalLang).valid) return false;
+    return true;
 }
 
 function clampInt(value: number | undefined, min: number, max: number, fallback: number): number {
@@ -506,15 +573,17 @@ async function forgeSingleTarget(
     snapshot: HarnessSnapshot,
     sources: ReadonlyMap<string, string>,
     nodesById: ReadonlyMap<string, SlateNode>,
-    llm: ReturnType<typeof resolveLlmConfig>,
+    pool: ForgeWorkerPool,
     config: SlateConfig,
     options: BatchForgeOptions,
     maxRevisions: number,
     waveContext: WaveForgeContext,
 ): Promise<BatchForgeNodeResult> {
     const startMs = Date.now();
+    const primaryLlm = pool.primary.config;
     const shouldVerify = options.verify !== false;
     const shouldWrite = options.write !== false;
+    const shouldAutoMerge = options.stagingDir ? options.autoMerge !== false : true;
     const stubifyTarget = options.overwrite === true && !validateNodeStub(target.node, target.language).valid;
     const hasPreAuthoredCheck = Boolean(
         target.node.check
@@ -529,10 +598,13 @@ async function forgeSingleTarget(
     let lastReason = 'Forge did not produce a valid candidate.';
     let lastVerification: NodeVerificationResult | undefined;
     let lastEstimatedTokens: number | undefined;
+    let lastWorkerId: string | undefined;
+    let lastModel: string | undefined;
     let attemptsRun = 0;
 
     for (let attempt = 1; attempt <= maxRevisions; attempt++) {
         if (options.signal?.aborted) {
+            options.onNodeState?.(target.nodeId, 'cancelled', { attempts: attemptsRun, reason: 'Batch forge cancelled.' });
             return {
                 nodeId: target.nodeId,
                 status: 'failed',
@@ -544,38 +616,82 @@ async function forgeSingleTarget(
         }
 
         attemptsRun = attempt;
-        let packet: GenerationPacket;
-        try {
-            packet = buildBoundedForgePacket(snapshot, sources, target.nodeId, retryFeedback, target.language, llm.inputBudgetTokens, stubifyTarget);
-            lastEstimatedTokens = packet.estimatedInputTokens;
-        } catch (error) {
-            lastReason = error instanceof Error ? error.message : String(error);
-            break;
-        }
+        options.onNodeState?.(target.nodeId, 'forging', { attempts: attemptsRun });
 
         let raw: string;
         let finishReason: string | undefined;
+        let activeOutputTokens = primaryLlm.outputTokens;
+        let activeInputBudgetTokens = primaryLlm.inputBudgetTokens;
+        let packetError: Error | undefined;
         try {
-            raw = await streamLlamaCompletion(
-                packet.prompt,
-                {
-                    endpoint: llm.endpoint,
-                    model: llm.model,
-                    outputTokens: llm.outputTokens,
-                    timeoutMs: llm.timeoutMs,
-                    apiKey: llm.apiKey,
-                    system: getLanguageAdapter(target.language).forgeSystemPrompt,
-                    onFinishReason: reason => { finishReason = reason; },
-                    ...(options.usageSink ? {
-                        usage: { sink: options.usageSink, operation: 'forge' as const, provider: llm.provider, nodeId: target.nodeId, attempt },
-                    } : {}),
+            const exec = await pool.execute(
+                async worker => {
+                    finishReason = undefined;
+                    packetError = undefined;
+                    activeOutputTokens = worker.config.outputTokens;
+                    const contextHeadroom = worker.config.contextWindowTokens > worker.config.outputTokens
+                        ? worker.config.contextWindowTokens - worker.config.outputTokens
+                        : undefined;
+                    const baseBudget = worker.config.inputBudgetTokens ?? FORGE_INPUT_BUDGET_TOKENS;
+                    const effectiveInputBudget = contextHeadroom !== undefined
+                        ? Math.min(baseBudget, contextHeadroom)
+                        : baseBudget;
+                    activeInputBudgetTokens = effectiveInputBudget;
+                    let packet: GenerationPacket;
+                    try {
+                        packet = buildBoundedForgePacket(
+                            snapshot,
+                            sources,
+                            target.nodeId,
+                            retryFeedback,
+                            target.language,
+                            effectiveInputBudget,
+                            stubifyTarget,
+                        );
+                        lastEstimatedTokens = packet.estimatedInputTokens;
+                    } catch (err) {
+                        packetError = err instanceof Error ? err : new Error(String(err));
+                        throw packetError;
+                    }
+                    return streamLlamaCompletion(
+                        packet.prompt,
+                        {
+                            endpoint: worker.config.endpoint,
+                            model: worker.config.model,
+                            outputTokens: worker.config.outputTokens,
+                            timeoutMs: worker.config.timeoutMs,
+                            apiKey: worker.config.apiKey,
+                            system: getLanguageAdapter(target.language).forgeSystemPrompt,
+                            onFinishReason: reason => { finishReason = reason; },
+                            ...(options.usageSink ? {
+                                usage: {
+                                    sink: options.usageSink,
+                                    operation: 'forge' as const,
+                                    provider: worker.config.provider,
+                                    nodeId: target.nodeId,
+                                    attempt,
+                                    workerId: worker.id,
+                                },
+                            } : {}),
+                        },
+                        options.signal ?? new AbortController().signal,
+                        () => {},
+                    );
                 },
-                options.signal ?? new AbortController().signal,
-                () => {},
+                { signal: options.signal },
             );
+            raw = exec.value;
+            lastWorkerId = exec.workerId;
+            lastModel = exec.model;
         } catch (error) {
             lastReason = error instanceof Error ? error.message : String(error);
-            if (options.signal?.aborted) break;
+            if (options.signal?.aborted) {
+                options.onNodeState?.(target.nodeId, 'cancelled', { attempts: attemptsRun, reason: lastReason });
+                break;
+            }
+            if (packetError) {
+                break;
+            }
             continue;
         }
 
@@ -585,8 +701,8 @@ async function forgeSingleTarget(
             const detail = validation.valid
                 ? 'Response hit max_tokens before completing both Implementation and Unit Check.'
                 : validation.diagnostics.join('; ');
-            lastReason = `Output truncated at max_tokens=${llm.outputTokens} (finish_reason=length): ${detail}`;
-            retryFeedback = `Previous output was truncated at max_tokens=${llm.outputTokens} before finishing. Omit docstrings/comments and write compact, programmatic unit tests (e.g. comprehensions instead of large literal grids). ${validation.valid ? 'Ensure both sections finish cleanly.' : `Validation error: ${detail}`}`;
+            lastReason = `Output truncated at max_tokens=${activeOutputTokens} (finish_reason=length): ${detail}`;
+            retryFeedback = `Previous output was truncated at max_tokens=${activeOutputTokens} before finishing. Omit docstrings/comments and write compact, programmatic unit tests (e.g. comprehensions instead of large literal grids). ${validation.valid ? 'Ensure both sections finish cleanly.' : `Validation error: ${detail}`}`;
             continue;
         }
         if (!validation.valid) {
@@ -601,6 +717,7 @@ async function forgeSingleTarget(
 
         let verification: NodeVerificationResult | undefined;
         if (shouldVerify) {
+            options.onNodeState?.(target.nodeId, 'verifying', { attempts: attemptsRun, workerId: lastWorkerId, model: lastModel });
             const candidateExtra = validateCallMode && target.node.extra?.validateCall === undefined
                 ? { ...(target.node.extra ?? {}), validateCall: validateCallMode }
                 : target.node.extra;
@@ -630,8 +747,8 @@ async function forgeSingleTarget(
             if (verification.state === 'failed' || verification.state === 'mutant_survived') {
                 const failureSummary = summarizeVerificationFailure(verification);
                 lastReason = failureSummary;
-                const feedbackMaxChars = llm.inputBudgetTokens && llm.inputBudgetTokens > 600
-                    ? Math.min(2400, Math.floor(llm.inputBudgetTokens * 1.2))
+                const feedbackMaxChars = activeInputBudgetTokens && activeInputBudgetTokens > 600
+                    ? Math.min(2400, Math.floor(activeInputBudgetTokens * 1.2))
                     : 480;
                 retryFeedback = verification.state === 'mutant_survived'
                     ? failureSummary
@@ -640,9 +757,57 @@ async function forgeSingleTarget(
             }
         }
 
+        let mergeState: BatchForgeNodeResult['mergeState'];
+        if (options.stagingDir) {
+            const stagedNode: SlateNode = {
+                ...target.node,
+                imports: mergedTargetImports,
+                code: codeLines(normalizedImpl),
+                ...(!hasPreAuthoredCheck && candidate.check ? { check: codeLines(candidate.check) } : {}),
+                ...(verification ? {
+                    verification: {
+                        ...verification,
+                        sourceHash: sourceHash(normalizedImpl),
+                        ...(attemptsRun > 1 ? { retryCount: attemptsRun - 1 } : {}),
+                    },
+                } : {}),
+            };
+            const stagedPath = path.join(options.stagingDir, 'nodes', `${target.nodeId}.json`);
+            await fs.promises.mkdir(path.dirname(stagedPath), { recursive: true });
+            await fs.promises.writeFile(stagedPath, serializeNode(stagedNode), 'utf8');
+            if (options.signal?.aborted) {
+                options.onNodeState?.(target.nodeId, 'cancelled', { attempts: attemptsRun, workerId: lastWorkerId, model: lastModel, reason: 'Batch forge cancelled.' });
+                return {
+                    nodeId: target.nodeId,
+                    status: 'failed',
+                    reason: 'Batch forge cancelled.',
+                    attempts: attemptsRun,
+                    written: false,
+                    durationMs: Date.now() - startMs,
+                    workerId: lastWorkerId,
+                    model: lastModel,
+                };
+            }
+            mergeState = 'staged';
+            options.onNodeState?.(target.nodeId, 'passed', { attempts: attemptsRun, workerId: lastWorkerId, model: lastModel, mergeState });
+        }
+
         let written = false;
-        if (shouldWrite) {
+        if (shouldWrite && shouldAutoMerge) {
             const writeFailure = await waveContext.withWriteLock(async (): Promise<BatchForgeNodeResult | null> => {
+                if (options.signal?.aborted) {
+                    options.onNodeState?.(target.nodeId, 'cancelled', { attempts: attemptsRun, workerId: lastWorkerId, model: lastModel, reason: 'Batch forge cancelled.' });
+                    return {
+                        nodeId: target.nodeId,
+                        status: 'failed',
+                        reason: 'Batch forge cancelled.',
+                        attempts: attemptsRun,
+                        written: false,
+                        durationMs: Date.now() - startMs,
+                        workerId: lastWorkerId,
+                        model: lastModel,
+                    };
+                }
                 let diskNode: SlateNode;
                 try {
                     const currentText = await fs.promises.readFile(target.fullPath, 'utf8');
@@ -770,8 +935,16 @@ async function forgeSingleTarget(
                     await visitDiskDep(depId);
                 }
                 const currentHash = sourceHash(codeText(diskNode));
+                const fingerprintCheck = checkMergeFingerprint(target.initialHash, currentHash);
                 const currentFingerprint = computeForgeInputFingerprint(diskNode, currentDeps, Array.from(currentMissing).sort());
-                if (currentHash !== target.initialHash || currentFingerprint !== target.initialInputFingerprint) {
+                if (fingerprintCheck !== 'ok' || currentFingerprint !== target.initialInputFingerprint) {
+                    const conflictState = fingerprintCheck === 'missing' ? 'missing' : 'conflict';
+                    options.onNodeState?.(target.nodeId, 'conflict', {
+                        attempts: attemptsRun,
+                        workerId: lastWorkerId,
+                        model: lastModel,
+                        mergeState: conflictState,
+                    });
                     return {
                         nodeId: target.nodeId,
                         status: 'failed',
@@ -786,6 +959,9 @@ async function forgeSingleTarget(
                         proposedCode: normalizedImpl,
                         proposedCheck: candidate.check,
                         ...(mergedTargetImports.length > 0 ? { proposedImports: mergedTargetImports } : {}),
+                        workerId: lastWorkerId,
+                        model: lastModel,
+                        mergeState: conflictState,
                     };
                 }
 
@@ -802,7 +978,37 @@ async function forgeSingleTarget(
                     };
                 }
                 const serialized = serializeNode(diskNode);
-                await fs.promises.writeFile(target.fullPath, serialized, 'utf8');
+                if (options.writeNode) {
+                    const hostOutcome = await options.writeNode(target.nodeId, diskNode, target.initialNodeFingerprint);
+                    if (hostOutcome !== 'merged') {
+                        options.onNodeState?.(target.nodeId, 'conflict', {
+                            attempts: attemptsRun,
+                            workerId: lastWorkerId,
+                            model: lastModel,
+                            mergeState: hostOutcome,
+                        });
+                        return {
+                            nodeId: target.nodeId,
+                            status: 'failed',
+                            reason: `Node "${target.nodeId}" conflicted with host buffer during merge (${hostOutcome}).`,
+                            attempts: attemptsRun,
+                            lineCount: validation.lineCount,
+                            checkLineCount: validation.checkLineCount,
+                            estimatedInputTokens: lastEstimatedTokens,
+                            verification,
+                            written: false,
+                            durationMs: Date.now() - startMs,
+                            proposedCode: normalizedImpl,
+                            proposedCheck: candidate.check,
+                            ...(mergedTargetImports.length > 0 ? { proposedImports: mergedTargetImports } : {}),
+                            workerId: lastWorkerId,
+                            model: lastModel,
+                            mergeState: hostOutcome,
+                        };
+                    }
+                } else {
+                    await fs.promises.writeFile(target.fullPath, serialized, 'utf8');
+                }
                 waveContext.waveWrittenText.set(target.nodeId, serialized);
                 return null;
             });
@@ -810,6 +1016,13 @@ async function forgeSingleTarget(
                 return writeFailure;
             }
             written = true;
+            mergeState = 'merged';
+            options.onNodeState?.(target.nodeId, 'merged', {
+                attempts: attemptsRun,
+                workerId: lastWorkerId,
+                model: lastModel,
+                mergeState: 'merged',
+            });
             await options.onNodeForged?.(target.nodeId);
         }
 
@@ -823,7 +1036,10 @@ async function forgeSingleTarget(
             verification,
             written,
             durationMs: Date.now() - startMs,
-            ...(shouldWrite ? {} : {
+            workerId: lastWorkerId,
+            model: lastModel,
+            ...(mergeState ? { mergeState } : {}),
+            ...(shouldWrite && shouldAutoMerge ? {} : {
                 proposedCode: normalizedImpl,
                 ...(!hasPreAuthoredCheck && candidate.check ? { proposedCheck: candidate.check } : {}),
                 ...(mergedTargetImports.length > 0 ? { proposedImports: mergedTargetImports } : {}),
@@ -831,6 +1047,14 @@ async function forgeSingleTarget(
         };
     }
 
+    if (!options.signal?.aborted) {
+        options.onNodeState?.(target.nodeId, 'failed', {
+            attempts: attemptsRun,
+            reason: lastReason,
+            workerId: lastWorkerId,
+            model: lastModel,
+        });
+    }
     return {
         nodeId: target.nodeId,
         status: 'failed',
@@ -840,6 +1064,8 @@ async function forgeSingleTarget(
         verification: lastVerification,
         written: false,
         durationMs: Date.now() - startMs,
+        ...(lastWorkerId ? { workerId: lastWorkerId } : {}),
+        ...(lastModel ? { model: lastModel } : {}),
     };
 }
 
@@ -856,33 +1082,26 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
         throw new Error(`Cannot read ${CONFIG_PATH}: ${error instanceof Error ? error.message : String(error)}`);
     }
     const config = parseConfig(configText);
-    const llm = resolveLlmConfig(
-        config.llm,
-        options.fallbackLlm,
-        options.env ?? process.env,
-        options.llmOverride,
-    );
-    validateLlmEndpointUrl(llm.endpoint);
     const trusted = options.isTrusted === true;
-    const access = evaluateProjectCredentialAccess({
+    const pool = options.pool ?? new ForgeWorkerPool(resolveWorkerPool({
         projectLlm: config.llm,
         override: options.llmOverride,
         fallback: options.fallbackLlm,
-        resolved: llm,
+        env: options.env ?? process.env,
         isTrusted: trusted,
-        approvedPairings: options.approvedCredentialPairings,
-    });
-    if (!access.allowRequest) {
-        throw new Error(access.reason ?? 'Workspace is not trusted; refusing request to configured LLM endpoint.');
-    }
-    if (access.requiresApproval && !access.allowCredential) {
-        throw new Error(access.reason ?? 'Explicit user approval required before sending credentials to configured LLM endpoint.');
-    }
+        approvedCredentialPairings: options.approvedCredentialPairings,
+    }));
+    const llm = pool.primary.config;
     if (options.verify !== false && !trusted) {
         throw new Error('Workspace is not trusted; refusing to run batch forge verification in an untrusted workspace.');
     }
 
-    const concurrency = clampForgeConcurrency(options.concurrency, clampForgeConcurrency(llm.concurrency, 3));
+    const defaultConcurrency = pool.workers.length > 1
+        ? pool.totalConcurrency
+        : clampForgeConcurrency(llm.concurrency, 3);
+    const concurrency = options.concurrency !== undefined
+        ? clampForgeConcurrency(options.concurrency, defaultConcurrency)
+        : defaultConcurrency;
     const maxRevisions = clampInt(options.maxRevisions, 1, 5, 3);
 
     const requestedIds = Array.isArray(options.nodeIds)
@@ -1040,6 +1259,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                     node,
                     unit,
                     initialHash: doc.sourceHash,
+                    initialNodeFingerprint: computeSingleNodeMergeFingerprint(node),
                     initialInputFingerprint: computeForgeInputFingerprint(node, initialDeps.dependencies, initialDeps.missingDeps),
                     language: canonicalLang,
                 },
@@ -1078,6 +1298,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                     node,
                     unit,
                     initialHash: doc.sourceHash,
+                    initialNodeFingerprint: computeSingleNodeMergeFingerprint(node),
                     initialInputFingerprint: computeForgeInputFingerprint(node, initialDeps.dependencies, initialDeps.missingDeps),
                     language: canonicalLang,
                 },
@@ -1122,6 +1343,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                     written: false,
                     durationMs: 0,
                 };
+                options.onNodeState?.(item.target.nodeId, 'skipped', { reason: skipped.reason });
                 results[item.resultIndex] = skipped;
                 resultById.set(item.target.nodeId, skipped);
                 continue;
@@ -1150,7 +1372,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                     snapshot,
                     sources,
                     nodesById,
-                    llm,
+                    pool,
                     config,
                     options,
                     maxRevisions,
@@ -1170,9 +1392,15 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                 if (!res || res.status !== 'forged') continue;
 
                 let nextText: string | null = null;
-                if (options.write !== false) {
+                if (options.write !== false && (options.stagingDir ? options.autoMerge !== false : true)) {
                     try {
                         nextText = await fs.promises.readFile(item.target.fullPath, 'utf8');
+                    } catch {
+                        nextText = null;
+                    }
+                } else if (options.stagingDir) {
+                    try {
+                        nextText = await fs.promises.readFile(path.join(options.stagingDir, 'nodes', `${item.target.nodeId}.json`), 'utf8');
                     } catch {
                         nextText = null;
                     }
@@ -1243,6 +1471,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
         model: llm.model,
         hasApiKey: llm.hasApiKey,
         concurrency,
+        workers: pool.workers.length,
         waves: waves.length,
         total: results.length,
         forgedCount,

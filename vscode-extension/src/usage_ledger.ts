@@ -43,7 +43,7 @@ const MAX_DURATION_MS = 7 * 24 * 3600 * 1000;
 
 const OPERATIONS: readonly UsageOperation[] = ['forge', 'generate', 'revision', 'describe', 'review'];
 const OUTCOMES: readonly UsageOutcome[] = ['ok', 'truncated', 'error', 'cancelled'];
-const STRING_LIMITS = { provider: 64, model: 200, host: 255, nodeId: 300 } as const;
+const STRING_LIMITS = { provider: 64, model: 200, host: 255, nodeId: 300, workerId: 64 } as const;
 
 function clampString(value: unknown, max: number): string | undefined {
     if (typeof value !== 'string') return undefined;
@@ -91,6 +91,8 @@ export function sanitizeUsageRecord(value: unknown): UsageRecord | null {
     };
     const nodeId = clampString(v.nodeId, STRING_LIMITS.nodeId);
     if (nodeId) record.nodeId = nodeId;
+    const workerId = clampString(v.workerId, STRING_LIMITS.workerId);
+    if (workerId) record.workerId = workerId;
     if (typeof v.attempt === 'number' && Number.isInteger(v.attempt) && v.attempt > 0 && v.attempt <= 1000) {
         record.attempt = v.attempt;
     }
