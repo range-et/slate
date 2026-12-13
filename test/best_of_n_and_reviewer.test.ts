@@ -360,6 +360,9 @@ describe('Best-of-N & Jev reviewer batchForgeWorkspace integration (#82, #83)', 
         llama = await startFakeLlamaServer(req => {
             const prompt = req.messages.map(m => m.content).join('\n');
             promptsSeen.push(prompt);
+            if (prompt.includes('no_merge_fn')) {
+                return '### Implementation\n```python\ndef no_merge_fn(x: int) -> int:\n    return x + 1\n```\n\n### Unit Check\n```python\ndef test_no_merge_fn():\n    assert no_merge_fn(4) == 5\n```';
+            }
             revCalls += 1;
             // First 2 calls (attempt 1, 2 candidates): both fail case
             if (revCalls <= 2) {
@@ -474,6 +477,10 @@ describe('Best-of-N & Jev reviewer batchForgeWorkspace integration (#82, #83)', 
         const manager = new ForgeJobManager(tmpDir);
         const sub = await manager.submit({ nodeIds: ['no_merge_fn'], isTrusted: true, verify: false });
         await manager.waitFor(sub.jobId);
+        const st = manager.status(sub.jobId);
+        expect(st.ok).toBe(true);
+        expect(st.counts.passed).toBe(1);
+        expect(fs.existsSync(path.join(tmpDir, '.slate', 'staging', sub.jobId, 'nodes', 'no_merge_fn.json'))).toBe(true);
         expect(parseNode(fs.readFileSync(path.join(tmpDir, 'slate', 'nodes', 'no_merge_fn.json'), 'utf8')).code)
             .toContain('    raise NotImplementedError');
     }, 30000);
