@@ -735,6 +735,25 @@ Branch `feat/multi-lang-self-host` (converging PR #49 follow-ups, LLM batch forg
 - **S-901 Methods as Nodes & 4-Stage Self-Hosting Gate (`test/self_host_staged_gate.test.ts` — `#16`).** Automated the full 4-stage self-hosting gate against real repository sources: Stage 1 real `slate/` project compiling deterministically into `vscode-extension/src/generated/` (`layout_core.ts`, `usage_core.ts`, `forge_pool_core.ts`, `forge_policy_core.ts`) with zero drift; Stage 2 real extension class (`ForgeWorkerPool`) ported with `splitClasses: true` into a `kind: 'class'` frame + owned `classOwner` method node files and compiled back to valid TypeScript; Stage 3 real React TSX component (`UsagePanel`) keeping React closures (`useEffect`, `onKey`) inside the component node and compiling back to valid TSX; and Stage 4 `slate_compile` refusing to overwrite hand-written non-generated files.
 - **Verification:** Covered by `test/forge_ergonomics_and_parser.test.ts`, `test/self_host_staged_gate.test.ts`, `test/self_host_stage1.test.ts`, `test/ts_class_as_frame.test.ts`, and `npm run verify:launch`.
 
+## Shipped — Orchestration Friction Fixes, Headless Layout & Contract/Blind Test-Forge (2026-12-13)
+
+[Issue #90](https://github.com/range-et/slate/issues/90), [Issue #91](https://github.com/range-et/slate/issues/91), [Issue #92](https://github.com/range-et/slate/issues/92)
+
+- **Orchestration Friction Fixes (`#90`):**
+  - **VSIX Packaging (`scripts/package-extension.js`, `F-001`):** Passes `--no-dependencies` to `@vscode/vsce package` so esbuild-bundled VSIX packaging does not traverse hoisted monorepo `../node_modules`.
+  - **Actionable Stub Case Diagnostics (`vscode-extension/src/adapters/python_language_adapter.ts`, `slate_mcp_server.ts`, `F-004`):** `validateStubCaseCode` reports the exact disallowed AST node name and snippet, `normalizeStubCases` prepends the offending case index and `id`/`name`, and `slate_define_stub` documents the safe-case grammar in its `inputSchema`.
+  - **UTF-8 BOM Tolerance (`slate_mcp_server.ts`, `F-005`):** Strips leading UTF-8 BOM (`\uFEFF`) before `JSON.parse` in `--args-file` / `--args`.
+  - **Forge Prompt & Stub Schema Guardrails (`python_language_adapter.ts`, `batch_forge.ts`, `slate_mcp_server.ts`, `F-006`, `F-010b`):** Guides local Python forges on omitting `match=` for `pytest.raises(ValueError)` type-mismatch cases under Pydantic `@validate_call` and wrapping 0-d NumPy scalars in `np.asarray(..., dtype=np.float64)`; `slate_define_stub` honors `module` + `name` (`<module>/<name>`) and rejects unknown stub keys loudly.
+  - **Live Multi-Question Jev Reviewer Parsing (`decision_reviewer.ts`, `batch_forge.ts`, `F-007`):** Parses OpenRouter `/api/alpha/decisions` `"noul"` probability fields alongside `"choice"` answers, live-verified against `typesafe/jev-1.14`, and surfaces non-fatal `reviewError` on `BatchForgeNodeResult` instead of failing silently.
+  - **Incremental & Idempotent `slate_compile` (`slate_mcp_server.ts`, `F-008`):** Adds `modules` and `nodeIds` filters (writing only matching modules without pruning unrelated files in `outDir`) and skips rewriting files whose on-disk content is already byte-identical (`skippedUnchangedFiles`).
+- **Headless Ergonomics & Docs (`#91`):**
+  - **Headless Auto-Layout (`slate_auto_layout`, `F-003`):** Runs `layout_core` (`bestGridColumns`, `layoutGrid`, `shelfPack`, `classFrameColumns`) headlessly across `slate/nodes/**/*.json` and writes horizontal module-grouped coordinates to `slate/layout.json` (supporting `preservePinned` and `dryRun`).
+  - **CLI Schema Discovery & Docs (`slate_mcp_server.ts`, `DEV.md`, `F-002`, `F-003`):** `--list-tools` now includes full `inputSchema` JSON per tool; `DEV.md` documents the one-shot `--call` / `--args-file` CLI fallback and MCP server restart checklist.
+- **Contract-Only Test Export & Isolated Blind Test-Forge (`vscode-extension/src/contract_tests.ts`, `slate_mcp_server.ts` — `#92`, `F-010a`):**
+  - **`slate_export_contract_tests` (Phase A, deterministic / zero LLM):** Exports stub `cases` into runnable `tests/test_<module>_contract.py` files with Slate generated headers, byte-identical skip, and hand-written test overwrite refusal.
+  - **`slate_forge_tests` (Phase B, isolated blind test-forge):** Generates edge-case pytest suites (`tests/test_<module>_blind.py`) from ONLY stub signatures, intent, contract, and seed cases (never exposing forged implementation bodies; supports distinct `model`/`endpoint` overrides) with Lezer AST validation and overwrite guards. *Limitation:* Phase A and Phase B currently target Python atomic nodes; TypeScript/JavaScript blind test-forge remains a follow-up.
+- **Verification:** Covered by `test/orchestration_friction_and_tests.test.ts`, `test/mcp_server.test.ts` (22 MCP tools), `test/best_of_n_and_reviewer.test.ts`, `test/architecture_boundary.test.ts`, live OpenRouter `/api/alpha/decisions` probe (`typesafe/jev-1.14`), and `npm run verify:launch`.
+
 ## Not started
 
 - Inline code on nodes.

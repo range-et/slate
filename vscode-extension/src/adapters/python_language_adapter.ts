@@ -61,7 +61,7 @@ const JPL60_MAX_LINES = 60;
 const UNIT_CHECK_MAX_LINES = 180;
 
 export const PYTHON_BATCH_FORGE_SYSTEM_PROMPT =
-    'You are a constrained local Python component forge engine. Follow JPL-60 rules strictly, provide concise implementation and pytest check (no docstrings or prose), and never import from slate.* or redefine dependencies already in scope.';
+    'You are a constrained local Python component forge engine. Follow JPL-60 rules strictly, provide concise implementation and pytest check (no docstrings or prose), and never import from slate.* or redefine dependencies already in scope. In pytest checks, omit match= on pytest.raises(ValueError) for type-mismatch cases on float/int params (Pydantic validate_call raises ValidationError). When a return annotation is np.ndarray, wrap 0-d NumPy scalar results with np.asarray(..., dtype=np.float64).';
 
 export const FORBIDDEN_CLASS_FRAME_PY_MODULES = new Set([
     'os', 'sys', 'subprocess', 'shutil', 'pathlib', 'io', 'tempfile', 'glob', 'socket', 'ssl',
@@ -1307,24 +1307,32 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
         const leaves = new Set(['Number', 'String', 'Boolean', 'None', 'ArithOp', 'CompareOp', 'BitOp',
             'assert', 'with', 'is', 'in', 'and', 'or', 'not', '(', ')', '[', ']', '{', '}', ',', ':', ';', 'AssignOp']);
         const value = (n: Node) => rawCode.slice(n.from, n.to);
-        const reject = (): never => { throw new Error(`Unsupported Python case form in stub "${nodeId}".`); };
+        const reject = (n?: Node | null, detail?: string): never => {
+            const rawSnippet = n ? value(n).replace(/\s+/g, ' ').trim() : '';
+            const snippet = rawSnippet.length > 60 ? `${rawSnippet.slice(0, 57)}...` : rawSnippet;
+            const where = n
+                ? `disallowed ${n.name}${snippet ? ` ("${snippet}")` : ''}`
+                : 'disallowed syntax';
+            const extra = detail ? ` (${detail})` : '';
+            throw new Error(`Unsupported Python case form in stub "${nodeId}": ${where}${extra}.`);
+        };
         const bind = (n: Node | null, locals: Set<string>) => {
             if (!n || n.name !== 'VariableName' || !/^[A-Za-z][A-Za-z0-9_]*$|^_$/.test(value(n))
-                || functions.has(value(n)) || exceptions.has(value(n)) || value(n) === 'pytest') return reject();
+                || functions.has(value(n)) || exceptions.has(value(n)) || value(n) === 'pytest') return reject(n, 'invalid binding target');
             locals.add(value(n));
         };
         const visit = (n: Node, locals: Set<string>): void => {
-            if (n.type.isError) reject();
+            if (n.type.isError) reject(n, 'syntax error');
             if (n.name === 'ImportStatement' && /^import[ \t]+pytest$/.test(value(n))) return;
             if (n.name === 'AssignStatement') {
                 const lhs = n.firstChild;
                 const op = lhs?.nextSibling;
                 const rhs = op?.nextSibling;
-                if (!lhs || !op || value(op) !== '=' || !rhs || rhs.nextSibling) return reject();
+                if (!lhs || !op || value(op) !== '=' || !rhs || rhs.nextSibling) return reject(n, 'only simple assignments are allowed');
                 visit(rhs, locals);
                 if (lhs.name === 'VariableName') bind(lhs, locals);
                 else if (lhs.name === 'MemberExpression') visit(lhs, locals);
-                else reject();
+                else reject(lhs, 'invalid assignment target');
                 return;
             }
             if (n.name === 'ArrayComprehensionExpression') {
@@ -1333,7 +1341,7 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
                 const variable = clause?.nextSibling;
                 const iterable = variable?.nextSibling?.nextSibling;
                 if (!expr || clause?.name !== 'for' || !variable || variable.nextSibling?.name !== 'in'
-                    || !iterable || iterable.nextSibling?.name !== ']') return reject();
+                    || !iterable || iterable.nextSibling?.name !== ']') return reject(n, 'only simple list comprehensions are allowed');
                 visit(iterable, locals);
                 const inner = new Set(locals);
                 bind(variable, inner);
@@ -1343,24 +1351,24 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
             if (n.name === 'CallExpression') {
                 const callee = n.firstChild;
                 const args = callee?.nextSibling;
-                if (!callee || args?.name !== 'ArgList' || args.nextSibling) return reject();
+                if (!callee || args?.name !== 'ArgList' || args.nextSibling) return reject(n, 'invalid call expression');
                 if (value(callee) === 'pytest.raises') {
                     const exception = args.firstChild?.nextSibling;
                     if (n.parent?.name !== 'WithStatement' || exception?.name !== 'VariableName'
-                        || !exceptions.has(value(exception)) || exception.nextSibling?.name !== ')') reject();
+                        || !exceptions.has(value(exception)) || exception.nextSibling?.name !== ')') reject(n, 'use "with pytest.raises(<ExceptionType>):" with a single built-in exception');
                 } else {
-                    if (!(callee.name === 'VariableName' && functions.has(value(callee))) && value(callee) !== 'pytest.approx') reject();
+                    if (!(callee.name === 'VariableName' && functions.has(value(callee))) && value(callee) !== 'pytest.approx') reject(callee, 'callable is not allowed in stub cases');
                     visit(args, locals);
                 }
                 return;
             }
-            if (n.name === 'WithStatement' && value(n.firstChild?.nextSibling?.firstChild ?? n) !== 'pytest.raises') reject();
+            if (n.name === 'WithStatement' && value(n.firstChild?.nextSibling?.firstChild ?? n) !== 'pytest.raises') reject(n, 'only "with pytest.raises(...)" is allowed');
             if (n.name === 'VariableName') {
-                if (!locals.has(value(n)) && !(n.parent?.name === 'ArgList' && n.nextSibling?.name === 'AssignOp')) reject();
+                if (!locals.has(value(n)) && !(n.parent?.name === 'ArgList' && n.nextSibling?.name === 'AssignOp')) reject(n, 'unbound identifier');
                 return;
             }
             if (leaves.has(n.name)) return;
-            if (n.name === 'MemberExpression' ? n.firstChild?.nextSibling?.name !== '[' : !containers.has(n.name)) reject();
+            if (n.name === 'MemberExpression' ? n.firstChild?.nextSibling?.name !== '[' : !containers.has(n.name)) reject(n);
             for (let child = n.firstChild; child; child = child.nextSibling) visit(child, locals);
         };
         visit(tree.topNode, new Set());
