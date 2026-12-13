@@ -683,4 +683,52 @@ describe('Issues #64/#65/#66: batch forge orchestration, budgets, and guardrails
         );
         expect(writtenNode.code.join('\n')).toContain('return x * SCALE');
     });
+
+    it('rejects dangerous builtin and dunder decorator callees while allowing safe decorators (#68)', () => {
+        const dangerous = [
+            '@exec("print(1)")',
+            '@eval("1+1")',
+            '@compile("x", "f", "exec")',
+            '@open("/tmp/pwn", "w")',
+            '@__import__("os")',
+            '@getattr("a", "b")',
+            '@setattr("a", "b", 1)',
+            '@delattr("a", "b")',
+            '@globals()',
+            '@locals()',
+            '@vars()',
+            '@input("prompt")',
+            '@breakpoint()',
+            '@builtins.eval("1")',
+            '@pandas.eval("1+1")',
+            '@io.open("/tmp/pwn", "w")',
+            '@site.os.system("id")',
+            '@foo.__subclasses__()',
+            '@pkg.obj.__globals__',
+        ];
+        for (const dec of dangerous) {
+            const node = makeStubNode('bad_dec', 'def bad_dec(x: int) -> int', 'Test', undefined, {
+                code: [dec, 'def bad_dec(x: int) -> int:', '    raise NotImplementedError'],
+            });
+            const check = validateNodeStub(node, 'python');
+            expect(check.valid, `Expected ${dec} to be rejected`).toBe(false);
+            expect(check.reason).toMatch(/Forbidden (?:builtin\/runtime|dunder) identifier/);
+        }
+
+        const safe = [
+            '@staticmethod',
+            '@classmethod',
+            '@property',
+            '@functools.lru_cache(maxsize=16)',
+            '@dataclass(frozen=True)',
+            '@torch.compile(mode="reduce-overhead")',
+        ];
+        for (const dec of safe) {
+            const node = makeStubNode('ok_dec', 'def ok_dec(x: int) -> int', 'Test', undefined, {
+                code: [dec, 'def ok_dec(x: int) -> int:', '    raise NotImplementedError'],
+            });
+            const check = validateNodeStub(node, 'python');
+            expect(check.valid, `Expected ${dec} to be allowed: ${check.reason ?? ''}`).toBe(true);
+        }
+    });
 });

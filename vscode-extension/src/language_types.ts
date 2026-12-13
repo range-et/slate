@@ -655,12 +655,41 @@ export const RESERVED_OUTPUT_ROOTS = new Set(['slate', '.slate', '.git', '.vscod
 
 export const FORBIDDEN_DECORATOR_IDENTIFIERS: ReadonlySet<string> = new Set([
     'eval', 'exec', 'execfile', '__import__', 'compile', 'open',
+    'getattr', 'setattr', 'delattr', 'globals', 'locals', 'vars', 'input', 'breakpoint',
     'Function', 'AsyncFunction', 'GeneratorFunction',
     'fetch', 'XMLHttpRequest', 'WebSocket',
     'setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask',
     'require', 'process', 'globalThis', 'global', 'window', 'Reflect', 'Proxy',
     'fs', 'child_process', 'os', 'subprocess', 'sys', 'shutil', 'ctypes', 'builtins', 'importlib', 'runpy', 'pty',
 ]);
+
+const DUNDER_SEGMENT_RE = /^__.*__$/;
+/** Identifiers that are forbidden at the root (`@compile(...)`, `@builtins.compile(...)`) but allowed as non-root framework methods (`@torch.compile(...)`, `@Framework.compile()`). */
+const ROOT_ONLY_FORBIDDEN_DECORATOR_IDENTIFIERS: ReadonlySet<string> = new Set(['compile']);
+
+/**
+ * Returns the first forbidden builtin/runtime identifier or dunder (`__*__`) segment in a
+ * dotted decorator callee path, or `null` when all segments are safe (#68).
+ * Checks every segment against `FORBIDDEN_DECORATOR_IDENTIFIERS` and `__*__` dunders (blocking
+ * `@site.os.system(...)`, `@pandas.eval(...)`, `@io.open(...)`, `@obj.require(...)`, `@compile(...)`,
+ * `@builtins.compile(...)`, and `@foo.__subclasses__()`), permitting only `compile` as a non-root
+ * framework attribute (`@torch.compile`, `@Framework.compile`).
+ */
+export function findForbiddenDecoratorSegment(parts: readonly string[]): string | null {
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (DUNDER_SEGMENT_RE.test(part)) {
+            return part;
+        }
+        if (FORBIDDEN_DECORATOR_IDENTIFIERS.has(part)) {
+            if (i > 0 && ROOT_ONLY_FORBIDDEN_DECORATOR_IDENTIFIERS.has(part)) {
+                continue;
+            }
+            return part;
+        }
+    }
+    return null;
+}
 
 /**
  * Normalize a language identifier or file extension alias into a canonical Slate language.
