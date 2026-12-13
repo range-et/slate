@@ -54,16 +54,49 @@ function Breakdown({ title, rows, testId }: { title: string; rows: UsageBreakdow
 }
 
 export function UsagePanel({ summary, onRefresh, onClose }: { summary: UsageSummary | null; onRefresh(): void; onClose(): void }) {
+    const dialogRef = useRef<HTMLDivElement | null>(null);
     const closeRef = useRef<HTMLButtonElement>(null);
     useEffect(() => {
-        closeRef.current?.focus();
-        const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); onClose(); } };
+        const previousActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        (closeRef.current ?? dialogRef.current)?.focus();
+        return () => {
+            const fallback = document.querySelector<HTMLElement>('[data-testid="usage-chip"]');
+            const target = previousActive && previousActive.isConnected && previousActive !== document.body
+                ? previousActive
+                : fallback;
+            target?.focus();
+        };
+    }, []);
+    useEffect(() => {
+        const onKey = (event: KeyboardEvent) => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                onClose();
+                return;
+            }
+            if (event.key === 'Tab') {
+                const focusable = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex]:not([tabindex="-1"])') ?? []);
+                event.preventDefault();
+                event.stopPropagation();
+                if (focusable.length === 0) {
+                    dialogRef.current?.focus();
+                    return;
+                }
+                const active = document.activeElement as HTMLElement | null;
+                const index = active ? focusable.indexOf(active) : -1;
+                const nextIndex = event.shiftKey
+                    ? (index <= 0 ? focusable.length - 1 : index - 1)
+                    : (index === -1 || index === focusable.length - 1 ? 0 : index + 1);
+                focusable[nextIndex].focus();
+            }
+        };
         window.addEventListener('keydown', onKey, true);
         return () => window.removeEventListener('keydown', onKey, true);
     }, [onClose]);
     const empty = !summary || summary.allTime.requests === 0 && summary.session.requests === 0;
     return <div className="llama-modal-backdrop" data-testid="usage-panel-backdrop" onClick={onClose}>
-        <div className="llama-modal usage-panel" role="dialog" aria-modal="true" aria-labelledby="usage-panel-title" data-testid="usage-panel" onClick={event => event.stopPropagation()}>
+        <div ref={dialogRef} tabIndex={-1} className="llama-modal usage-panel" role="dialog" aria-modal="true" aria-labelledby="usage-panel-title" data-testid="usage-panel" onClick={event => event.stopPropagation()}>
             <h2 id="usage-panel-title">Token usage</h2>
             <p className="usage-panel__note">
                 Tokens Slate sent to Tier-2 models (forge, generate, revisions, describe) for this project. Your frontier model&rsquo;s own usage is not visible to Slate.

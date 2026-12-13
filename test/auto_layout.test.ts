@@ -220,6 +220,81 @@ describe('buildGraph placement (#85)', () => {
         expect(width).toBeGreaterThan(height);
     });
 
+    it('sizes class frames to enclose legacy single-column saved methods without clipping', () => {
+        const range = { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } };
+        const methods = ['m0', 'm1', 'm2', 'm3'].map(name => ({
+            id: `node:pkg/Widget_${name}`,
+            path: `slate/nodes/pkg/Widget_${name}.json`,
+            valid: true,
+            stale: false,
+            sourceHash: `sha256:${name}`,
+            version: null,
+            diagnostics: [],
+            classOwner: 'pkg/Widget',
+            units: [{
+                id: `pkg/Widget_${name}`,
+                identity: 'durable' as const,
+                kind: 'function' as const,
+                name,
+                qualifiedName: `Widget.${name}`,
+                parentId: null,
+                ranges: { name: range, declaration: range },
+                annotation: null,
+                decorators: [],
+                signature: `def ${name}(self) -> int`,
+            }],
+        }));
+        const classDoc = {
+            id: 'node:pkg/Widget',
+            path: 'slate/nodes/pkg/Widget.json',
+            nodeKind: 'class' as const,
+            valid: true,
+            stale: false,
+            sourceHash: 'sha256:Widget',
+            version: null,
+            diagnostics: [],
+            units: [{
+                id: 'pkg/Widget',
+                identity: 'durable' as const,
+                kind: 'class' as const,
+                name: 'Widget',
+                qualifiedName: 'Widget',
+                parentId: null,
+                ranges: { name: range, declaration: range },
+                annotation: null,
+                decorators: [],
+            }],
+        };
+        const legacySavedLayout = {
+            'pkg/Widget': { x: 80, y: 60 },
+            'pkg/Widget_m0': { x: 24, y: 84 },
+            'pkg/Widget_m1': { x: 24, y: 232 },
+            'pkg/Widget_m2': { x: 24, y: 380 },
+            'pkg/Widget_m3': { x: 24, y: 528 },
+        };
+        const savedGraph = buildGraph({
+            revision: 1,
+            projectName: 'legacy-frame',
+            documents: [classDoc, ...methods],
+            layout: legacySavedLayout,
+        });
+        const savedFrame = savedGraph.nodes.find(n => n.id === 'pkg/Widget')!;
+        const fourthSaved = savedGraph.nodes.find(n => n.id === 'pkg/Widget_m3')!;
+        expect(Number(savedFrame.style?.height)).toBeGreaterThanOrEqual(fourthSaved.position.y + 148);
+        expect(Number(savedFrame.style?.width)).toBe(336);
+
+        // Without saved method positions, the 4 methods use the wider 2-column grid.
+        const freshGraph = buildGraph({
+            revision: 1,
+            projectName: 'fresh-frame',
+            documents: [classDoc, ...methods],
+            layout: {},
+        });
+        const freshFrame = freshGraph.nodes.find(n => n.id === 'pkg/Widget')!;
+        expect(Number(freshFrame.style?.width)).toBeGreaterThan(336);
+        expect(Number(freshFrame.style?.height)).toBeLessThan(Number(savedFrame.style?.height));
+    });
+
     it('mergeScopePositions writes into the right scope without touching the others', () => {
         const root = mergeScopePositions(demoSnapshot, { view: 'compose', flow: null }, { clamp: { x: 1, y: 2 } });
         expect(root.layout?.clamp).toEqual({ x: 1, y: 2 });

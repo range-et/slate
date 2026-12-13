@@ -25,7 +25,9 @@ export const USAGE_DIR_RELATIVE = path.join('.slate', 'usage');
 export const USAGE_LEDGER_FILENAME = 'ledger.jsonl';
 /** Lines longer than this (bytes) are refused on write and skipped on read. */
 export const MAX_LEDGER_LINE_BYTES = 4096;
-/** Only the tail of the ledger is read for summaries. */
+/** Chunk size used when streaming the ledger into running totals. */
+export const LEDGER_STREAM_CHUNK_BYTES = 64 * 1024;
+/** @deprecated Kept for backwards compatibility; the ledger now streams all records into running totals. */
 export const MAX_LEDGER_READ_BYTES = 5 * 1024 * 1024;
 export const DEFAULT_RECENT_LIMIT = 20;
 export const DEFAULT_NODE_LIMIT = 10;
@@ -190,33 +192,89 @@ export interface AggregateUsageOptions {
     error?: string;
 }
 
+function addBreakdownRow(
+    groups: Map<string, UsageBreakdownRow>,
+    key: string | undefined,
+    record: UsageRecord,
+): void {
+    if (key === undefined) return;
+    let row = groups.get(key);
+    if (!row) {
+        row = { key, ...emptyUsageTotals() };
+        groups.set(key, row);
+    }
+    addUsageToTotals(row, record);
+}
+
+function finalizeBreakdown(groups: Map<string, UsageBreakdownRow>, limit: number): UsageBreakdownRow[] {
+    return [...groups.values()]
+        .sort((a, b) => b.totalTokens - a.totalTokens || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+        .slice(0, Math.max(0, limit));
+}
+
+interface StreamingUsageAccumulator {
+    add(record: UsageRecord): void;
+    finish(sessionRecords: readonly UsageRecord[], skippedLines: number, error?: string): UsageSummary;
+}
+
+function createUsageAccumulator(options: AggregateUsageOptions = {}): StreamingUsageAccumulator {
+    const now = options.now ?? new Date();
+    const todayKey = localDateKey(now);
+    const recentLimit = clampLimit(options.recentLimit, DEFAULT_RECENT_LIMIT, MAX_RECENT_LIMIT);
+    const nodeLimit = clampLimit(options.nodeLimit, DEFAULT_NODE_LIMIT, MAX_NODE_LIMIT);
+    const allTime = emptyUsageTotals();
+    const today = emptyUsageTotals();
+    const byModel = new Map<string, UsageBreakdownRow>();
+    const byOperation = new Map<string, UsageBreakdownRow>();
+    const byNode = new Map<string, UsageBreakdownRow>();
+    const recentEntries: Array<{ record: UsageRecord; index: number; time: number }> = [];
+    let index = 0;
+
+    return {
+        add(record: UsageRecord): void {
+            const currentIndex = index++;
+            addUsageToTotals(allTime, record);
+            const time = Date.parse(record.ts);
+            if (localDateKey(new Date(time)) === todayKey) {
+                addUsageToTotals(today, record);
+            }
+            addBreakdownRow(byModel, record.model || '(unknown)', record);
+            addBreakdownRow(byOperation, record.operation, record);
+            addBreakdownRow(byNode, record.nodeId, record);
+            if (recentLimit > 0) {
+                recentEntries.push({ record, index: currentIndex, time });
+                if (recentEntries.length >= recentLimit * 2) {
+                    recentEntries.sort((a, b) => b.time - a.time || b.index - a.index);
+                    recentEntries.length = recentLimit;
+                }
+            }
+        },
+        finish(sessionRecords: readonly UsageRecord[], skippedLines: number, error?: string): UsageSummary {
+            recentEntries.sort((a, b) => b.time - a.time || b.index - a.index);
+            return {
+                session: totalUsage(sessionRecords),
+                today,
+                allTime,
+                byModel: finalizeBreakdown(byModel, MAX_MODEL_ROWS),
+                byOperation: finalizeBreakdown(byOperation, OPERATIONS.length),
+                byNode: finalizeBreakdown(byNode, nodeLimit),
+                recent: recentEntries.slice(0, recentLimit).map(entry => entry.record),
+                skippedLines,
+                ...(error ? { error } : {}),
+            };
+        },
+    };
+}
+
 /** Pure aggregation of ledger records (all time) and session records into a summary. */
 export function aggregateUsage(
     records: readonly UsageRecord[],
     sessionRecords: readonly UsageRecord[],
     options: AggregateUsageOptions = {},
 ): UsageSummary {
-    const now = options.now ?? new Date();
-    const todayKey = localDateKey(now);
-    const recentLimit = clampLimit(options.recentLimit, DEFAULT_RECENT_LIMIT, MAX_RECENT_LIMIT);
-    const nodeLimit = clampLimit(options.nodeLimit, DEFAULT_NODE_LIMIT, MAX_NODE_LIMIT);
-    const today = records.filter(record => localDateKey(new Date(record.ts)) === todayKey);
-    const recent = records
-        .map((record, index) => ({ record, index, time: Date.parse(record.ts) }))
-        .sort((a, b) => b.time - a.time || b.index - a.index)
-        .slice(0, recentLimit)
-        .map(entry => entry.record);
-    return {
-        session: totalUsage(sessionRecords),
-        today: totalUsage(today),
-        allTime: totalUsage(records),
-        byModel: breakdownUsage(records, record => record.model || '(unknown)', MAX_MODEL_ROWS),
-        byOperation: breakdownUsage(records, record => record.operation, OPERATIONS.length),
-        byNode: breakdownUsage(records, record => record.nodeId, nodeLimit),
-        recent,
-        skippedLines: options.skippedLines ?? 0,
-        ...(options.error ? { error: options.error } : {}),
-    };
+    const acc = createUsageAccumulator(options);
+    for (const record of records) acc.add(record);
+    return acc.finish(sessionRecords, options.skippedLines ?? 0, options.error);
 }
 
 interface LedgerPaths {
@@ -310,11 +368,11 @@ export class UsageLedger implements UsageSink {
     private readonly listeners = new Set<(record: UsageRecord) => void>();
     private queue: Promise<void> = Promise.resolve();
     private writeError: string | undefined;
-    private readonly maxReadBytes: number;
+    private readonly streamChunkBytes: number;
 
     constructor(workspaceRoot: string, options: UsageLedgerOptions = {}) {
         this.workspaceRoot = path.resolve(workspaceRoot);
-        this.maxReadBytes = clampLimit(options.maxReadBytes, MAX_LEDGER_READ_BYTES, MAX_LEDGER_READ_BYTES) || MAX_LEDGER_READ_BYTES;
+        this.streamChunkBytes = clampLimit(options.maxReadBytes, LEDGER_STREAM_CHUNK_BYTES, MAX_LEDGER_READ_BYTES) || LEDGER_STREAM_CHUNK_BYTES;
     }
 
     get ledgerPath(): string {
@@ -377,51 +435,100 @@ export class UsageLedger implements UsageSink {
         }
     }
 
-    private async readLedger(): Promise<{ text: string; error?: string }> {
+    private async streamLedgerInto(acc: StreamingUsageAccumulator): Promise<{ skippedLines: number; error?: string }> {
         const paths = resolveSafeLedgerPaths(this.workspaceRoot, false);
-        if (!paths) return { text: '' };
-        if ('error' in paths) return { text: '', error: paths.error };
+        if (!paths) return { skippedLines: 0 };
+        if ('error' in paths) return { skippedLines: 0, error: paths.error };
         let handle: fs.promises.FileHandle | undefined;
+        let skippedLines = 0;
+        const ingestLine = (lineBuf: Buffer, oversized: boolean): void => {
+            if (oversized) {
+                skippedLines++;
+                return;
+            }
+            const line = lineBuf.toString('utf8').replace(/\r$/, '');
+            if (!line.trim()) return;
+            if (Buffer.byteLength(line, 'utf8') > MAX_LEDGER_LINE_BYTES) {
+                skippedLines++;
+                return;
+            }
+            let parsed: unknown;
+            try {
+                parsed = JSON.parse(line);
+            } catch {
+                skippedLines++;
+                return;
+            }
+            const record = sanitizeUsageRecord(parsed);
+            if (record) acc.add(record);
+            else skippedLines++;
+        };
         try {
             handle = await fs.promises.open(paths.ledgerPath, fs.constants.O_RDONLY | NOFOLLOW);
             const stat = await handle.stat();
-            if (!stat.isFile()) return { text: '', error: 'Usage ledger: ledger path is not a regular file.' };
-            const length = Math.min(stat.size, this.maxReadBytes);
-            const start = stat.size - length;
-            const buffer = Buffer.alloc(length);
-            let offset = 0;
-            while (offset < length) {
-                const { bytesRead } = await handle.read(buffer, offset, length - offset, start + offset);
+            if (!stat.isFile()) return { skippedLines: 0, error: 'Usage ledger: ledger path is not a regular file.' };
+            const chunk = Buffer.alloc(Math.max(1024, Math.min(this.streamChunkBytes, stat.size || 1024)));
+            let position = 0;
+            let pending: Buffer[] = [];
+            let pendingBytes = 0;
+            let oversized = false;
+            while (position < stat.size) {
+                const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
                 if (bytesRead === 0) break;
-                offset += bytesRead;
+                position += bytesRead;
+                let lineStart = 0;
+                for (let i = 0; i < bytesRead; i++) {
+                    if (chunk[i] === 0x0a) {
+                        const slice = chunk.subarray(lineStart, i);
+                        if (!oversized && pendingBytes + slice.length <= MAX_LEDGER_LINE_BYTES + 1) {
+                            pending.push(Buffer.from(slice));
+                            ingestLine(pending.length === 1 ? pending[0] : Buffer.concat(pending), false);
+                        } else {
+                            ingestLine(Buffer.alloc(0), true);
+                        }
+                        pending = [];
+                        pendingBytes = 0;
+                        oversized = false;
+                        lineStart = i + 1;
+                    }
+                }
+                if (lineStart < bytesRead) {
+                    const tail = chunk.subarray(lineStart, bytesRead);
+                    if (!oversized && pendingBytes + tail.length <= MAX_LEDGER_LINE_BYTES + 1) {
+                        pending.push(Buffer.from(tail));
+                        pendingBytes += tail.length;
+                    } else {
+                        pending = [];
+                        oversized = true;
+                    }
+                }
             }
-            let text = buffer.subarray(0, offset).toString('utf8');
-            if (start > 0) {
-                // Drop the partial first line of a tail read.
-                const newline = text.indexOf('\n');
-                text = newline >= 0 ? text.slice(newline + 1) : '';
+            if (pendingBytes > 0 || oversized) {
+                ingestLine(oversized ? Buffer.alloc(0) : (pending.length === 1 ? pending[0] : Buffer.concat(pending)), oversized);
             }
-            return { text };
+            return { skippedLines };
         } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { text: '' };
-            return { text: '', error: `Usage ledger: read failed (${(error as NodeJS.ErrnoException).code ?? 'error'}).` };
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { skippedLines: 0 };
+            return { skippedLines, error: `Usage ledger: read failed (${(error as NodeJS.ErrnoException).code ?? 'error'}).` };
         } finally {
             await handle?.close().catch(() => undefined);
         }
     }
 
-    /** Summarize the ledger (tail-bounded) plus this instance's session records. */
+    /** Stream the full ledger into running totals plus this instance's session records. */
     async summarize(options: UsageSummarizeOptions = {}): Promise<UsageSummary> {
         await this.flush();
-        const { text, error } = await this.readLedger();
-        const { records, skippedLines } = parseLedgerText(text);
+        const acc = createUsageAccumulator(options);
+        const { skippedLines, error } = await this.streamLedgerInto(acc);
         const effectiveError = error ?? this.writeError;
-        // When the ledger cannot be read, fall back to session records so the panel is not empty.
-        const source = error ? this.sessionRecords : records;
-        return aggregateUsage(source, this.sessionRecords, {
-            ...options,
-            skippedLines,
-            ...(effectiveError ? { error: effectiveError } : {}),
-        });
+        if (error) {
+            // When the ledger cannot be read, fall back to session records so the panel is not empty.
+            return aggregateUsage(this.sessionRecords, this.sessionRecords, {
+                ...options,
+                skippedLines,
+                ...(effectiveError ? { error: effectiveError } : {}),
+            });
+        }
+        return acc.finish(this.sessionRecords, skippedLines, effectiveError);
     }
 }

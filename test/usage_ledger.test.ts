@@ -194,6 +194,36 @@ describe('usage ledger', () => {
         expect(resolveSafeLedgerPaths(root, false)).toBeNull();
     });
 
+    it('streams the full ledger across chunk boundaries without dropping older all-time totals', async () => {
+        const usageDir = path.join(root, '.slate', 'usage');
+        fs.mkdirSync(usageDir, { recursive: true });
+        const lines: string[] = [];
+        for (let i = 0; i < 30; i++) {
+            lines.push(JSON.stringify(rec({
+                ts: new Date(2026, 0, 1, 0, i).toISOString(),
+                nodeId: i === 0 ? 'earliest_node' : `node_${i}`,
+                promptTokens: 100,
+                completionTokens: 50,
+                cost: 0.01,
+            })));
+            if (i === 10) lines.push(`{"oversized":"${'x'.repeat(5000)}"}`);
+        }
+        const ledgerPath = path.join(usageDir, 'ledger.jsonl');
+        fs.writeFileSync(ledgerPath, `${lines.join('\n')}\n`, 'utf8');
+        expect(fs.statSync(ledgerPath).size).toBeGreaterThan(8 * 1024);
+
+        // Small chunk size (1024 bytes) forces multi-chunk streaming across the entire file.
+        const ledger = new UsageLedger(root, { maxReadBytes: 1024 });
+        const summary = await ledger.summarize({ recentLimit: 3, nodeLimit: 50 });
+        expect(summary.allTime.requests).toBe(30);
+        expect(summary.allTime.totalTokens).toBe(4500);
+        expect(summary.allTime.cost).toBeCloseTo(0.3, 6);
+        expect(summary.skippedLines).toBe(1);
+        expect(summary.byNode.some(row => row.key === 'earliest_node')).toBe(true);
+        expect(summary.recent).toHaveLength(3);
+        expect(summary.recent[0].nodeId).toBe('node_29');
+    });
+
     it('refuses a symlinked .slate directory and reports the error instead of writing through it', async () => {
         const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'slate-usage-outside-'));
         try {

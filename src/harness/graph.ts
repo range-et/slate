@@ -483,18 +483,32 @@ function buildDefinitionNodes(
         const methodSpacing = 148;
         const methodColumns = classFrameColumns(ownedDocs.length);
         const methodColumnWidth = 284;
-        const methodRows = Math.ceil(ownedDocs.length / methodColumns);
         const ports = map ? { inputs: [], outputs: [] } : portsOf(top ? targets.get(top.id)?.signature : undefined);
+        const ownedPositions = ownedDocs.map((ownedDoc, index) => {
+            const mId = nodeIdOf(ownedDoc.path);
+            const mTop = ownedDoc.units.find(unit => unit.parentId === null);
+            return positions[mTop?.id ?? mId] ?? {
+                x: 24 + (index % methodColumns) * methodColumnWidth,
+                y: frameHeaderHeight + Math.floor(index / methodColumns) * methodSpacing,
+            };
+        });
+        const childPositions = children.map((unit, index) => positions[unit.id] ?? { x: 28, y: 58 + index * 96 });
+        const maxOwnedRight = ownedPositions.reduce((max, p) => Math.max(max, p.x + 260 + 24), 0);
+        const maxOwnedBottom = ownedPositions.reduce((max, p) => Math.max(max, p.y + methodSpacing + 18), 0);
+        const maxChildRight = childPositions.reduce((max, p) => Math.max(max, p.x + 260 + 28), 0);
+        const maxChildBottom = childPositions.reduce((max, p) => Math.max(max, p.y + 96 + 14), 0);
         const height = isClassFrame && !map
-            ? Math.max(frameHeaderHeight + 36, frameHeaderHeight + methodRows * methodSpacing + 18)
-            : isClass ? Math.max(132, children.length * 96 + 72) : 0;
-        const frameWidth = Math.max(336, 24 + methodColumns * methodColumnWidth);
+            ? Math.max(frameHeaderHeight + 36, maxOwnedBottom)
+            : isClass ? Math.max(132, children.length * 96 + 72, maxChildBottom) : 0;
+        const frameWidth = isClassFrame
+            ? Math.max(336, maxOwnedRight)
+            : Math.max(320, maxChildRight);
         rows.set(folder, row + (isClass ? Math.max(1, Math.ceil(height / rowPitch)) : 1) + (!isClass && ports.inputs.length > 2 ? 1 : 0));
         nodes.push({
             id,
             type: 'slate',
             position: positions[id] ?? fallback,
-            style: isClass ? { width: isClassFrame ? frameWidth : 320, height } : undefined,
+            style: isClass ? { width: frameWidth, height } : undefined,
             data: {
                 label: top?.name ?? nodeId,
                 detail: top?.signature ?? (isClassFrame ? `class ${top?.name ?? nodeId}` : (top ? top.qualifiedName : 'unreadable node')),
@@ -538,10 +552,7 @@ function buildDefinitionNodes(
                 type: 'slate',
                 parentId: id,
                 extent: 'parent',
-                position: positions[mTop?.id ?? mId] ?? {
-                    x: 24 + (index % methodColumns) * methodColumnWidth,
-                    y: frameHeaderHeight + Math.floor(index / methodColumns) * methodSpacing,
-                },
+                position: ownedPositions[index],
                 data: {
                     label: mTop?.name ?? mId.split('/').pop() ?? mId,
                     detail: mTop?.signature ?? (mTop ? mTop.qualifiedName : 'unreadable method'),
@@ -574,7 +585,7 @@ function buildDefinitionNodes(
             type: 'slate',
             parentId: id,
             extent: 'parent',
-            position: positions[unit.id] ?? { x: 28, y: 58 + index * 96 },
+            position: childPositions[index],
             data: {
                 label: unit.name,
                 detail: unit.signature ?? unit.qualifiedName,

@@ -2165,7 +2165,7 @@ function HarnessApp() {
 
     useEffect(() => {
         const openPalette = (event: KeyboardEvent) => {
-            if (healthOpen) return;
+            if (healthOpen || usageOpen) return;
             if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
                 event.preventDefault();
                 event.stopPropagation();
@@ -2183,11 +2183,11 @@ function HarnessApp() {
         };
         window.addEventListener('keydown', openPalette, true);
         return () => window.removeEventListener('keydown', openPalette, true);
-    }, [healthOpen]);
+    }, [healthOpen, usageOpen]);
 
     useEffect(() => {
         const focusSelectedUnit = (event: KeyboardEvent) => {
-            if (healthOpen) return;
+            if (healthOpen || usageOpen) return;
             const target = event.target as HTMLElement | null;
             if (event.key !== 'Enter' || target?.matches('input, textarea, button, [contenteditable="true"]') || target?.closest('.cm-editor')) return;
             if (!selected?.data.unit) return;
@@ -2196,7 +2196,7 @@ function HarnessApp() {
         };
         window.addEventListener('keydown', focusSelectedUnit);
         return () => window.removeEventListener('keydown', focusSelectedUnit);
-    }, [selected?.data.unit, healthOpen]);
+    }, [selected?.data.unit, healthOpen, usageOpen]);
 
     const postRunFlow = (flowId?: string) => {
         vscode?.postMessage({ type: 'runFlow', flowId: flowId ?? (scope.flow || 'main') });
@@ -2334,7 +2334,7 @@ function HarnessApp() {
     useEffect(() => {
         const onKey = (event: KeyboardEvent) => {
             const target = event.target as HTMLElement | null;
-            if (target?.matches('input, textarea, [contenteditable="true"]') || target?.closest('.cm-editor') || paletteOpen || adding || healthOpen) return;
+            if (target?.matches('input, textarea, [contenteditable="true"]') || target?.closest('.cm-editor') || paletteOpen || adding || healthOpen || usageOpen) return;
             if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'g') {
                 event.preventDefault();
                 groupSelection();

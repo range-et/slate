@@ -133,14 +133,28 @@ test('Token usage chip and panel: request on load, empty, populated, error, refr
     const chip = page.getByTestId('usage-chip');
     await expect(chip).toHaveText(/0 tok/);
 
+    await node(page, 'clamp').locator('strong').first().click();
+    await expect(node(page, 'clamp')).toHaveClass(/selected/);
     await clear(page);
     await chip.click();
     expect((await messages(page)).filter(m => m.type === 'usageRequest')).toHaveLength(1);
     const panel = page.getByRole('dialog', { name: 'Token usage' });
     await expect(panel).toBeVisible();
     await expect(page.getByTestId('usage-empty')).toBeVisible();
+
+    // Tab stays trapped inside the dialog (Close <-> Refresh) and Delete never acts on the canvas behind it.
+    await expect(panel.getByRole('button', { name: 'Close' })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(panel.getByRole('button', { name: 'Refresh' })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(panel.getByRole('button', { name: 'Close' })).toBeFocused();
+    await clear(page);
+    await page.keyboard.press('Delete');
+    expect((await messages(page)).filter(m => m.type === 'action')).toHaveLength(0);
+
     await page.keyboard.press('Escape');
     await expect(panel).toHaveCount(0);
+    await expect(chip).toBeFocused();
 
     await send(page, { type: 'usageSummary', summary: populated });
     await expect(chip).toHaveText(/1\.7k tok/);
