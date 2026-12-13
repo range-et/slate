@@ -5,6 +5,7 @@ import * as readline from 'readline';
 import { randomUUID } from 'crypto';
 
 import { batchForgeWorkspace, compactBatchForgeResult } from '../batch_forge';
+import { exportContractTests, forgeBlindTests } from '../contract_tests';
 import { ForgeJobManager } from '../forge_jobs';
 import { UsageLedger } from '../usage_ledger';
 import { verifyProjectCi } from '../ci_verifier';
@@ -33,6 +34,13 @@ import {
     queryBlastRadius,
     rankHotspots,
 } from '../graph_analytics';
+import {
+    bestGridColumns,
+    classFrameColumns,
+    layoutGrid,
+    shelfPack,
+    type LayoutSize,
+} from '../generated/layout_core';
 import {
     buildCiBaselineSnapshot,
     diffCiBaseline,
@@ -211,7 +219,11 @@ export const MCP_TOOLS = [
             properties: {
                 name: {
                     type: 'string',
-                    description: 'Node name / identifier (e.g. "clamp" or "math/clamp").',
+                    description: 'Node name / identifier (e.g. "clamp" or "math/clamp"). If "module" is also provided and "name" contains no "/", the node ID is normalized to "<module>/<name>".',
+                },
+                module: {
+                    type: 'string',
+                    description: 'Optional module folder prefix (e.g. "math" or "physics/mesh"). Combined with "name" as "<module>/<name>" when "name" has no "/".',
                 },
                 signature: {
                     type: 'string',
@@ -263,7 +275,7 @@ export const MCP_TOOLS = [
                 },
                 cases: {
                     type: 'array',
-                    description: 'Optional structured test cases.',
+                    description: 'Optional structured test cases. Prefer structured objects ({ inputs, expected, error, approx }) over raw code strings. Python string/code cases must follow the safe-case grammar: literals, simple assignments, simple list comprehensions, calls to the target/owning class or built-ins (range, int, set, len, list, tuple, sorted, abs, pytest.approx), and "with pytest.raises(<BuiltinError>):" without match= or arbitrary method calls.',
                     items: {
                         oneOf: [
                             { type: 'string' },
@@ -314,6 +326,7 @@ export const MCP_TOOLS = [
                         type: 'object',
                         properties: {
                             name: { type: 'string' },
+                            module: { type: 'string' },
                             signature: { type: 'string' },
                             intent: { type: 'string' },
                             language: { type: 'string', enum: listRegisteredLanguages().filter(k => getLanguageAdapter(k).capabilities.stubs) },
@@ -790,6 +803,16 @@ export const MCP_TOOLS = [
                     type: 'boolean',
                     description: 'If true, compile in memory and return planned files and diagnostics without writing disk files.',
                 },
+                modules: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Optional module/file filters (e.g. ["mesh", "physics/solver"]) for incremental compile; only matching output files are written and unrelated files in outDir are not pruned.',
+                },
+                nodeIds: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Optional node IDs (e.g. ["mesh/build_grid"]) for incremental compile; only output files containing those nodes are written and unrelated files in outDir are not pruned.',
+                },
             },
         },
     },
@@ -855,6 +878,126 @@ export const MCP_TOOLS = [
                 includeMetrics: {
                     type: 'boolean',
                     description: 'Include adapter complexity and LCOM4/CBO cohesion metrics in hotspot ranking (default: true).',
+                },
+            },
+        },
+    },
+    {
+        name: 'slate_auto_layout',
+        description: 'Run deterministic horizontal auto-arrange headlessly across slate/nodes/**/*.json using layout_core (bestGridColumns + layoutGrid + shelfPack + classFrameColumns) and persist coordinates to slate/layout.json.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                aspect: {
+                    type: 'number',
+                    description: 'Target width/height aspect ratio per module group (default: 16/9).',
+                },
+                gapX: {
+                    type: 'number',
+                    description: 'Horizontal gap between nodes in pixels (default: 48).',
+                },
+                gapY: {
+                    type: 'number',
+                    description: 'Vertical gap between nodes in pixels (default: 40).',
+                },
+                groupGapX: {
+                    type: 'number',
+                    description: 'Horizontal gap between module groups in pixels (default: 120).',
+                },
+                groupGapY: {
+                    type: 'number',
+                    description: 'Vertical gap between shelves of module groups in pixels (default: 96).',
+                },
+                maxRowWidth: {
+                    type: 'number',
+                    description: 'Maximum horizontal row width before wrapping module groups onto a new shelf (default: 2400).',
+                },
+                preservePinned: {
+                    type: 'boolean',
+                    description: 'When true, keep existing coordinates in slate/layout.json and only place nodes that have no saved position (default: false).',
+                },
+                dryRun: {
+                    type: 'boolean',
+                    description: 'When true, compute layout and return summary without writing slate/layout.json.',
+                },
+            },
+        },
+    },
+    {
+        name: 'slate_export_contract_tests',
+        description: 'Deterministically export stub cases from slate/nodes/**/*.json into runnable pytest files (test_<module>_contract.py) with Slate generated headers and zero LLM calls.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                outDir: {
+                    type: 'string',
+                    description: 'Relative test output directory inside the workspace (default: "tests").',
+                },
+                modules: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Optional module filters (e.g. ["mesh", "physics/solver"]).',
+                },
+                nodeIds: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Optional node IDs to export contract tests for.',
+                },
+                dryRun: {
+                    type: 'boolean',
+                    description: 'When true, plan test files without writing to disk.',
+                },
+            },
+        },
+    },
+    {
+        name: 'slate_forge_tests',
+        description: 'Isolated blind test-forge pass: generate edge-case pytest suites (test_<module>_blind.py) from ONLY stub signatures, intent, contract, and seed cases — never exposing forged implementation bodies.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                outDir: {
+                    type: 'string',
+                    description: 'Relative test output directory inside the workspace (default: "tests").',
+                },
+                modules: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Optional module filters.',
+                },
+                nodeIds: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Optional node IDs to blind-forge tests for.',
+                },
+                dryRun: {
+                    type: 'boolean',
+                    description: 'When true, generate and validate blind tests without writing to disk.',
+                },
+                provider: {
+                    type: 'string',
+                    enum: ['llama.cpp', 'ollama', 'openrouter', 'openai-compatible'],
+                    description: 'Optional LLM provider override (may differ from code-forge provider).',
+                },
+                endpoint: {
+                    type: 'string',
+                    description: 'Optional HTTP/HTTPS LLM endpoint override.',
+                },
+                model: {
+                    type: 'string',
+                    description: 'Optional distinct model identifier for blind test generation.',
+                },
+                apiKeyEnv: {
+                    type: 'string',
+                    description: 'Optional environment variable name holding the Bearer API key.',
+                },
+                timeoutSeconds: {
+                    type: 'number',
+                    description: 'Optional request timeout in seconds.',
+                },
+                outputTokens: {
+                    type: 'number',
+                    description: 'Optional max completion tokens.',
                 },
             },
         },
@@ -1313,20 +1456,40 @@ export class SlateMcpServer {
         const identRe = adapter.identifierPattern;
         const metaKeys = new Set(['name', 'id', 'description', 'error', 'expectedError', 'expected', 'return', 'output', 'approx', 'inputs', 'input', 'args', 'params', 'init']);
 
-        for (const entry of rawCases) {
+        for (let idx = 0; idx < rawCases.length; idx++) {
+            const entry = rawCases[idx];
+            const caseLabel = (typeof entry === 'object' && entry !== null && !Array.isArray(entry))
+                ? (() => {
+                    const rec = entry as Record<string, unknown>;
+                    const tag = typeof rec.id === 'string' && rec.id.trim()
+                        ? `id="${rec.id.trim()}"`
+                        : (typeof rec.name === 'string' && rec.name.trim() ? `name="${rec.name.trim()}"` : '');
+                    return tag ? `Case #${idx} (${tag})` : `Case #${idx}`;
+                })()
+                : `Case #${idx}`;
             if (typeof entry === 'string') {
-                adapter.validateStubCaseCode(entry, nodeId, true, allowedCallables);
+                try {
+                    adapter.validateStubCaseCode(entry, nodeId, true, allowedCallables);
+                } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    throw new Error(`${caseLabel}: ${msg}`);
+                }
                 continue;
             }
             if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-                throw new Error(`Each case in stub "${nodeId}" must be a case object or assertion string.`);
+                throw new Error(`${caseLabel} in stub "${nodeId}" must be a case object or assertion string.`);
             }
             const obj = entry as Record<string, unknown>;
             if (obj.code !== undefined) {
                 if (typeof obj.code !== 'string') {
-                    throw new Error(`Case "code" in stub "${nodeId}" must be a string.`);
+                    throw new Error(`${caseLabel} "code" in stub "${nodeId}" must be a string.`);
                 }
-                adapter.validateStubCaseCode(obj.code, nodeId, false, allowedCallables);
+                try {
+                    adapter.validateStubCaseCode(obj.code, nodeId, false, allowedCallables);
+                } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    throw new Error(`${caseLabel}: ${msg}`);
+                }
                 continue;
             }
             if (obj.approx !== undefined) {
@@ -1391,6 +1554,7 @@ export class SlateMcpServer {
     /** Tool: slate_define_stub */
     async toolDefineStub(args: {
         name?: string;
+        module?: string;
         signature?: string;
         intent?: string;
         language?: string;
@@ -1410,6 +1574,7 @@ export class SlateMcpServer {
         splitFrom?: string;
         stubs?: Array<{
             name: string;
+            module?: string;
             signature: string;
             intent: string;
             language?: string;
@@ -1428,10 +1593,37 @@ export class SlateMcpServer {
             position?: { x: number; y: number };
         }>;
     }): Promise<Record<string, unknown>> {
+        const ALLOWED_STUB_ITEM_KEYS = new Set([
+            'name', 'module', 'signature', 'intent', 'language', 'kind', 'exported', 'defaultExport',
+            'extension', 'modulePath', 'contract', 'context', 'imports', 'cases', 'body',
+            'classOwner', 'owner', 'position',
+        ]);
+        const ALLOWED_TOP_KEYS = new Set([...ALLOWED_STUB_ITEM_KEYS, 'splitFrom', 'stubs']);
+        const unknownTopKeys = Object.keys(args as Record<string, unknown>).filter(k => !ALLOWED_TOP_KEYS.has(k));
+        if (unknownTopKeys.length > 0) {
+            throw new Error(`Unknown key(s) [${unknownTopKeys.join(', ')}] in slate_define_stub arguments.`);
+        }
+        if (args.stubs !== undefined) {
+            if (!Array.isArray(args.stubs)) {
+                throw new Error('slate_define_stub "stubs" must be an array.');
+            }
+            for (let i = 0; i < args.stubs.length; i++) {
+                const item = args.stubs[i] as unknown;
+                if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                    throw new Error(`slate_define_stub stubs[${i}] must be an object.`);
+                }
+                const unknownKeys = Object.keys(item as Record<string, unknown>).filter(k => !ALLOWED_STUB_ITEM_KEYS.has(k));
+                if (unknownKeys.length > 0) {
+                    throw new Error(`Unknown key(s) [${unknownKeys.join(', ')}] in slate_define_stub stubs[${i}].`);
+                }
+            }
+        }
+
         const stubList = args.stubs && args.stubs.length > 0
             ? args.stubs
             : (args.name && args.signature && args.intent ? [{
                 name: args.name,
+                module: args.module,
                 signature: args.signature,
                 intent: args.intent,
                 language: args.language,
@@ -1461,7 +1653,18 @@ export class SlateMcpServer {
         const createdIds: string[] = [];
 
         for (const item of stubList) {
-            const name = assertSafeNodeId(item.name);
+            const rawModule = item.module ?? (args.stubs?.length ? undefined : args.module);
+            let combinedName = item.name;
+            if (rawModule !== undefined) {
+                if (typeof rawModule !== 'string' || !rawModule.trim()) {
+                    throw new Error(`Invalid "module" value for stub "${item.name}": must be a non-empty string.`);
+                }
+                const cleanMod = rawModule.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+                if (!combinedName.includes('/')) {
+                    combinedName = `${cleanMod}/${combinedName}`;
+                }
+            }
+            const name = assertSafeNodeId(combinedName);
             const nodeId = name;
             const nodeRelPath = pathForNodeId(nodeId);
             this.assertSafePath(nodeRelPath, NODES_DIR);
@@ -2517,7 +2720,7 @@ export class SlateMcpServer {
     }
 
     /** Tool: slate_compile */
-    async toolCompile(args: { outDir?: string; dryRun?: boolean }): Promise<Record<string, unknown>> {
+    async toolCompile(args: { outDir?: string; dryRun?: boolean; modules?: string[]; nodeIds?: string[] }): Promise<Record<string, unknown>> {
         const configText = await this.readTextIfExists(CONFIG_PATH);
         if (!configText) {
             throw new Error(`Missing "${CONFIG_PATH}"; initialize or configure a Slate project first.`);
@@ -2636,29 +2839,84 @@ export class SlateMcpServer {
 
         const dryRun = args.dryRun === true;
         const hasErrors = diagnostics.some(d => d.severity === 'error');
-        const generatedPaths = Array.from(normalizedFiles.keys()).sort();
+        const allGeneratedPaths = Array.from(normalizedFiles.keys()).sort();
+
+        const moduleFilters = Array.isArray(args.modules)
+            ? args.modules.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+                .map(m => m.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, ''))
+            : [];
+        const nodeIdFilters = Array.isArray(args.nodeIds)
+            ? args.nodeIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+                .map(id => assertSafeNodeId(id))
+            : [];
+        const isScoped = moduleFilters.length > 0 || nodeIdFilters.length > 0;
+
+        const stripExt = (p: string) => p.replace(/\.(?:py|tsx?|jsx?|mjs|cjs)$/i, '');
+        const scopePrefixes = new Set<string>();
+        for (const mod of moduleFilters) {
+            scopePrefixes.add(mod);
+            scopePrefixes.add(stripExt(mod));
+        }
+        for (const nid of nodeIdFilters) {
+            const nodeObj = nodes.get(nid);
+            const modPathHint = typeof nodeObj?.extra?.modulePath === 'string' ? nodeObj.extra.modulePath.trim().replace(/\\/g, '/').replace(/^\.\//, '') : '';
+            if (modPathHint) {
+                scopePrefixes.add(modPathHint);
+                scopePrefixes.add(stripExt(modPathHint));
+            }
+            if (nid.includes('/')) {
+                const folder = nid.slice(0, nid.lastIndexOf('/'));
+                scopePrefixes.add(folder);
+            } else {
+                scopePrefixes.add(nid);
+                scopePrefixes.add('main');
+                scopePrefixes.add('index');
+            }
+        }
+
+        const matchesScope = (relFile: string): boolean => {
+            if (!isScoped) return true;
+            const stem = stripExt(relFile);
+            for (const prefix of scopePrefixes) {
+                if (relFile === prefix || stem === prefix || relFile.startsWith(`${prefix}/`) || stem.startsWith(`${prefix}/`)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const generatedPaths = isScoped ? allGeneratedPaths.filter(matchesScope) : allGeneratedPaths;
         const writtenFiles: string[] = [];
+        const skippedUnchangedFiles: string[] = [];
         const removedFiles: string[] = [];
 
         if (!dryRun && !hasErrors) {
             await fs.mkdir(resolvedOut, { recursive: true });
             const resolvedRealOut = await fs.realpath(resolvedOut);
-            for (const [prevRel, prevContent] of existingFiles.entries()) {
-                if (!seenCaseKeys.has(caseCollisionKey(prevRel)) && isSlateGeneratedContent(prevContent)) {
-                    const prevAbs = path.resolve(resolvedOut, prevRel);
-                    const prevRelCheck = path.relative(resolvedOut, prevAbs);
-                    if (prevRelCheck && !prevRelCheck.startsWith('..') && !path.isAbsolute(prevRelCheck)) {
-                        await assertPathInsideRealDir(resolvedRealOut, prevAbs, false);
-                        await fs.unlink(prevAbs);
-                        removedFiles.push(prevRel);
+            if (!isScoped) {
+                for (const [prevRel, prevContent] of existingFiles.entries()) {
+                    if (!seenCaseKeys.has(caseCollisionKey(prevRel)) && isSlateGeneratedContent(prevContent)) {
+                        const prevAbs = path.resolve(resolvedOut, prevRel);
+                        const prevRelCheck = path.relative(resolvedOut, prevAbs);
+                        if (prevRelCheck && !prevRelCheck.startsWith('..') && !path.isAbsolute(prevRelCheck)) {
+                            await assertPathInsideRealDir(resolvedRealOut, prevAbs, false);
+                            await fs.unlink(prevAbs);
+                            removedFiles.push(prevRel);
+                        }
                     }
                 }
             }
             for (const relFile of generatedPaths) {
+                const nextContent = normalizedFiles.get(relFile)!;
+                const prevContent = existingFiles.get(relFile);
+                if (prevContent !== undefined && prevContent === nextContent) {
+                    skippedUnchangedFiles.push(relFile);
+                    continue;
+                }
                 const absOut = path.resolve(resolvedOut, relFile);
                 await assertPathInsideRealDir(resolvedRealOut, absOut, false);
                 await fs.mkdir(path.dirname(absOut), { recursive: true });
-                await fs.writeFile(absOut, normalizedFiles.get(relFile)!, 'utf8');
+                await fs.writeFile(absOut, nextContent, 'utf8');
                 writtenFiles.push(relFile);
             }
         }
@@ -2668,9 +2926,11 @@ export class SlateMcpServer {
             language: config.language,
             outDir: normalizedOutDir,
             dryRun,
-            fileCount: normalizedFiles.size,
+            ...(isScoped ? { scoped: true } : {}),
+            fileCount: generatedPaths.length,
             files: generatedPaths,
             writtenFiles,
+            skippedUnchangedFiles,
             removedFiles: removedFiles.sort(),
             diagnostics,
         };
@@ -2779,6 +3039,242 @@ export class SlateMcpServer {
         };
     }
 
+    /** Tool: slate_auto_layout */
+    async toolAutoLayout(args: {
+        aspect?: number;
+        gapX?: number;
+        gapY?: number;
+        groupGapX?: number;
+        groupGapY?: number;
+        maxRowWidth?: number;
+        preservePinned?: boolean;
+        dryRun?: boolean;
+    }): Promise<Record<string, unknown>> {
+        const aspect = typeof args.aspect === 'number' && Number.isFinite(args.aspect) && args.aspect > 0 ? args.aspect : 16 / 9;
+        const gapX = typeof args.gapX === 'number' && Number.isFinite(args.gapX) && args.gapX >= 0 ? args.gapX : 48;
+        const gapY = typeof args.gapY === 'number' && Number.isFinite(args.gapY) && args.gapY >= 0 ? args.gapY : 40;
+        const groupGapX = typeof args.groupGapX === 'number' && Number.isFinite(args.groupGapX) && args.groupGapX >= 0 ? args.groupGapX : 120;
+        const groupGapY = typeof args.groupGapY === 'number' && Number.isFinite(args.groupGapY) && args.groupGapY >= 0 ? args.groupGapY : 96;
+        const maxRowWidth = typeof args.maxRowWidth === 'number' && Number.isFinite(args.maxRowWidth) && args.maxRowWidth > 0 ? args.maxRowWidth : 2400;
+        const preservePinned = args.preservePinned === true;
+        const dryRun = args.dryRun === true;
+
+        const nodes = new Map<string, SlateNode>();
+        for (const file of await this.findNodeFiles()) {
+            const id = nodeIdForPath(file);
+            if (!id) continue;
+            try {
+                const raw = await fs.readFile(this.absPath(file), 'utf8');
+                nodes.set(id, parseNode(raw));
+            } catch {
+                // Skip unreadable nodes
+            }
+        }
+
+        const ownedMethodsByClass = new Map<string, Array<[string, SlateNode]>>();
+        const topLevelByFolder = new Map<string, Array<[string, SlateNode]>>();
+
+        for (const [id, node] of nodes.entries()) {
+            if (node.classOwner && nodes.has(node.classOwner)) {
+                const list = ownedMethodsByClass.get(node.classOwner) ?? [];
+                list.push([id, node]);
+                ownedMethodsByClass.set(node.classOwner, list);
+                continue;
+            }
+            const folder = id.includes('/') ? id.slice(0, id.lastIndexOf('/')) : '<root>';
+            const list = topLevelByFolder.get(folder) ?? [];
+            list.push([id, node]);
+            topLevelByFolder.set(folder, list);
+        }
+
+        const sortEntries = (list: Array<[string, SlateNode]>) => list.sort(([idA, a], [idB, b]) => {
+            const ordA = a.order ?? Number.MAX_SAFE_INTEGER;
+            const ordB = b.order ?? Number.MAX_SAFE_INTEGER;
+            if (ordA !== ordB) return ordA - ordB;
+            return idA.localeCompare(idB);
+        });
+
+        const METHOD_W = 260;
+        const METHOD_H = 110;
+        const METHOD_GAP_X = 24;
+        const METHOD_GAP_Y = 20;
+        const FRAME_PAD_X = 24;
+        const FRAME_HEADER_H = 60;
+        const FRAME_PAD_BOTTOM = 24;
+
+        interface GroupPlan {
+            folder: string;
+            items: Array<{
+                id: string;
+                size: LayoutSize;
+                methods: Array<{ id: string; relX: number; relY: number }>;
+            }>;
+            grid: ReturnType<typeof layoutGrid>;
+        }
+
+        const groupPlans: GroupPlan[] = [];
+        for (const folder of Array.from(topLevelByFolder.keys()).sort()) {
+            const entries = sortEntries(topLevelByFolder.get(folder)!);
+            const items: GroupPlan['items'] = [];
+            for (const [id, node] of entries) {
+                if (node.kind === 'class') {
+                    const methods = sortEntries(ownedMethodsByClass.get(id) ?? []);
+                    const mCols = classFrameColumns(methods.length);
+                    const mSizes: LayoutSize[] = methods.map(() => ({ width: METHOD_W, height: METHOD_H }));
+                    const inner = layoutGrid(mSizes, mCols, METHOD_GAP_X, METHOD_GAP_Y);
+                    const frameW = Math.max(320, inner.width + FRAME_PAD_X * 2);
+                    const frameH = Math.max(160, inner.height + FRAME_HEADER_H + FRAME_PAD_BOTTOM);
+                    items.push({
+                        id,
+                        size: { width: frameW, height: frameH },
+                        methods: methods.map(([mid], idx) => ({
+                            id: mid,
+                            relX: FRAME_PAD_X + inner.positions[idx].x,
+                            relY: FRAME_HEADER_H + inner.positions[idx].y,
+                        })),
+                    });
+                } else {
+                    const h = Math.max(120, Math.min(260, 88 + (node.code?.length ?? 0) * 14));
+                    items.push({
+                        id,
+                        size: { width: 280, height: h },
+                        methods: [],
+                    });
+                }
+            }
+            const sizes = items.map(it => it.size);
+            const cols = bestGridColumns(sizes, aspect, gapX, gapY);
+            const grid = layoutGrid(sizes, cols, gapX, gapY);
+            groupPlans.push({ folder, items, grid });
+        }
+
+        const packed = shelfPack(
+            groupPlans.map(g => ({ width: g.grid.width, height: g.grid.height })),
+            maxRowWidth,
+            groupGapX,
+            groupGapY,
+        );
+
+        const layout = await this.readLayout();
+        let positionedCount = 0;
+        let preservedCount = 0;
+        const groupsSummary: Array<{ folder: string; nodeCount: number; x: number; y: number; width: number; height: number }> = [];
+
+        for (let gIdx = 0; gIdx < groupPlans.length; gIdx++) {
+            const plan = groupPlans[gIdx];
+            const origin = packed.positions[gIdx];
+            let groupNodes = 0;
+            for (let i = 0; i < plan.items.length; i++) {
+                const item = plan.items[i];
+                const pos = {
+                    x: Math.round(origin.x + plan.grid.positions[i].x),
+                    y: Math.round(origin.y + plan.grid.positions[i].y),
+                };
+                if (preservePinned && layout.positions[item.id]) {
+                    preservedCount++;
+                } else {
+                    layout.positions[item.id] = pos;
+                    positionedCount++;
+                }
+                groupNodes++;
+                for (const m of item.methods) {
+                    const mPos = { x: Math.round(m.relX), y: Math.round(m.relY) };
+                    if (preservePinned && layout.positions[m.id]) {
+                        preservedCount++;
+                    } else {
+                        layout.positions[m.id] = mPos;
+                        positionedCount++;
+                    }
+                    groupNodes++;
+                }
+            }
+            groupsSummary.push({
+                folder: plan.folder,
+                nodeCount: groupNodes,
+                x: Math.round(origin.x),
+                y: Math.round(origin.y),
+                width: Math.round(plan.grid.width),
+                height: Math.round(plan.grid.height),
+            });
+        }
+
+        if (!dryRun) {
+            await this.writeLayout(layout);
+        }
+
+        return {
+            ok: true,
+            dryRun,
+            layoutPath: LAYOUT_PATH,
+            positionedCount,
+            preservedCount,
+            groupCount: groupPlans.length,
+            width: Math.round(packed.width),
+            height: Math.round(packed.height),
+            groups: groupsSummary,
+        };
+    }
+
+    /** Tool: slate_export_contract_tests */
+    async toolExportContractTests(args: {
+        outDir?: string;
+        modules?: string[];
+        nodeIds?: string[];
+        dryRun?: boolean;
+    }): Promise<Record<string, unknown>> {
+        const result = await exportContractTests({
+            workspaceRoot: this.workspaceRoot,
+            outDir: typeof args.outDir === 'string' ? args.outDir : undefined,
+            modules: Array.isArray(args.modules) ? args.modules.filter((m): m is string => typeof m === 'string') : undefined,
+            nodeIds: Array.isArray(args.nodeIds) ? args.nodeIds.filter((id): id is string => typeof id === 'string') : undefined,
+            dryRun: args.dryRun === true,
+        });
+        return result as unknown as Record<string, unknown>;
+    }
+
+    /** Tool: slate_forge_tests */
+    async toolForgeTests(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+        this.assertNoSecretArgs(args, 'slate_forge_tests');
+        const provider = this.parseProviderArg(args.provider);
+        const apiKeyEnv = this.parseEnvVarArg(args.apiKeyEnv);
+
+        let endpoint: string | undefined;
+        if (typeof args.endpoint === 'string' && args.endpoint.trim()) {
+            const trimmed = args.endpoint.trim();
+            validateLlmEndpointUrl(trimmed);
+            endpoint = trimmed;
+        }
+
+        const hasLlmOverride = Boolean(
+            provider || endpoint || args.model || apiKeyEnv
+            || typeof args.timeoutSeconds === 'number' || typeof args.outputTokens === 'number',
+        );
+        const llmOverride: LlmConfigInput | undefined = hasLlmOverride
+            ? {
+                ...(provider ? { provider } : {}),
+                ...(endpoint ? { endpoint } : {}),
+                ...(typeof args.model === 'string' && args.model.trim() ? { model: args.model.trim() } : {}),
+                ...(apiKeyEnv ? { apiKeyEnv } : {}),
+                ...(typeof args.timeoutSeconds === 'number' ? { timeoutSeconds: args.timeoutSeconds } : {}),
+                ...(typeof args.outputTokens === 'number' ? { outputTokens: args.outputTokens } : {}),
+            }
+            : undefined;
+
+        const result = await forgeBlindTests({
+            workspaceRoot: this.workspaceRoot,
+            outDir: typeof args.outDir === 'string' ? args.outDir : undefined,
+            modules: Array.isArray(args.modules) ? args.modules.filter((m): m is string => typeof m === 'string') : undefined,
+            nodeIds: Array.isArray(args.nodeIds) ? args.nodeIds.filter((id): id is string => typeof id === 'string') : undefined,
+            dryRun: args.dryRun === true,
+            isTrusted: this.isWorkspaceTrusted(),
+            approvedCredentialPairings: this.getApprovedCredentialPairings(),
+            fallbackLlm: this.bridge?.getLlamaConfig ? this.bridge.getLlamaConfig() : undefined,
+            llmOverride,
+            usageSink: this.usageLedger(),
+        });
+        return result as unknown as Record<string, unknown>;
+    }
+
     /** Call a tool directly by name and arguments */
     async callTool(name: string, args: Record<string, unknown>): Promise<McpToolCallResult> {
         try {
@@ -2840,6 +3336,15 @@ export class SlateMcpServer {
                     break;
                 case 'slate_hotspots':
                     result = await this.toolHotspots(args as any);
+                    break;
+                case 'slate_auto_layout':
+                    result = await this.runSerialized(() => this.toolAutoLayout(args as any));
+                    break;
+                case 'slate_export_contract_tests':
+                    result = await this.runSerialized(() => this.toolExportContractTests(args as any));
+                    break;
+                case 'slate_forge_tests':
+                    result = await this.runSerialized(() => this.toolForgeTests(args as any));
                     break;
                 default:
                     return {
@@ -3047,6 +3552,8 @@ export async function runSlateMcpCli(
             showHelp = true;
         } else if (flag === '--list-tools') {
             listTools = true;
+        } else if (flag === '--verbose') {
+            // Accepted for compatibility (--list-tools always includes inputSchema).
         } else if (flag === '--trust-workspace') {
             trustWorkspace = true;
         } else if (flag === '--approve-llm-pairing') {
@@ -3100,7 +3607,7 @@ export async function runSlateMcpCli(
     }
 
     if (listTools) {
-        io.stdout(`${JSON.stringify(MCP_TOOLS.map(t => ({ name: t.name, description: t.description })), null, 2)}\n`);
+        io.stdout(`${JSON.stringify(MCP_TOOLS.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })), null, 2)}\n`);
         return 0;
     }
 
@@ -3121,7 +3628,8 @@ export async function runSlateMcpCli(
         let parsedArgs: Record<string, unknown> = {};
         if (rawJson !== undefined) {
             try {
-                const candidate = JSON.parse(rawJson);
+                const strippedJson = rawJson.replace(/^\uFEFF/, '');
+                const candidate = JSON.parse(strippedJson);
                 if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
                     io.stderr('Error: tool arguments JSON must be an object.\n');
                     return 1;

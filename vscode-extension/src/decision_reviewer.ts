@@ -159,6 +159,7 @@ const DecisionUsageSchema = z.object({
 
 const OpenRouterDecisionEntrySchema = z.object({
     type: z.string().optional(),
+    noul: z.number().optional(),
     probability: z.number().optional(),
     choice: z.string().optional(),
     answer: z.string().optional(),
@@ -373,8 +374,8 @@ function normalizeOpenRouterDecisionsAnswers(
         const raw = answersMap[q.id];
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
         const rec = raw as Record<string, unknown>;
-        if (rec.type === 'noul' || (typeof rec.probability === 'number' && rec.choice === undefined)) {
-            const pTrue = rec.probability;
+        if (rec.type === 'noul' || rec.noul !== undefined || (typeof rec.probability === 'number' && rec.choice === undefined)) {
+            const pTrue = typeof rec.noul === 'number' ? rec.noul : rec.probability;
             if (typeof pTrue !== 'number' || !Number.isFinite(pTrue) || pTrue < 0 || pTrue > 1) {
                 throw new Error(`OpenRouter Decisions noul probability for "${q.id}" must be in [0, 1].`);
             }
@@ -672,6 +673,7 @@ export async function reviewForgedCandidate(
     reviewer: ResolvedDecisionReviewer,
     state: ReviewerState,
     signal?: AbortSignal,
+    onError?: (message: string) => void,
 ): Promise<CandidateReviewVerdict | null> {
     try {
         const answers = await reviewer.provider.decide(state, CANDIDATE_REVIEW_QUESTIONS, signal);
@@ -694,7 +696,8 @@ export async function reviewForgedCandidate(
             retryHint,
             casesFlagged,
         };
-    } catch {
+    } catch (error) {
+        onError?.(error instanceof Error ? error.message : String(error));
         return null;
     }
 }
@@ -708,6 +711,7 @@ export async function breakCandidateTieWithReviewer(
     state: ReviewerState,
     tiedIds: readonly string[],
     signal?: AbortSignal,
+    onError?: (message: string) => void,
 ): Promise<TieBreakVerdict | null> {
     if (tiedIds.length < 2) return null;
     const question: DecisionQuestion = {
@@ -725,7 +729,8 @@ export async function breakCandidateTieWithReviewer(
             probability: pick.probability,
             applied: pick.probability >= reviewer.minConfidence,
         };
-    } catch {
+    } catch (error) {
+        onError?.(error instanceof Error ? error.message : String(error));
         return null;
     }
 }

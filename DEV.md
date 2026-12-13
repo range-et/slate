@@ -173,6 +173,35 @@ The landing page lives in `src/index.html` and is served alongside the harness d
 
 ---
 
+## MCP server CLI fallback & restart checklist
+
+When editing `vscode-extension/src/mcp/slate_mcp_server.ts` or running headless orchestration against a Slate workspace:
+
+1. **Rebuild the extension bundle** (`npm run compile --prefix vscode-extension`) so `vscode-extension/out/mcp/slate_mcp_server.js` reflects your changes.
+2. **Restart or reconnect your MCP client** (Claude Code, Antigravity, Cursor, etc.). Long-lived stdio MCP servers load `slate_mcp_server.js` at startup and do not hot-reload new tools or schemas until the client restarts the server process.
+3. **One-shot CLI fallback** (works without a running stdio MCP session and always loads the freshly compiled bundle):
+   ```bash
+   # List all tools with full inputSchema JSON
+   node vscode-extension/out/mcp/slate_mcp_server.js --list-tools
+
+   # Invoke a single tool one-shot (UTF-8 BOM in --args-file is stripped automatically)
+   node vscode-extension/out/mcp/slate_mcp_server.js \
+     --workspace /path/to/project \
+     --trust-workspace \
+     --call slate_auto_layout \
+     --args '{"preservePinned": false}'
+
+   # Or pass complex JSON via --args-file
+   node vscode-extension/out/mcp/slate_mcp_server.js \
+     --workspace /path/to/project \
+     --trust-workspace \
+     --call slate_define_stub \
+     --args-file ./stub.json
+   ```
+   Pass `--approve-llm-pairing "<endpoint>|env:<VAR>"` (repeatable) when invoking forge or blind test-forge tools against an authenticated external endpoint.
+
+---
+
 ## Suggested loop while implementing an issue
 
 1. Triage [GitHub Issues](https://github.com/range-et/slate/issues), including

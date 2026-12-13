@@ -62,7 +62,7 @@ import {
 import { collectExpandedDependencies, runNodeVerification, type VerificationOptions } from './verification_runner';
 
 export const BATCH_FORGE_SYSTEM_PROMPT =
-    'You are a constrained local Python component forge engine. Follow JPL-60 rules strictly, provide concise implementation and pytest check (no docstrings or prose), and never import from slate.* or redefine dependencies already in scope.';
+    'You are a constrained local Python component forge engine. Follow JPL-60 rules strictly, provide concise implementation and pytest check (no docstrings or prose), and never import from slate.* or redefine dependencies already in scope. In pytest checks, omit match= on pytest.raises(ValueError) for type-mismatch cases on float/int params (Pydantic validate_call raises ValidationError). When a return annotation is np.ndarray, wrap 0-d NumPy scalar results with np.asarray(..., dtype=np.float64).';
 
 export const TS_BATCH_FORGE_SYSTEM_PROMPT =
     'You are a constrained local TypeScript/JavaScript component forge engine. Follow JPL-60 rules strictly and provide a concise typed implementation and standalone test() unit check (no JSDoc, prose, or redefinition of dependencies already in scope).';
@@ -167,6 +167,8 @@ export interface BatchForgeNodeResult {
     scorecard?: CandidateScorecard[];
     /** Optional Jev-style reviewer verdict (#83). */
     reviewVerdict?: CandidateReviewVerdict;
+    /** Optional non-fatal error message when the advisory decision reviewer failed (#90 / F-007). */
+    reviewError?: string;
     /** Optional reviewer tie-break record when candidates tied on all deterministic metrics (#83). */
     tieBreak?: TieBreakVerdict;
     /** True when the reviewer flagged stub test cases as insufficient with high confidence (#83). */
@@ -476,6 +478,7 @@ export function compactBatchForgeResult(result: BatchForgeResult): Record<string
                 ...(item.mergeState ? { mergeState: item.mergeState } : {}),
                 ...(item.scorecard ? { scorecard: item.scorecard } : {}),
                 ...(item.reviewVerdict ? { reviewVerdict: item.reviewVerdict } : {}),
+                ...(item.reviewError ? { reviewError: item.reviewError } : {}),
                 ...(item.tieBreak ? { tieBreak: item.tieBreak } : {}),
                 ...(item.casesFlagged ? { casesFlagged: true } : {}),
                 ...(verification ? { verification } : {}),
@@ -751,6 +754,7 @@ async function forgeSingleTarget(
     let lastModel: string | undefined;
     let lastScorecard: CandidateScorecard[] | undefined;
     let lastReviewVerdict: CandidateReviewVerdict | undefined;
+    let lastReviewError: string | undefined;
     let attemptsRun = 0;
 
     const evaluateCandidate = async (attempt: number, candidateIndex: number): Promise<EvaluatedCandidate> => {
@@ -1071,9 +1075,10 @@ async function forgeSingleTarget(
                     cases: target.node.cases?.length ? JSON.stringify(target.node.cases) : '[]',
                     check: (hasPreAuthoredCheck ? target.node.check?.join('\n') : sample?.check) ?? '',
                     caseResults: compactFailureReason(lastReason, 400),
-                }, options.signal);
+                }, options.signal, err => { lastReviewError = err; });
                 if (verdict) {
                     lastReviewVerdict = verdict;
+                    lastReviewError = undefined;
                     reviewerHint = verdict.retryHint;
                 }
             }
@@ -1099,7 +1104,7 @@ async function forgeSingleTarget(
                             metrics: `mutation=${cand.scorecard.mutationScore.toFixed(2)}, complexity=${cand.scorecard.complexity}, loc=${cand.scorecard.loc}`,
                         };
                     }),
-                }, tiedIds, options.signal);
+                }, tiedIds, options.signal, err => { lastReviewError = err; });
                 if (tb) {
                     tieBreak = tb;
                     if (tb.applied && tiedIds.includes(tb.winnerId)) {
@@ -1133,10 +1138,11 @@ async function forgeSingleTarget(
                 cases: target.node.cases?.length ? JSON.stringify(target.node.cases) : '[]',
                 check: (hasPreAuthoredCheck ? target.node.check?.join('\n') : candidate.check) ?? '',
                 caseResults: verification ? `${verification.state} (${verification.testsPassed ?? 0}/${verification.testsTotal ?? 0})` : 'not verified',
-            }, options.signal);
+            }, options.signal, err => { lastReviewError = err; });
             if (verdict) {
                 reviewVerdict = verdict;
                 lastReviewVerdict = verdict;
+                lastReviewError = undefined;
             }
         }
 
@@ -1426,6 +1432,7 @@ async function forgeSingleTarget(
             ...(mergeState ? { mergeState } : {}),
             ...(lastScorecard ? { scorecard: lastScorecard } : {}),
             ...(finalVerdict ? { reviewVerdict: finalVerdict } : {}),
+            ...(lastReviewError ? { reviewError: lastReviewError } : {}),
             ...(tieBreak ? { tieBreak } : {}),
             ...(finalCasesFlagged ? { casesFlagged: true } : {}),
             ...(shouldWrite && shouldAutoMerge ? {} : {
@@ -1457,6 +1464,7 @@ async function forgeSingleTarget(
         ...(lastModel ? { model: lastModel } : {}),
         ...(lastScorecard ? { scorecard: lastScorecard } : {}),
         ...(lastReviewVerdict ? { reviewVerdict: lastReviewVerdict } : {}),
+        ...(lastReviewError ? { reviewError: lastReviewError } : {}),
         ...(lastReviewVerdict?.casesFlagged ? { casesFlagged: true } : {}),
     };
 }
