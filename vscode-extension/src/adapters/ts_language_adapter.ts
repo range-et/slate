@@ -19,6 +19,7 @@ import {
     codeLines,
     codeText,
     findForbiddenDecoratorSegment,
+    FORBIDDEN_DECORATOR_IDENTIFIERS,
     formatGeneratedHeaderForLanguage,
     isSlateGeneratedContent,
     SlateFormatError,
@@ -160,7 +161,8 @@ function validateTsClassDecorator(dec: ts.Decorator, sf: ts.SourceFile): string 
     }
     const forbiddenSegment = findForbiddenDecoratorSegment(calleeParts);
     if (forbiddenSegment) {
-        return `Forbidden builtin/runtime or dunder identifier "${forbiddenSegment}" in class frame decorator "${dec.getText(sf)}".`;
+        const kind = FORBIDDEN_DECORATOR_IDENTIFIERS.has(forbiddenSegment) ? 'builtin/runtime' : 'dunder';
+        return `Forbidden ${kind} identifier "${forbiddenSegment}" in class frame decorator "${dec.getText(sf)}".`;
     }
     if (ts.isCallExpression(expr)) {
         for (const arg of expr.arguments) {

@@ -666,12 +666,18 @@ export const FORBIDDEN_DECORATOR_IDENTIFIERS: ReadonlySet<string> = new Set([
 const DUNDER_SEGMENT_RE = /^__.*__$/;
 
 /**
- * Returns the first forbidden builtin/runtime identifier or dunder (`__*__`) segment in a
+ * Returns the first forbidden builtin/runtime root identifier or dunder (`__*__`) segment in a
  * dotted decorator callee path, or `null` when all segments are safe (#68).
+ * Only checks `FORBIDDEN_DECORATOR_IDENTIFIERS` on the root segment so legitimate framework
+ * attributes like `@torch.compile(mode='reduce-overhead')` remain allowed while `@compile(...)`,
+ * `@builtins.compile(...)`, and any `__*__` dunder segment anywhere in the path are rejected.
  */
 export function findForbiddenDecoratorSegment(parts: readonly string[]): string | null {
+    if (parts.length > 0 && FORBIDDEN_DECORATOR_IDENTIFIERS.has(parts[0])) {
+        return parts[0];
+    }
     for (const part of parts) {
-        if (FORBIDDEN_DECORATOR_IDENTIFIERS.has(part) || DUNDER_SEGMENT_RE.test(part)) {
+        if (DUNDER_SEGMENT_RE.test(part)) {
             return part;
         }
     }

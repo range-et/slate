@@ -709,7 +709,7 @@ describe('Issues #64/#65/#66: batch forge orchestration, budgets, and guardrails
             });
             const check = validateNodeStub(node, 'python');
             expect(check.valid, `Expected ${dec} to be rejected`).toBe(false);
-            expect(check.reason).toMatch(/Forbidden builtin\/runtime or dunder identifier/);
+            expect(check.reason).toMatch(/Forbidden (?:builtin\/runtime|dunder) identifier/);
         }
 
         const safe = [

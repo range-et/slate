@@ -20,6 +20,7 @@ import {
     codeLines,
     codeText,
     findForbiddenDecoratorSegment,
+    FORBIDDEN_DECORATOR_IDENTIFIERS,
     formatGeneratedHeaderForLanguage,
     isSlateGeneratedContent,
     normalizeCompileOutputPath,
@@ -319,9 +320,10 @@ function validatePythonStubDecorator(decNode: SyntaxNode, source: string): StubV
 
     const forbiddenSegment = findForbiddenDecoratorSegment(nameParts);
     if (forbiddenSegment) {
+        const kind = FORBIDDEN_DECORATOR_IDENTIFIERS.has(forbiddenSegment) ? 'builtin/runtime' : 'dunder';
         return {
             valid: false,
-            reason: `Forbidden builtin/runtime or dunder identifier "${forbiddenSegment}" in decorator: "${snippet}".`,
+            reason: `Forbidden ${kind} identifier "${forbiddenSegment}" in decorator: "${snippet}".`,
         };
     }
 
