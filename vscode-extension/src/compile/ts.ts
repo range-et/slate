@@ -1060,8 +1060,14 @@ export function flowToTsNode(
                 if (!condSource) errors.push(`${id}.in:${condPort} is not wired and has no default`);
                 const condExpr = condSource ? expression(condSource) : 'false';
 
-                const thenCall = `${thenSig.name}(${buildPositionalArgs(thenSig, id).join(', ')})`;
-                const elseCall = elseSig ? `${elseSig.name}(${buildPositionalArgs(elseSig, id).join(', ')})` : null;
+                if (thenSig.async === true && flow.async !== true) {
+                    errors.push(`async callee "${thenSig.name}" in region "${id}" requires parent flow "${flow.name}" to be marked async: true`);
+                }
+                if (elseSig?.async === true && flow.async !== true) {
+                    errors.push(`async callee "${elseSig.name}" in region "${id}" requires parent flow "${flow.name}" to be marked async: true`);
+                }
+                const thenCall = `${thenSig.async === true ? 'await ' : ''}${thenSig.name}(${buildPositionalArgs(thenSig, id).join(', ')})`;
+                const elseCall = elseSig ? `${elseSig.async === true ? 'await ' : ''}${elseSig.name}(${buildPositionalArgs(elseSig, id).join(', ')})` : null;
 
                 const outVars =
                     rPorts.outputs.length === 1
@@ -1112,7 +1118,10 @@ export function flowToTsNode(
                     [itemPort, 'item'],
                     [indexPort, 'idx'],
                 ]);
-                const bodyCall = `${bodySig.name}(${buildPositionalArgs(bodySig, id, overrides).join(', ')})`;
+                if (bodySig.async === true && flow.async !== true) {
+                    errors.push(`async body "${bodySig.name}" in region "${id}" requires parent flow "${flow.name}" to be marked async: true`);
+                }
+                const bodyCall = `${bodySig.async === true ? 'await ' : ''}${bodySig.name}(${buildPositionalArgs(bodySig, id, overrides).join(', ')})`;
                 const outVars =
                     rPorts.outputs.length === 1
                         ? [variable(id)]
@@ -1175,7 +1184,10 @@ export function flowToTsNode(
                     overrides.set(sName, sVar);
                 }
 
-                const bodyCall = `${bodySig.name}(${buildPositionalArgs(bodySig, id, overrides).join(', ')})`;
+                if (bodySig.async === true && flow.async !== true) {
+                    errors.push(`async body "${bodySig.name}" in region "${id}" requires parent flow "${flow.name}" to be marked async: true`);
+                }
+                const bodyCall = `${bodySig.async === true ? 'await ' : ''}${bodySig.name}(${buildPositionalArgs(bodySig, id, overrides).join(', ')})`;
                 const bodyOutputs = bodyFlow.outputs;
                 const needsCondDecl = Boolean(region.conditionPort && !stateNames.has(region.conditionPort));
                 if (needsCondDecl) {
@@ -1230,7 +1242,11 @@ export function flowToTsNode(
         if (!signature) continue;
         const resolved = resolveAny(instance.node!);
         const args = buildPositionalArgs(signature, id);
-        const call = `${resolved?.isClass ? 'new ' : ''}${signature.name}(${args.join(', ')})`;
+        if (signature.async === true && flow.async !== true) {
+            errors.push(`async callee "${signature.name}" in instance "${id}" requires parent flow "${flow.name}" to be marked async: true`);
+        }
+        const callAwait = signature.async === true ? 'await ' : '';
+        const call = `${callAwait}${resolved?.isClass ? 'new ' : ''}${signature.name}(${args.join(', ')})`;
         const outputs = outputPorts(signature);
         if (signature.outputs && signature.outputs.length === 0) {
             body.push(`    ${call};`);
@@ -1278,7 +1294,11 @@ export function flowToTsNode(
             ? `: ${annotations.length === 1 ? annotations[0] : `[${annotations.join(', ')}]`}`
             : '';
 
-    const code = [`export function ${flow.name}(${parameters})${returns} {`, ...body, `}`];
+    const tsReturns = flow.async === true && returns
+        ? `: Promise<${returns.slice(2)}>`
+        : returns;
+    const asyncKeyword = flow.async === true ? 'async ' : '';
+    const code = [`export ${asyncKeyword}function ${flow.name}(${parameters})${tsReturns} {`, ...body, `}`];
     const used = tsIdentifierNames(code.join('\n'));
     const regionTargets = (flow.regions ?? [])
         .flatMap(r => {

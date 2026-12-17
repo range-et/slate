@@ -152,6 +152,36 @@
         { "from": "sq_b.out", "to": "sum_ab.in:b" },
         { "from": "sum_ab.out", "to": "root.in:x" },
         { "from": "root.out", "to": "output:result" }
+      ],
+      "cases": [
+        { "id": "hypot_3_4", "description": "3-4-5 triangle", "inputs": { "a": 3.0, "b": 4.0 }, "expected": 5.0 },
+        { "id": "hypot_5_12", "description": "5-12-13 triangle", "inputs": { "a": 5.0, "b": 12.0 }, "expected": 13.0 }
+      ]
+    },
+    {
+      "flow": "distance_3d",
+      "inputs": [
+        { "name": "x", "annotation": "float" },
+        { "name": "y", "annotation": "float" },
+        { "name": "z", "annotation": "float" }
+      ],
+      "outputs": [
+        { "name": "length", "annotation": "float" }
+      ],
+      "instances": [
+        { "id": "xy", "node": "rms_hypot" },
+        { "id": "xyz", "node": "rms_hypot" }
+      ],
+      "wires": [
+        { "from": "input:x", "to": "xy.in:a" },
+        { "from": "input:y", "to": "xy.in:b" },
+        { "from": "xy.out", "to": "xyz.in:a" },
+        { "from": "input:z", "to": "xyz.in:b" },
+        { "from": "xyz.out", "to": "output:length" }
+      ],
+      "cases": [
+        { "id": "dist_3_4_12", "description": "3-4-12-13 3D norm", "inputs": { "x": 3.0, "y": 4.0, "z": 12.0 }, "expected": 13.0 },
+        { "id": "dist_axis", "description": "z-axis norm", "inputs": { "x": 0.0, "y": 0.0, "z": 5.0 }, "expected": 5.0 }
       ]
     }
   ],
@@ -219,7 +249,11 @@
     "    assert sci_calc.rms_hypot(3.0, 4.0) == 5.0",
     "    assert sci_calc.rms_hypot(5.0, 12.0) == 13.0",
     "    assert sci_calc.rms_hypot(-3.0, 4.0) == 5.0",
-    "    assert sci_calc.rms_hypot(0.0, 0.0) == 0.0"
+    "    assert sci_calc.rms_hypot(0.0, 0.0) == 0.0",
+    "",
+    "def test_distance_3d_nested_flow():",
+    "    assert sci_calc.distance_3d(3.0, 4.0, 12.0) == 13.0",
+    "    assert sci_calc.distance_3d(0.0, 0.0, 5.0) == 5.0"
   ],
   "fakeResponses": {
     "scientific/power": "### Implementation\n```python\ndef power(base: float, exponent: float) -> float:\n    if base == 0.0 and exponent == 0.0:\n        return 1.0\n    if base == 0.0 and exponent < 0.0:\n        raise ValueError(\"Cannot raise zero to a negative power\")\n    return float(base ** exponent)\n```\n\n### Unit Check\n```python\ndef test_power():\n    import pytest\n    assert power(2.0, 3.0) == 8.0\n    assert power(0.0, 0.0) == 1.0\n    with pytest.raises(ValueError):\n        power(0.0, -1.0)\n```",

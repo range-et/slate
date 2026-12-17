@@ -1,0 +1,207 @@
+{
+  "ok": true,
+  "spec": "sudoku_app",
+  "provider": "fake",
+  "model": "fake-tier2-coder",
+  "totalStubs": 9,
+  "batchesRun": 1,
+  "waves": 4,
+  "forgedCount": 9,
+  "failedCount": 0,
+  "skippedCount": 0,
+  "totalAttempts": 9,
+  "forgeDurationMs": 5806,
+  "frontierSpecChars": 7992,
+  "frontierSpecEstTokens": 1998,
+  "frontierImplLoc": 0,
+  "mcpReplyChars": 8657,
+  "mcpReplyEstTokens": 2165,
+  "forgeReplyChars": 4511,
+  "forgeReplyEstTokens": 1128,
+  "tier2ForgedCodeLoc": 73,
+  "tier2ForgedCheckLoc": 37,
+  "compiledPythonLoc": 138,
+  "compileOk": true,
+  "duplicateImportCount": 0,
+  "duplicateImportDetails": [],
+  "flowsWired": 2,
+  "flowRegionsCount": 1,
+  "flowCasesPassed": 2,
+  "flowCasesTotal": 2,
+  "flowCasesOk": true,
+  "pytestPassed": true,
+  "pytestOutput": "....                                                                     [100%]\r\n4 passed in 1.46s",
+  "results": [
+    {
+      "nodeId": "sudoku/box_values",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1188,
+      "lineCount": 6,
+      "checkLineCount": 7,
+      "estimatedInputTokens": 392,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "sudoku/candidates",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1201,
+      "lineCount": 7,
+      "checkLineCount": 4,
+      "estimatedInputTokens": 563,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "sudoku/col_values",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1153,
+      "lineCount": 4,
+      "checkLineCount": 5,
+      "estimatedInputTokens": 393,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "sudoku/copy_grid",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1155,
+      "lineCount": 2,
+      "checkLineCount": 5,
+      "estimatedInputTokens": 331,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "sudoku/find_best_empty",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1186,
+      "lineCount": 11,
+      "checkLineCount": 4,
+      "estimatedInputTokens": 576,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "sudoku/is_solved",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1203,
+      "lineCount": 2,
+      "checkLineCount": 2,
+      "estimatedInputTokens": 459,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "sudoku/row_values",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1068,
+      "lineCount": 4,
+      "checkLineCount": 5,
+      "estimatedInputTokens": 392,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "sudoku/solve_sudoku",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1179,
+      "lineCount": 17,
+      "checkLineCount": 2,
+      "estimatedInputTokens": 588,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "sudoku/validate_grid",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1067,
+      "lineCount": 20,
+      "checkLineCount": 3,
+      "estimatedInputTokens": 421,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    }
+  ]
+}

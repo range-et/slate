@@ -28,6 +28,7 @@ const HELP_TEXT = [
     '  --no-require-tests               Warn instead of failing on missing test coverage',
     '  --allow-library-in-out-dir       Skip declared slate.json library files inside compile.outDir during drift checks (burn-down mode)',
     '  --no-allow-library-in-out-dir      Enforce strict drift checks even for library files in compile.outDir',
+    '  --strict-no-overrides            Fail CI if any node contains an active scratchpad override',
     '  --write-baseline <path>   Write fingerprinted CI baseline snapshot JSON to <path>',
     '  --baseline <path>         Compare current CI & architecture metrics against baseline snapshot JSON',
     '  --markdown-summary <path> Write deterministic PR architectural delta Markdown to <path>',
@@ -75,6 +76,10 @@ export function runSlateVerifyCiCli(
         }
         if (arg === '--no-allow-library-in-out-dir') {
             options.allowLibraryInOutDir = false;
+            continue;
+        }
+        if (arg === '--strict-no-overrides') {
+            options.strictNoOverrides = true;
             continue;
         }
         if (arg === '--write-baseline' && argv[i + 1]) {

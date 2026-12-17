@@ -1,0 +1,56 @@
+{
+  "slate": 3,
+  "name": "isScratchpadOverride",
+  "language": "typescript",
+  "intent": "Check whether a node provenance author string marks a governed scratchpad override.",
+  "contract": "Return true strictly when provenanceAuthor === 'scratchpad-override', otherwise false.",
+  "cases": [
+    {
+      "name": "is_override",
+      "inputs": {
+        "provenanceAuthor": "scratchpad-override"
+      },
+      "expected": true
+    },
+    {
+      "name": "forged",
+      "inputs": {
+        "provenanceAuthor": "tier2-forge"
+      },
+      "expected": false
+    },
+    {
+      "name": "empty",
+      "inputs": {
+        "provenanceAuthor": ""
+      },
+      "expected": false
+    }
+  ],
+  "check": [
+    "test('isScratchpadOverride', () => {",
+    "    expect(isScratchpadOverride('scratchpad-override')).toBe(true);",
+    "    expect(isScratchpadOverride('tier2-forge')).toBe(false);",
+    "    expect(isScratchpadOverride('')).toBe(false);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "scratchpad/isScratchpadOverride",
+    "state": "passed",
+    "timestamp": 1797548449659,
+    "sourceHash": "sha256:be0a7a4cdd743d7e95e79617d58256455b4d4373d3f4b63d2dc27326640ed36b",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "scratchpad_core.ts",
+  "exported": true,
+  "code": [
+    "export function isScratchpadOverride(provenanceAuthor: string): boolean {",
+    "    return provenanceAuthor === 'scratchpad-override';",
+    "}"
+  ]
+}

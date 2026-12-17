@@ -351,6 +351,8 @@ export interface SlateFlow {
     wires: FlowWire[];
     regions?: FlowRegion[];
     cases?: TestCase[];
+    /** Emit as an async function (`async def` / `export async function`). */
+    async?: boolean;
     /** Unknown keys, preserved on write. */
     extra: Record<string, unknown>;
 }

@@ -4,6 +4,7 @@ import * as path from 'path';
 
 import { EMBEDDED_FLOW_SCHEMA, EMBEDDED_NODE_SCHEMA } from './contract_schemas';
 import { parseFlow, unitSignature, type CallableSignature } from './flow';
+import { isScratchpadOverride } from './generated/scratchpad_core';
 import type { ParsedUnit, SlateFlow } from './harness_protocol';
 import { compileProjectForLanguage, getLanguageAdapter, tryGetLanguageAdapter, type LanguageAdapter } from './language_adapter';
 import {
@@ -26,6 +27,7 @@ export interface CiVerifyOptions {
     testRoots?: string[];
     requireTests?: boolean;
     allowLibraryInOutDir?: boolean;
+    strictNoOverrides?: boolean;
     cache?: IncrementalWorkspaceCache;
     dirtyBuffers?: ReadonlyMap<string, string>;
 }
@@ -73,6 +75,8 @@ export interface TestPillarResult {
     testFilesScanned: string[];
     coveredNodes: string[];
     missingNodes: string[];
+    coveredFlows?: string[];
+    missingFlows?: string[];
     unmappedTestFiles: string[];
 }
 
@@ -102,12 +106,14 @@ export interface CiVerificationReport {
         nodesCount: number;
         flowsCount: number;
         atomicNodesCount: number;
+        scratchpadOverridesCount?: number;
         parityFilesChecked: number;
         driftFilesChecked: number;
         testFilesScanned: number;
         coveredNodesCount: number;
         missingTestsCount: number;
     };
+    scratchpadOverrides?: string[];
 }
 
 let cachedValidators: {
@@ -675,10 +681,13 @@ export function checkProjectTests(
     }
 
     const flowNames = new Set<string>();
+    const flowEntries: Array<{ flowId: string; flow: SlateFlow }> = [];
     for (const file of listJsonFiles(path.join(projectDir, 'slate', 'flows'))) {
         try {
+            const flowId = file.slice(0, -'.json'.length);
             const flow = parseFlow(fs.readFileSync(path.join(projectDir, 'slate', 'flows', file), 'utf8'));
             flowNames.add(flow.name);
+            flowEntries.push({ flowId, flow });
         } catch {
             // Flow parse errors reported by schema pillar
         }
@@ -761,6 +770,20 @@ export function checkProjectTests(
         }
     }
 
+    const coveredFlows: string[] = [];
+    const missingFlows: string[] = [];
+    for (const { flowId, flow } of flowEntries) {
+        if (flowId === 'main' && flow.instances.length === 0 && (flow.regions ?? []).length === 0) continue;
+        const hasCases = Array.isArray(flow.cases) && flow.cases.length > 0;
+        const hasExternal = parsedTests.some(t => t.hasExecutableTests && new RegExp(`\\b${escapeRegExp(flow.name)}\\b`).test(t.text));
+        if (hasCases || hasExternal) {
+            coveredFlows.push(flowId);
+        } else {
+            missingFlows.push(flowId);
+            warnings.push(`[MISSING_FLOW_TEST] Flow "${flowId}" (${flow.name}) has no flow.cases or mapped test in ${resolvedCi.testRoots.join(', ')}.`);
+        }
+    }
+
     for (const unmapped of unmappedTestFiles) {
         warnings.push(`[UNMAPPED_TEST] Test file "${unmapped}" does not reference any documented Slate node or flow.`);
     }
@@ -774,6 +797,8 @@ export function checkProjectTests(
         testFilesScanned,
         coveredNodes,
         missingNodes,
+        coveredFlows,
+        missingFlows,
         unmappedTestFiles,
     };
 }
@@ -800,6 +825,7 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
     let nodesCount = 0;
     let flowsCount = 0;
     let atomicNodesCount = 0;
+    const scratchpadOverrides: string[] = [];
 
     const nodesDir = path.join(resolvedProjectDir, 'slate', 'nodes');
     const parsedNodeRecords = new Map<string, Record<string, unknown>>();
@@ -916,6 +942,16 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
     }
 
     for (const [nodeId, data] of parsedNodeRecords) {
+        const prov = data.provenance as { author?: unknown } | undefined;
+        if (typeof prov?.author === 'string' && isScratchpadOverride(prov.author)) {
+            scratchpadOverrides.push(nodeId);
+            const msg = `[SCRATCHPAD_OVERRIDE] Node "${nodeId}" contains a governed scratchpad override.`;
+            if (options?.strictNoOverrides) {
+                stubErrors.push(msg);
+            } else {
+                stubWarnings.push(msg);
+            }
+        }
         if (typeof data.classOwner === 'string' && data.classOwner.trim()) {
             const ownerId = data.classOwner.trim();
             const ownerRec = parsedNodeRecords.get(ownerId);
@@ -977,12 +1013,14 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
             nodesCount,
             flowsCount,
             atomicNodesCount,
+            scratchpadOverridesCount: scratchpadOverrides.length,
             parityFilesChecked: parityRes.scannedFiles.length,
             driftFilesChecked: driftRes.filesChecked.length,
             testFilesScanned: testRes.testFilesScanned.length,
             coveredNodesCount: testRes.coveredNodes.length,
             missingTestsCount: testRes.missingNodes.length,
         },
+        scratchpadOverrides,
     };
 }
 

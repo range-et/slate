@@ -1,0 +1,131 @@
+{
+  "ok": true,
+  "spec": "tic_tac_toe_app",
+  "provider": "fake",
+  "model": "fake-tier2-coder",
+  "totalStubs": 5,
+  "batchesRun": 1,
+  "waves": 1,
+  "forgedCount": 5,
+  "failedCount": 0,
+  "skippedCount": 0,
+  "totalAttempts": 5,
+  "forgeDurationMs": 2398,
+  "frontierSpecChars": 5241,
+  "frontierSpecEstTokens": 1311,
+  "frontierImplLoc": 0,
+  "mcpReplyChars": 7988,
+  "mcpReplyEstTokens": 1997,
+  "forgeReplyChars": 2645,
+  "forgeReplyEstTokens": 662,
+  "tier2ForgedCodeLoc": 23,
+  "tier2ForgedCheckLoc": 16,
+  "compiledPythonLoc": 84,
+  "compileOk": true,
+  "duplicateImportCount": 0,
+  "duplicateImportDetails": [],
+  "flowsWired": 4,
+  "flowRegionsCount": 2,
+  "flowCasesPassed": 4,
+  "flowCasesTotal": 4,
+  "flowCasesOk": true,
+  "pytestPassed": true,
+  "pytestOutput": "..                                                                       [100%]\r\n2 passed in 0.02s",
+  "results": [
+    {
+      "nodeId": "ttt/check_winner",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1323,
+      "lineCount": 6,
+      "checkLineCount": 3,
+      "estimatedInputTokens": 367,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "ttt/identity_board",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1312,
+      "lineCount": 2,
+      "checkLineCount": 3,
+      "estimatedInputTokens": 319,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "ttt/is_game_active",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1356,
+      "lineCount": 6,
+      "checkLineCount": 3,
+      "estimatedInputTokens": 382,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "ttt/next_player",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1079,
+      "lineCount": 2,
+      "checkLineCount": 3,
+      "estimatedInputTokens": 330,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "ttt/play_first_open",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1067,
+      "lineCount": 7,
+      "checkLineCount": 4,
+      "estimatedInputTokens": 387,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    }
+  ]
+}

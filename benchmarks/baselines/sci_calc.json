@@ -1,0 +1,207 @@
+{
+  "ok": true,
+  "spec": "sci_calc",
+  "provider": "fake",
+  "model": "fake-tier2-coder",
+  "totalStubs": 9,
+  "batchesRun": 1,
+  "waves": 2,
+  "forgedCount": 9,
+  "failedCount": 0,
+  "skippedCount": 0,
+  "totalAttempts": 9,
+  "forgeDurationMs": 4457,
+  "frontierSpecChars": 7681,
+  "frontierSpecEstTokens": 1921,
+  "frontierImplLoc": 0,
+  "mcpReplyChars": 8320,
+  "mcpReplyEstTokens": 2080,
+  "forgeReplyChars": 4514,
+  "forgeReplyEstTokens": 1129,
+  "tier2ForgedCodeLoc": 39,
+  "tier2ForgedCheckLoc": 45,
+  "compiledPythonLoc": 265,
+  "compileOk": true,
+  "duplicateImportCount": 0,
+  "duplicateImportDetails": [],
+  "flowsWired": 2,
+  "flowRegionsCount": 0,
+  "flowCasesPassed": 4,
+  "flowCasesTotal": 4,
+  "flowCasesOk": true,
+  "pytestPassed": true,
+  "pytestOutput": "........                                                                 [100%]\r\n8 passed in 0.05s\n.......                                                                  [100%]\r\n7 passed in 0.02s",
+  "results": [
+    {
+      "nodeId": "scientific/cos_deg",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1207,
+      "lineCount": 3,
+      "checkLineCount": 4,
+      "estimatedInputTokens": 379,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "scientific/factorial",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1179,
+      "lineCount": 7,
+      "checkLineCount": 8,
+      "estimatedInputTokens": 397,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "scientific/hypotenuse",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1121,
+      "lineCount": 2,
+      "checkLineCount": 3,
+      "estimatedInputTokens": 514,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "scientific/log_base",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1203,
+      "lineCount": 4,
+      "checkLineCount": 5,
+      "estimatedInputTokens": 411,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "scientific/mean",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1122,
+      "lineCount": 4,
+      "checkLineCount": 5,
+      "estimatedInputTokens": 357,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "scientific/power",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1112,
+      "lineCount": 6,
+      "checkLineCount": 6,
+      "estimatedInputTokens": 406,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "scientific/sin_deg",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1131,
+      "lineCount": 3,
+      "checkLineCount": 4,
+      "estimatedInputTokens": 393,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "scientific/square_root",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1019,
+      "lineCount": 4,
+      "checkLineCount": 5,
+      "estimatedInputTokens": 364,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    },
+    {
+      "nodeId": "scientific/std_dev",
+      "status": "forged",
+      "attempts": 1,
+      "written": true,
+      "durationMs": 1124,
+      "lineCount": 6,
+      "checkLineCount": 5,
+      "estimatedInputTokens": 514,
+      "workerId": "default",
+      "model": "fake-tier2-coder",
+      "mergeState": "merged",
+      "verification": {
+        "state": "passed",
+        "pydanticValid": true,
+        "testsPassed": 2,
+        "testsTotal": 2
+      }
+    }
+  ]
+}

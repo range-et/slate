@@ -1,0 +1,108 @@
+{
+  "slate": 3,
+  "name": "classifyBenchmarkDelta",
+  "language": "typescript",
+  "intent": "Classify a candidate benchmark run against a precooked golden baseline.",
+  "contract": "Return 'regressed' if !candidateOk, or candidateFlows < baselineFlows, or (baselineTokens > 0 && candidateTokens > baselineTokens * 1.25). Return 'improved' if candidateOk && (!baselineOk || candidateFlows > baselineFlows || (baselineTokens > 0 && candidateTokens <= baselineTokens * 0.9)). Otherwise return 'pass'.",
+  "cases": [
+    {
+      "name": "regressed_fail",
+      "inputs": {
+        "candidateOk": false,
+        "baselineOk": true,
+        "candidateTokens": 100,
+        "baselineTokens": 100,
+        "candidateFlows": 2,
+        "baselineFlows": 2
+      },
+      "expected": "regressed"
+    },
+    {
+      "name": "regressed_tokens",
+      "inputs": {
+        "candidateOk": true,
+        "baselineOk": true,
+        "candidateTokens": 130,
+        "baselineTokens": 100,
+        "candidateFlows": 2,
+        "baselineFlows": 2
+      },
+      "expected": "regressed"
+    },
+    {
+      "name": "improved_flows",
+      "inputs": {
+        "candidateOk": true,
+        "baselineOk": true,
+        "candidateTokens": 105,
+        "baselineTokens": 100,
+        "candidateFlows": 3,
+        "baselineFlows": 2
+      },
+      "expected": "improved"
+    },
+    {
+      "name": "pass_steady",
+      "inputs": {
+        "candidateOk": true,
+        "baselineOk": true,
+        "candidateTokens": 105,
+        "baselineTokens": 100,
+        "candidateFlows": 2,
+        "baselineFlows": 2
+      },
+      "expected": "pass"
+    }
+  ],
+  "check": [
+    "test('classifyBenchmarkDelta', () => {",
+    "    // Case \"regressed_fail\"",
+    "    expect(classifyBenchmarkDelta(false, true, 100, 100, 2, 2)).toBe('regressed');",
+    "",
+    "    // Case \"regressed_tokens\"",
+    "    expect(classifyBenchmarkDelta(true, true, 130, 100, 2, 2)).toBe('regressed');",
+    "",
+    "    // Case \"improved_flows\"",
+    "    expect(classifyBenchmarkDelta(true, true, 105, 100, 3, 2)).toBe('improved');",
+    "",
+    "    // Case \"pass_steady\"",
+    "    expect(classifyBenchmarkDelta(true, true, 105, 100, 2, 2)).toBe('pass');",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "benchmark/classifyBenchmarkDelta",
+    "state": "passed",
+    "timestamp": 1797548393063,
+    "sourceHash": "sha256:1395ba00e9bf4b4ad8c4dfdab87338173b0fac0d12b89834a2d470ec3ce74535",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "benchmark_compare_core.ts",
+  "exported": true,
+  "code": [
+    "export function classifyBenchmarkDelta(",
+    "    candidateOk: boolean,",
+    "    baselineOk: boolean,",
+    "    candidateTokens: number,",
+    "    baselineTokens: number,",
+    "    candidateFlows: number,",
+    "    baselineFlows: number",
+    "): 'pass' | 'improved' | 'regressed' {",
+    "    // Regressed conditions",
+    "    if (!candidateOk) return 'regressed';",
+    "    if (candidateFlows < baselineFlows) return 'regressed';",
+    "    if (baselineTokens > 0 && candidateTokens > baselineTokens * 1.25) return 'regressed';",
+    "",
+    "    // Improved conditions",
+    "    if (candidateOk && (!baselineOk || candidateFlows > baselineFlows || (baselineTokens > 0 && candidateTokens <= baselineTokens * 0.9))) {",
+    "        return 'improved';",
+    "    }",
+    "",
+    "    return 'pass';",
+    "}"
+  ]
+}

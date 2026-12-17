@@ -390,6 +390,17 @@ export async function runBenchmarkOffload(options = {}) {
         // 4. Deterministically compile via slate_compile
         const compileResult = await callMcp('slate_compile', { outDir });
 
+        // 4b. Verify flow-level cases via slate_verify_flow when any flow declares cases
+        const flowRegionsCount = flowResults.reduce(
+            (sum, fr) => sum + (Array.isArray(fr.regions) ? fr.regions.length : 0),
+            0,
+        );
+        const anyFlowHasCases = flowResults.some(fr => Array.isArray(fr.cases) && fr.cases.length > 0);
+        let flowVerifyResult = { ok: true, verifiedFlows: 0, totalCases: 0, passedCases: 0, failedCases: 0, summaries: [] };
+        if (compileResult.ok && anyFlowHasCases) {
+            flowVerifyResult = await callMcp('slate_verify_flow', {});
+        }
+
         // 5. Measure forged node LOC on disk
         let tier2ForgedCodeLoc = 0;
         let tier2ForgedCheckLoc = 0;
@@ -476,6 +487,7 @@ export async function runBenchmarkOffload(options = {}) {
                 forgeResult.ok
                 && forgeResult.forgedCount === stubsPayload.length
                 && compileResult.ok
+                && flowVerifyResult.ok
                 && pytestPassed,
             ),
             spec: spec.name,
@@ -503,6 +515,10 @@ export async function runBenchmarkOffload(options = {}) {
             duplicateImportCount,
             duplicateImportDetails,
             flowsWired: flowResults.length,
+            flowRegionsCount,
+            flowCasesPassed: flowVerifyResult.passedCases ?? 0,
+            flowCasesTotal: flowVerifyResult.totalCases ?? 0,
+            flowCasesOk: Boolean(flowVerifyResult.ok),
             pytestPassed,
             pytestOutput,
             results: forgeResult.results,
@@ -520,11 +536,49 @@ export async function runBenchmarkOffload(options = {}) {
     }
 }
 
+export const CANONICAL_BENCHMARK_SPECS = [
+    'benchmarks/specs/sci_calc.json',
+    'benchmarks/specs/sudoku.json',
+    'benchmarks/specs/tic_tac_toe.json',
+];
+
+export function compareBenchmarkToBaseline(candidate, baseline, compareCore) {
+    const core = compareCore ?? (() => {
+        ensureExtensionBuilt();
+        return require(path.join(EXTENSION_OUT, 'generated', 'benchmark_compare_core.js'));
+    })();
+    const candidateRatio = core.computeGrasshopperRatio(candidate.flowsWired ?? 0, candidate.totalStubs ?? 0);
+    const baselineRatio = core.computeGrasshopperRatio(baseline.flowsWired ?? 0, baseline.totalStubs ?? 0);
+    const verdict = core.classifyBenchmarkDelta(
+        Boolean(candidate.ok),
+        Boolean(baseline.ok),
+        Number(candidate.frontierSpecEstTokens ?? 0),
+        Number(baseline.frontierSpecEstTokens ?? 0),
+        Number(candidate.flowsWired ?? 0),
+        Number(baseline.flowsWired ?? 0),
+    );
+    const diffNum = (c, b) => ({ candidate: c, baseline: b, delta: Math.round((c - b) * 1000) / 1000 });
+    return {
+        spec: candidate.spec,
+        verdict,
+        behavioralParity: Boolean(candidate.ok && candidate.pytestPassed && candidate.flowCasesOk !== false),
+        grasshopperRatio: diffNum(candidateRatio, baselineRatio),
+        flowsWired: diffNum(candidate.flowsWired ?? 0, baseline.flowsWired ?? 0),
+        flowRegionsCount: diffNum(candidate.flowRegionsCount ?? 0, baseline.flowRegionsCount ?? 0),
+        flowCasesPassed: diffNum(candidate.flowCasesPassed ?? 0, baseline.flowCasesPassed ?? 0),
+        frontierSpecEstTokens: diffNum(candidate.frontierSpecEstTokens ?? 0, baseline.frontierSpecEstTokens ?? 0),
+        tier2ForgedCodeLoc: diffNum(candidate.tier2ForgedCodeLoc ?? 0, baseline.tier2ForgedCodeLoc ?? 0),
+    };
+}
+
 function parseCliArgs(argv) {
     const opts = {};
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
         if (arg === '--spec' && argv[i + 1]) opts.specPath = argv[++i];
+        else if (arg === '--suite' && argv[i + 1]) opts.suite = argv[++i];
+        else if (arg === '--baseline' && argv[i + 1]) opts.baselinePath = argv[++i];
+        else if (arg === '--write-baseline' && argv[i + 1]) opts.writeBaselinePath = argv[++i];
         else if (arg === '--provider' && argv[i + 1]) opts.provider = argv[++i];
         else if (arg === '--endpoint' && argv[i + 1]) opts.endpoint = argv[++i];
         else if (arg === '--model' && argv[i + 1]) opts.model = argv[++i];
@@ -536,7 +590,7 @@ function parseCliArgs(argv) {
         else if (arg === '--verbose-forge') opts.verboseForge = true;
         else if (arg === '--keep-temp') opts.keepTemp = true;
         else if (arg === '--help' || arg === '-h') {
-            console.log('Usage: node scripts/benchmark-offload.mjs [--spec PATH] [--provider fake|openrouter|llama.cpp|ollama|openai-compatible] [--endpoint URL] [--model ID] [--api-key-env VAR] [--concurrency N] [--max-revisions N] [--out-json PATH] [--verbose-forge] [--keep-temp]');
+            console.log('Usage: node scripts/benchmark-offload.mjs [--spec PATH | --suite all] [--baseline PATH] [--write-baseline PATH] [--provider fake|openrouter|llama.cpp|ollama|openai-compatible] [--endpoint URL] [--model ID] [--api-key-env VAR] [--concurrency N] [--max-revisions N] [--out-json PATH] [--verbose-forge] [--keep-temp]');
             process.exit(0);
         }
     }
@@ -581,12 +635,48 @@ function formatScorecardMarkdown(s) {
 const isDirectCli = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isDirectCli) {
     const cliOpts = parseCliArgs(process.argv.slice(2));
-    const scorecard = await runBenchmarkOffload(cliOpts);
+    const specsToRun = cliOpts.suite === 'all' ? CANONICAL_BENCHMARK_SPECS : [cliOpts.specPath ?? 'benchmarks/specs/sci_calc.json'];
+    let allOk = true;
+    const suiteReport = [];
+
+    for (const specPath of specsToRun) {
+        const scorecard = await runBenchmarkOffload({ ...cliOpts, specPath });
+        const baselineDefault = path.join(ROOT, 'benchmarks', 'baselines', `${scorecard.spec}.json`);
+        const baselineFile = cliOpts.baselinePath
+            ? path.resolve(process.cwd(), cliOpts.baselinePath)
+            : (fs.existsSync(baselineDefault) ? baselineDefault : null);
+
+        if (cliOpts.writeBaselinePath) {
+            const dest = cliOpts.suite === 'all'
+                ? path.join(path.resolve(process.cwd(), cliOpts.writeBaselinePath), `${scorecard.spec}.json`)
+                : path.resolve(process.cwd(), cliOpts.writeBaselinePath);
+            await fsp.mkdir(path.dirname(dest), { recursive: true });
+            await fsp.writeFile(dest, `${JSON.stringify(scorecard, null, 2)}\n`, 'utf8');
+        }
+
+        let comparison = null;
+        if (baselineFile && fs.existsSync(baselineFile)) {
+            const baseline = JSON.parse(await fsp.readFile(baselineFile, 'utf8'));
+            comparison = compareBenchmarkToBaseline(scorecard, baseline);
+            if (comparison.verdict === 'regressed') allOk = false;
+        }
+        if (!scorecard.ok) allOk = false;
+
+        console.log(formatScorecardMarkdown(scorecard));
+        if (comparison) {
+            console.log(`\nBaseline comparison (${scorecard.spec}): verdict=${comparison.verdict}, grasshopperRatio=${comparison.grasshopperRatio.candidate} (delta=${comparison.grasshopperRatio.delta}), flows=${comparison.flowsWired.candidate} (delta=${comparison.flowsWired.delta}), specTokens=${comparison.frontierSpecEstTokens.candidate} (delta=${comparison.frontierSpecEstTokens.delta})\n`);
+        }
+        suiteReport.push({ scorecard, comparison });
+    }
+
     if (cliOpts.outJson) {
         const outPath = path.resolve(process.cwd(), cliOpts.outJson);
         await fsp.mkdir(path.dirname(outPath), { recursive: true });
-        await fsp.writeFile(outPath, `${JSON.stringify(scorecard, null, 2)}\n`, 'utf8');
+        await fsp.writeFile(
+            outPath,
+            `${JSON.stringify(cliOpts.suite === 'all' ? suiteReport : suiteReport[0].scorecard, null, 2)}\n`,
+            'utf8',
+        );
     }
-    console.log(formatScorecardMarkdown(scorecard));
-    process.exitCode = scorecard.ok ? 0 : 1;
+    process.exitCode = allOk ? 0 : 1;
 }

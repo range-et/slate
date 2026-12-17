@@ -1,0 +1,69 @@
+{
+  "slate": 3,
+  "name": "sanitizeSandboxName",
+  "language": "typescript",
+  "intent": "Normalize a user-supplied scratchpad sandbox name into a safe lowercase slug.",
+  "contract": "Lowercase rawName, replace runs of characters outside [a-z0-9_-] with '-', strip leading/trailing '-' or '_', truncate to 48 chars; return 'draft' if empty.",
+  "cases": [
+    {
+      "name": "normal",
+      "inputs": {
+        "rawName": "My Test_1"
+      },
+      "expected": "my-test_1"
+    },
+    {
+      "name": "traversal",
+      "inputs": {
+        "rawName": "../../etc/passwd"
+      },
+      "expected": "etc-passwd"
+    },
+    {
+      "name": "empty",
+      "inputs": {
+        "rawName": "   ///   "
+      },
+      "expected": "draft"
+    }
+  ],
+  "check": [
+    "test('sanitizeSandboxName', () => {",
+    "    expect(sanitizeSandboxName(\"My Test_1\")).toBe(\"my-test_1\");",
+    "    expect(sanitizeSandboxName(\"../../etc/passwd\")).toBe(\"etc-passwd\");",
+    "    expect(sanitizeSandboxName(\"   ///   \")).toBe(\"draft\");",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "scratchpad/sanitizeSandboxName",
+    "state": "passed",
+    "timestamp": 1797548399790,
+    "sourceHash": "sha256:ca02c4a0740cee37ba79fab0123ae8ef0bb8cafc9f823f7258021ca10a0c2b91",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "scratchpad_core.ts",
+  "exported": true,
+  "code": [
+    "export function sanitizeSandboxName(rawName: string): string {",
+    "    // Normalize to lowercase",
+    "    let name = rawName.toLowerCase();",
+    "    ",
+    "    // Replace runs of non [a-z0-9_-] with '-'",
+    "    name = name.replace(/[^a-z0-9_-]+/g, '-');",
+    "    ",
+    "    // Strip leading/trailing '-' or '_'",
+    "    name = name.replace(/^[-_]+|[-_]+$/g, '');",
+    "    ",
+    "    // Truncate to 48 chars",
+    "    name = name.slice(0, 48);",
+    "    ",
+    "    // Return 'draft' if empty",
+    "    return name === '' ? 'draft' : name;",
+    "}"
+  ]
+}

@@ -457,7 +457,16 @@ export function buildGenerationPacket(
             }
         }
         if (coreTokens > inputBudgetTokens) {
-            throw new PacketError(`Target stub, cases, and feedback require about ${coreTokens} tokens, which exceeds the micro-packet budget of ${inputBudgetTokens}. Refusing oversized target.`);
+            const breakdown = [
+                `code=${Math.ceil(promptTargetSource.length / 4)}`,
+                `intent=${Math.ceil((intent ?? '').length / 4)}`,
+                `contract=${Math.ceil((contract ?? '').length / 4)}`,
+                `cases=${Math.ceil((casesFormatted ?? '').length / 4)}`,
+                `feedback=${Math.ceil((options.retryFeedback ?? '').length / 4)}`,
+            ].join(', ');
+            throw new PacketError(
+                `Target stub, cases, and feedback require about ${coreTokens} tokens, which exceeds the micro-packet budget of ${inputBudgetTokens} (breakdown: ${breakdown}). Refusing oversized target.`,
+            );
         }
 
         const allCandidates: NeighborSignatureContext[] = [];
