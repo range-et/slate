@@ -158,7 +158,10 @@ describe('Slice 1 (#95): Per-call workspace routing on MCP tools', () => {
             },
         });
 
-        const server = new SlateMcpServer(wsA);
+        const server = new SlateMcpServer(wsA, undefined, {
+            isTrusted: true,
+            allowedWorkspaces: [wsB],
+        });
         try {
             // Default workspace returns alpha
             const findA = await server.callTool('slate_find', { query: '' });
@@ -166,11 +169,17 @@ describe('Slice 1 (#95): Per-call workspace routing on MCP tools', () => {
             expect(findA.content[0].text).toContain('alpha');
             expect(findA.content[0].text).not.toContain('beta');
 
-            // Alternate workspace returns beta
+            // Allowlisted alternate workspace returns beta
             const findB = await server.callTool('slate_find', { query: '', workspace: wsB });
-            expect(findB.isError).toBe(false);
+            expect(findB.isError, findB.content[0].text).toBe(false);
             expect(findB.content[0].text).toContain('beta');
             expect(findB.content[0].text).not.toContain('alpha');
+
+            // Unlisted workspace is rejected (Greptile P1 security #1)
+            const wsC = await makeSlateWorkspace('ws-unlisted');
+            const deniedC = await server.callTool('slate_find', { query: '', workspace: wsC });
+            expect(deniedC.isError).toBe(true);
+            expect(deniedC.content[0].text).toMatch(/allowedWorkspaces/i);
 
             // Strict tool (slate_define_stub) strips workspace before validation and writes only to wsB
             const stubB = await server.callTool('slate_define_stub', {

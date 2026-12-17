@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as fs from 'fs';
 import { createRequire } from 'module';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
@@ -156,8 +157,16 @@ export async function runSlateCli(
     return 1;
 }
 
-const invokedAsScript = process.argv[1] && path.resolve(process.argv[1]) === __filename;
-if (invokedAsScript) {
+function isDirectInvocation() {
+    if (!process.argv[1]) return false;
+    try {
+        return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+    } catch {
+        return path.resolve(process.argv[1]) === __filename;
+    }
+}
+
+if (isDirectInvocation()) {
     runSlateCli(process.argv.slice(2)).then(code => {
         if (code !== 0) process.exitCode = code;
     }).catch(error => {

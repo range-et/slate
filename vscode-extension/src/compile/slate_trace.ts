@@ -6,6 +6,8 @@ Emits structured JSON lines to SLATE_TRACE_FILE for inputs, outputs, errors, and
 import sys
 import os
 import json
+import asyncio
+import inspect
 import time
 from contextlib import contextmanager
 
@@ -115,6 +117,8 @@ _slate_run.py - Entry point runner for executing a compiled Slate flow.
 import sys
 import os
 import json
+import asyncio
+import inspect
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -146,6 +150,8 @@ def main():
 
     try:
         result = fn(**inputs) if inputs else fn()
+        if inspect.iscoroutine(result):
+            result = asyncio.run(result)
         _slate_trace.emit_completed(result)
     except Exception as e:
         _slate_trace.emit_flow_error(f"{type(e).__name__}: {e}")

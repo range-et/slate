@@ -207,6 +207,31 @@ describe('Slice 2 (#96): First-Class Flows MCP, Runner, Verifier, and CI', () =>
             expect(cycleRes.isError).toBe(true);
             expect(cycleRes.content[0].text).toMatch(/Cyclic flow reference rejected/i);
 
+            // Trying to make Flow A call flow:flow_b (prefixed) -> cyclic rejection (#12)!
+            const prefixedCycleRes = await server.callTool('slate_wire_flow', {
+                flow: 'flow_a',
+                instances: [{ id: 'call_b_prefixed', node: 'flow:flow_b' }],
+            });
+            expect(prefixedCycleRes.isError).toBe(true);
+            expect(prefixedCycleRes.content[0].text).toMatch(/Cyclic flow reference rejected/i);
+
+            // Async flow executes cleanly via slate_run_flow (awaits coroutine #3)
+            const asyncFlowRes = await server.callTool('slate_wire_flow', {
+                flow: 'async_inc',
+                async: true,
+                inputs: [{ name: 'x', annotation: 'int' }],
+                outputs: [{ name: 'out', annotation: 'int' }],
+                instances: [{ id: 's', node: 'ops/inc' }],
+                wires: [
+                    { from: 'input:x', to: 's.in:x' },
+                    { from: 's.out', to: 'output:out' },
+                ],
+            });
+            expect(asyncFlowRes.isError, asyncFlowRes.content[0].text).toBe(false);
+            const runAsync = await server.callTool('slate_run_flow', { flow: 'async_inc', inputs: { x: 41 } });
+            expect(runAsync.isError, runAsync.content[0].text).toBe(false);
+            expect(JSON.parse(runAsync.content[0].text).flowOutputs.out.json).toBe(42);
+
             // Region ID colliding with existing instance ID -> rejected!
             const collideRes = await server.callTool('slate_wire_flow', {
                 flow: 'flow_a',

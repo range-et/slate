@@ -72,6 +72,7 @@ export {
 export interface SlateMcpServerOptions {
     isTrusted?: boolean;
     approvedCredentialPairings?: ReadonlySet<string> | readonly string[];
+    allowedWorkspaces?: readonly string[];
     bridgeDir?: string;
 }
 
@@ -1193,7 +1194,11 @@ const RAW_MCP_TOOLS = [
                 },
                 removeNode: {
                     type: 'boolean',
-                    description: 'When true, deletes the source node JSON after writing the verified flow (default false).',
+                    description: 'When true, deletes the source node JSON after writing the verified flow (default false; refused if locked or still referenced by callers).',
+                },
+                overwrite: {
+                    type: 'boolean',
+                    description: 'When true, allows replacing an existing destination flow file (default false).',
                 },
             },
             required: ['nodeId'],
@@ -2403,20 +2408,31 @@ export class SlateMcpServer {
         }
         allFlows.set(candidateFlowId, candidateFlow);
 
+        const normalizeFlowRef = (raw: string): string => {
+            if (raw.startsWith('flows/')) return raw.slice('flows/'.length);
+            if (raw.startsWith('flow:')) return raw.slice('flow:'.length);
+            return raw;
+        };
+
         const referencedFlows = (f: SlateFlow): string[] => {
             const refs: string[] = [];
             for (const inst of f.instances) {
                 if ('node' in inst && typeof inst.node === 'string') {
-                    const targetId = inst.node.startsWith('flows/') ? inst.node.slice('flows/'.length) : inst.node;
+                    const targetId = normalizeFlowRef(inst.node);
                     if (allFlows.has(targetId)) refs.push(targetId);
                 }
             }
             for (const region of f.regions ?? []) {
                 if (region.kind === 'branch') {
-                    if (allFlows.has(region.thenFlow)) refs.push(region.thenFlow);
-                    if (region.elseFlow && allFlows.has(region.elseFlow)) refs.push(region.elseFlow);
-                } else if (allFlows.has(region.bodyFlow)) {
-                    refs.push(region.bodyFlow);
+                    const thenId = normalizeFlowRef(region.thenFlow);
+                    if (allFlows.has(thenId)) refs.push(thenId);
+                    if (region.elseFlow) {
+                        const elseId = normalizeFlowRef(region.elseFlow);
+                        if (allFlows.has(elseId)) refs.push(elseId);
+                    }
+                } else {
+                    const bodyId = normalizeFlowRef(region.bodyFlow);
+                    if (allFlows.has(bodyId)) refs.push(bodyId);
                 }
             }
             return refs;
@@ -3809,9 +3825,28 @@ export class SlateMcpServer {
         if (realTarget === realDefault) {
             return { server: this, args: forwardArgs };
         }
+        const allowedList = this.options?.allowedWorkspaces ?? [];
+        const allowedReal = new Set<string>();
+        for (const entry of allowedList) {
+            try {
+                allowedReal.add(await fs.realpath(path.resolve(entry)));
+            } catch {
+                // Ignore non-existent allowlist entries
+            }
+        }
+        if (!allowedReal.has(realTarget)) {
+            throw new Error(
+                `Workspace "${trimmed}" is not in the operator-configured allowedWorkspaces allowlist (--allow-workspace / SLATE_ALLOWED_WORKSPACES).`,
+            );
+        }
         let delegated = this.delegatedServers.get(realTarget);
         if (!delegated) {
-            delegated = new SlateMcpServer(realTarget, undefined, this.options);
+            delegated = new SlateMcpServer(realTarget, undefined, {
+                isTrusted: false,
+                approvedCredentialPairings: [],
+                allowedWorkspaces: this.options?.allowedWorkspaces,
+                bridgeDir: this.options?.bridgeDir,
+            });
             this.delegatedServers.set(realTarget, delegated);
         }
         return { server: delegated, args: forwardArgs };
@@ -3847,9 +3882,20 @@ export class SlateMcpServer {
                 : '.py';
             const relPath = `.slate/scratchpad/${safeName}${ext}`;
             const fullPath = this.assertSafePath(relPath, '.slate/scratchpad');
+            const realRoot = await fs.realpath(this.workspaceRoot);
+            // Reject symlinked .slate, .slate/scratchpad, or destination file escaping workspaceRoot
+            const dotSlateDir = path.join(this.workspaceRoot, '.slate');
+            const scratchDir = path.join(dotSlateDir, 'scratchpad');
+            for (const candidatePath of [dotSlateDir, scratchDir, fullPath]) {
+                const lstat = await fs.lstat(candidatePath).catch(() => null);
+                if (lstat && lstat.isSymbolicLink()) {
+                    throw new Error(`Refusing sandbox write through symlink "${path.relative(this.workspaceRoot, candidatePath)}".`);
+                }
+            }
+            await fs.mkdir(scratchDir, { recursive: true });
+            const verifiedPath = await assertPathInsideRealDir(realRoot, fullPath, true);
             const content = `${codeLines.join('\n')}\n`;
-            await fs.mkdir(path.dirname(fullPath), { recursive: true });
-            await fs.writeFile(fullPath, content, 'utf8');
+            await fs.writeFile(verifiedPath, content, 'utf8');
             return {
                 ok: true,
                 mode: 'sandbox',
@@ -3869,6 +3915,9 @@ export class SlateMcpServer {
         if (!existing) {
             throw new Error(`Node "${nodeId}" does not exist under "${NODES_DIR}".`);
         }
+        if (existing.locked) {
+            throw new Error(`Node "${nodeId}" is locked; unlock it before applying a scratchpad override.`);
+        }
 
         const rawConfig = await this.readTextIfExists(CONFIG_PATH);
         const config = rawConfig ? parseConfig(rawConfig) : undefined;
@@ -3876,6 +3925,7 @@ export class SlateMcpServer {
         const nextNode: SlateNode = {
             ...existing,
             code: codeLines,
+            verification: undefined,
             ...(args.cases !== undefined ? { cases: args.cases } : {}),
             extra: {
                 ...existing.extra,
@@ -3990,6 +4040,7 @@ export class SlateMcpServer {
         nodeId: string;
         flowId?: string;
         removeNode?: boolean;
+        overwrite?: boolean;
     }): Promise<Record<string, unknown>> {
         if (!args.nodeId || typeof args.nodeId !== 'string') {
             throw new Error('slate_lift_to_flow requires "nodeId".');
@@ -4000,6 +4051,19 @@ export class SlateMcpServer {
         const node = await this.readExistingNode(nodeRelPath);
         if (!node) {
             throw new Error(`Node "${nodeId}" does not exist under "${NODES_DIR}".`);
+        }
+        if (args.removeNode === true && node.locked) {
+            throw new Error(`Cannot remove locked node "${nodeId}" during slate_lift_to_flow.`);
+        }
+
+        const flowId = assertSafeFlowId(args.flowId ?? node.name);
+        const flowRelPath = pathForFlowId(flowId);
+        this.assertSafePath(flowRelPath, FLOWS_DIR);
+        const existingDest = await this.readTextIfExists(flowRelPath);
+        if (existingDest !== null && args.overwrite !== true) {
+            throw new Error(
+                `Destination flow "${flowId}" (${flowRelPath}) already exists. Pass "overwrite": true to replace it or choose a different "flowId".`,
+            );
         }
 
         const rawConfig = await this.readTextIfExists(CONFIG_PATH);
@@ -4016,20 +4080,31 @@ export class SlateMcpServer {
         }
         const nodeSig = unitSignature(targetUnit, targetUnits);
 
-        // Build lookup of callable targets (existing nodes + flows) by leaf name
-        const targetsByName = new Map<string, LiftCallTarget>();
+        // Check callers before allowing removeNode: true
+        const remainingCallers: string[] = [];
+        const allCandidatesByName = new Map<string, LiftCallTarget[]>();
+        const addCandidate = (target: LiftCallTarget) => {
+            const list = allCandidatesByName.get(target.name) ?? [];
+            list.push(target);
+            allCandidatesByName.set(target.name, list);
+        };
+
         for (const rel of await this.findNodeFiles()) {
             const id = nodeIdForPath(rel);
             if (!id || id === nodeId) continue;
             const rawDep = await this.readTextIfExists(rel);
             if (rawDep === null) continue;
             const n = await this.readExistingNode(rel);
-            if (!n || n.kind === 'prelude' || n.kind === 'epilogue' || n.kind === 'type') continue;
+            if (!n) continue;
+            if (Array.isArray(n.uses) && n.uses.includes(nodeId)) {
+                remainingCallers.push(`node:${id}`);
+            }
+            if (n.kind === 'prelude' || n.kind === 'epilogue' || n.kind === 'type') continue;
             const idx = indexNode(rel, rawDep, defaultLang, null);
             const depUnits = idx.document.units;
             const u = depUnits.find(item => item.name === n.name) ?? depUnits[0];
             if (u) {
-                targetsByName.set(n.name, { id, name: n.name, signature: unitSignature(u, depUnits) });
+                addCandidate({ id, name: n.name, signature: unitSignature(u, depUnits) });
             }
         }
         for (const rel of await this.findFlowFiles()) {
@@ -4039,24 +4114,61 @@ export class SlateMcpServer {
             if (!raw) continue;
             try {
                 const f = parseFlow(raw);
-                targetsByName.set(f.name, { id, name: f.name, signature: flowSignature(f) });
+                if (f.instances.some(inst => 'node' in inst && inst.node === nodeId)) {
+                    remainingCallers.push(`flow:${id}`);
+                }
+                addCandidate({ id, name: f.name, signature: flowSignature(f) });
             } catch {
                 // ignore malformed unrelated flow
             }
         }
 
-        const flowId = assertSafeFlowId(args.flowId ?? node.name);
+        if (args.removeNode === true && remainingCallers.length > 0) {
+            throw new Error(
+                `Cannot remove source node "${nodeId}" because it is still referenced by: ${remainingCallers.join(', ')}. Update callers first or pass removeNode: false.`,
+            );
+        }
+
+        // Resolve callees deterministically: explicit node.uses > same folder > unique workspace match; reject ambiguity
+        const explicitUses = new Set(Array.isArray(node.uses) ? node.uses : []);
+        const sourceFolder = nodeId.includes('/') ? nodeId.slice(0, nodeId.lastIndexOf('/')) : '';
+        const targetsByName = new Map<string, LiftCallTarget>();
+        const ambiguousNames = new Map<string, string[]>();
+        for (const [calleeName, list] of allCandidatesByName.entries()) {
+            const byUses = list.filter(t => explicitUses.has(t.id));
+            if (byUses.length === 1) {
+                targetsByName.set(calleeName, byUses[0]);
+                continue;
+            }
+            if (byUses.length > 1) {
+                ambiguousNames.set(calleeName, byUses.map(t => t.id));
+                continue;
+            }
+            const byFolder = list.filter(t => {
+                const f = t.id.includes('/') ? t.id.slice(0, t.id.lastIndexOf('/')) : '';
+                return f === sourceFolder;
+            });
+            if (byFolder.length === 1) {
+                targetsByName.set(calleeName, byFolder[0]);
+                continue;
+            }
+            if (list.length === 1) {
+                targetsByName.set(calleeName, list[0]);
+            } else {
+                ambiguousNames.set(calleeName, list.map(t => t.id));
+            }
+        }
+
         const flowName = flowId.includes('/') ? flowId.slice(flowId.lastIndexOf('/') + 1) : flowId;
         const lifted = liftStraightLineNodeToFlow({
             flowName,
             node,
             nodeSignature: nodeSig,
             targetsByName,
+            ambiguousNames,
         });
 
         await this.assertNoFlowCycle(flowId, lifted.flow);
-        const flowRelPath = pathForFlowId(flowId);
-        this.assertSafePath(flowRelPath, FLOWS_DIR);
         await this.writeJsonFile(flowRelPath, lifted.serialized);
 
         if (args.removeNode === true) {
@@ -4460,6 +4572,11 @@ export async function runSlateMcpCli(
     let listTools = false;
     let trustWorkspace = process.env.SLATE_TRUST_WORKSPACE === '1';
     const approvedPairings: string[] = [];
+    const allowedWorkspaces: string[] = (process.env.SLATE_ALLOWED_WORKSPACES ?? '')
+        .split(path.delimiter)
+        .map(s => s.trim())
+        .filter(Boolean)
+        .map(s => path.resolve(baseCwd, s));
     let callToolName: string | undefined;
     let inlineArgsJson: string | undefined;
     let argsFilePath: string | undefined;
@@ -4495,6 +4612,12 @@ export async function runSlateMcpCli(
                 return 1;
             }
             workspaceDir = path.resolve(baseCwd, argv[++i]);
+        } else if (flag === '--allow-workspace') {
+            if (!argv[i + 1]) {
+                io.stderr('Error: --allow-workspace requires a directory path.\n');
+                return 1;
+            }
+            allowedWorkspaces.push(path.resolve(baseCwd, argv[++i]));
         } else if (flag === '--call') {
             if (!argv[i + 1]) {
                 io.stderr('Error: --call requires a tool name.\n');
@@ -4562,6 +4685,7 @@ export async function runSlateMcpCli(
         const server = new SlateMcpServer(workspaceDir, undefined, {
             isTrusted: trustWorkspace,
             approvedCredentialPairings: approvedPairings,
+            allowedWorkspaces,
         });
         try {
             const response = await server.handleRequest({

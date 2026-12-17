@@ -931,7 +931,11 @@ export function flowToNode(
                             args.push(`${param.name}=${expr}`);
                         }
                     }
-                    return `${sig.name}(${args.join(', ')})`;
+                    if (sig.async === true && flow.async !== true) {
+                        errors.push(`async callee "${sig.name}" in region "${id}" requires parent flow "${flow.name}" to be marked async: true`);
+                    }
+                    const awaitPrefix = sig.async === true ? 'await ' : '';
+                    return `${awaitPrefix}${sig.name}(${args.join(', ')})`;
                 };
 
                 const thenCall = buildBranchCall(thenSig);
@@ -1018,7 +1022,11 @@ export function flowToNode(
                         bodyArgs.push(`${param.name}=${argExpr}`);
                     }
                 }
-                const bodyCall = `${bodySig.name}(${bodyArgs.join(', ')})`;
+                if (bodySig.async === true && flow.async !== true) {
+                    errors.push(`async body "${bodySig.name}" in region "${id}" requires parent flow "${flow.name}" to be marked async: true`);
+                }
+                const bodyAwait = bodySig.async === true ? 'await ' : '';
+                const bodyCall = `${bodyAwait}${bodySig.name}(${bodyArgs.join(', ')})`;
                 const outVars = rPorts.outputs.map(port => output(port.name));
 
                 const itemVars = rPorts.outputs.map(port => allocate(outVars.length === 1 ? `_item_${slug}` : `_item_${slug}_${port.name}`));
@@ -1136,7 +1144,11 @@ export function flowToNode(
                     }
                 }
 
-                const bodyCall = `${bodySig.name}(${bodyArgs.join(', ')})`;
+                if (bodySig.async === true && flow.async !== true) {
+                    errors.push(`async body "${bodySig.name}" in region "${id}" requires parent flow "${flow.name}" to be marked async: true`);
+                }
+                const bodyAwait = bodySig.async === true ? 'await ' : '';
+                const bodyCall = `${bodyAwait}${bodySig.name}(${bodyArgs.join(', ')})`;
                 const bodyOutputs = bodyFlow.outputs;
                 let callLine: string;
                 if (bodyOutputs.length === 0) {
@@ -1247,7 +1259,11 @@ export function flowToNode(
                 args.push(expr);
             } else args.push(`${param.name}=${expr}`);
         }
-        const call = `${signature.name}(${args.join(', ')})`;
+        if (signature.async === true && flow.async !== true) {
+            errors.push(`async callee "${signature.name}" in instance "${id}" requires parent flow "${flow.name}" to be marked async: true`);
+        }
+        const callAwait = signature.async === true ? 'await ' : '';
+        const call = `${callAwait}${signature.name}(${args.join(', ')})`;
         const outputs = outputPorts(signature);
 
         if (options?.trace) {

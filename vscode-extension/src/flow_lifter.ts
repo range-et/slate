@@ -134,8 +134,16 @@ export function liftStraightLineNodeToFlow(options: {
     node: SlateNode;
     nodeSignature: CallableSignature;
     targetsByName: ReadonlyMap<string, LiftCallTarget>;
+    ambiguousNames?: ReadonlyMap<string, string[]>;
 }): LiftToFlowResult {
-    const { flowName, node, nodeSignature, targetsByName } = options;
+    const { flowName, node, nodeSignature, targetsByName, ambiguousNames } = options;
+    for (const p of nodeSignature.params) {
+        if (p.default !== null && p.default !== undefined) {
+            throw new Error(
+                `Parameter "${p.name}" of "${node.name}" has default value "${p.default}"; straight-line flow lifting requires parameters without defaults so signatures and cases are preserved.`,
+            );
+        }
+    }
     const bodyLines = extractBodyLines(node.code);
     if (bodyLines.length === 0) {
         throw new Error(`Node "${node.name}" has an empty body and cannot be lifted into a flow.`);
@@ -185,6 +193,12 @@ export function liftStraightLineNodeToFlow(options: {
             throw new Error(
                 `Unsupported expression "${callExpr}" in "${node.name}". `
                 + 'Only direct calls to existing Slate nodes/flows can be lifted straight-line.',
+            );
+        }
+        const ambiguous = ambiguousNames?.get(parsed.callee);
+        if (ambiguous && ambiguous.length > 1) {
+            throw new Error(
+                `Ambiguous callee "${parsed.callee}" in "${node.name}" matches multiple targets (${ambiguous.join(', ')}). Disambiguate via node.uses before lifting.`,
             );
         }
         const target = targetsByName.get(parsed.callee);

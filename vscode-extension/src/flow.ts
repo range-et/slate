@@ -258,6 +258,8 @@ export interface CallableSignature {
     returns: string | null;
     /** Flows only: named outputs (a tuple when more than one). */
     outputs?: FlowPort[];
+    /** True when the callable is async (`async def` / `async function`). */
+    async?: boolean;
 }
 
 export interface Port {
@@ -281,7 +283,12 @@ export function unitSignature(unit: ParsedUnit, units: ParsedUnit[]): CallableSi
             : rawParams.filter(p => p.name !== 'this');
         return { name: unit.name, params, returns: unit.name };
     }
-    return { name: unit.name, params: unit.params ?? [], returns: unit.returnAnnotation ?? null };
+    return {
+        name: unit.name,
+        params: unit.params ?? [],
+        returns: unit.returnAnnotation ?? null,
+        ...(unit.async === true ? { async: true } : {}),
+    };
 }
 
 export function flowSignature(flow: SlateFlow): CallableSignature {
@@ -290,6 +297,7 @@ export function flowSignature(flow: SlateFlow): CallableSignature {
         params: flow.inputs.map(input => ({ name: input.name, annotation: input.annotation, default: null, kind: 'keyword' })),
         returns: flow.outputs.length === 1 ? flow.outputs[0].annotation : null,
         outputs: flow.outputs,
+        ...(flow.async === true ? { async: true } : {}),
     };
 }
 
