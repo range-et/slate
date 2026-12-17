@@ -69,6 +69,7 @@ keep outstanding tasks on GitHub.
 | Governed Code Scratchpad (`slate_scratchpad` `override` + `sandbox`, `scratchpad_core.ts` forged via Slate+Jev, `[SCRATCHPAD_OVERRIDE]` CI tracking & `--strict-no-overrides` — Issue #97) | ✅ shipped (verified direct overrides with provenance & zero compile drift, sanitized `.slate/scratchpad/` prototyping) |
 | Composition Lint & Automated Straight-Line Flow Lifting (`slate_audit_composition`, `slate_lift_to_flow`, `composition_audit_core.ts` forged via Slate+Jev, `flow_lifter.ts` — Issues #98, #18) | ✅ shipped (ranks glue atoms and lifts straight-line functions into verified Flows with migrated `cases`) |
 | Async Flows, Python `compile.emitInitPy` & Actionable `>600`-Token Packet Breakdown (`generation.ts`, `compile/python.ts`, `compile/ts.ts` — Issue #99) | ✅ shipped (`async def` / `export async function`, optional `__init__.py` subpackage emission, per-section token breakdown on oversized targets) |
+| Master Version Manifest, `slate.json` `slateToolVersion` & `slate_check_updates` (`slate-version.json` -> GitHub Pages `dist/version.json`, `version_core.ts` forged via Slate+Jev, `slate check-updates` / `doctor`) | ✅ shipped (auto-fetches GitHub Pages master version, checks project `slateToolVersion` drift, flags `askUserToUpdate`) |
 | Ruff / Basedpyright / pytest validation of proposals | ❌ not started |
 
 ## Shipped — `slate/` folder (decoupled JSON workspace)

@@ -1,0 +1,84 @@
+{
+  "slate": 3,
+  "name": "compareSemver",
+  "language": "typescript",
+  "intent": "Compare two semantic version strings (e.g. '0.2.0' vs '0.1.9', optional leading 'v') and return -1, 0, or 1.",
+  "contract": "Strip optional leading 'v', parse up to 3 dot-separated non-negative integer parts (missing parts default to 0, ignore prerelease suffix after '-'). Return -1 if a < b, 1 if a > b, 0 if equal.",
+  "cases": [
+    {
+      "name": "equal",
+      "inputs": {
+        "a": "0.2.0",
+        "b": "v0.2.0"
+      },
+      "expected": 0
+    },
+    {
+      "name": "greater_minor",
+      "inputs": {
+        "a": "0.2.0",
+        "b": "0.1.9"
+      },
+      "expected": 1
+    },
+    {
+      "name": "less_patch",
+      "inputs": {
+        "a": "0.2.0",
+        "b": "0.2.1"
+      },
+      "expected": -1
+    },
+    {
+      "name": "major_wins",
+      "inputs": {
+        "a": "1.0.0",
+        "b": "0.9.9"
+      },
+      "expected": 1
+    }
+  ],
+  "check": [
+    "test('compareSemver', () => {",
+    "    expect(compareSemver(\"0.2.0\", \"v0.2.0\")).toBe(0);",
+    "    expect(compareSemver(\"0.2.0\", \"0.1.9\")).toBe(1);",
+    "    expect(compareSemver(\"0.2.0\", \"0.2.1\")).toBe(-1);",
+    "    expect(compareSemver(\"1.0.0\", \"0.9.9\")).toBe(1);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "version/compareSemver",
+    "state": "passed",
+    "timestamp": 1797553432414,
+    "sourceHash": "sha256:1bf283943d6aecba48e5f9b1b55aa4d5d32d6b073956515096884dd76837b93f",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "version_core.ts",
+  "exported": true,
+  "code": [
+    "export function compareSemver(a: string, b: string): number {",
+    "    const parseVersion = (v: string): number[] => {",
+    "        const trimmed = v.replace(/^v/, '');",
+    "        const parts = trimmed.split('-')[0].split('.');",
+    "        const nums = parts.slice(0, 3).map(p => parseInt(p, 10) || 0);",
+    "        while (nums.length < 3) nums.push(0);",
+    "        return nums;",
+    "    };",
+    "",
+    "    const aParts = parseVersion(a);",
+    "    const bParts = parseVersion(b);",
+    "",
+    "    for (let i = 0; i < 3; i++) {",
+    "        if (aParts[i] < bParts[i]) return -1;",
+    "        if (aParts[i] > bParts[i]) return 1;",
+    "    }",
+    "",
+    "    return 0;",
+    "}"
+  ]
+}

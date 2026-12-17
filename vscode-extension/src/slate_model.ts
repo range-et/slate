@@ -60,6 +60,8 @@ export interface SlateConfig {
     slate: 3;
     name: string;
     language: string;
+    /** Pinned Slate tool SemVer (e.g. "0.2.0") this project was compiled/verified against. */
+    slateToolVersion?: string;
     compile?: { outDir: string; emitInitPy?: boolean };
     /** Read-only library files (relative to the project root), callable from flows and refs. */
     library?: string[];
@@ -515,6 +517,12 @@ export function parseConfig(text: string): SlateConfig {
     const language = value.language === undefined ? DEFAULT_NODE_LANGUAGE : value.language;
     if (typeof language !== 'string') throw new SlateFormatError('slate.json language must be a string');
     const config: SlateConfig = { slate: FORMAT_VERSION, name: value.name, language };
+    if (value.slateToolVersion !== undefined) {
+        if (typeof value.slateToolVersion !== 'string' || !value.slateToolVersion.trim()) {
+            throw new SlateFormatError('slate.json slateToolVersion must be a non-empty string');
+        }
+        config.slateToolVersion = value.slateToolVersion.trim();
+    }
     if (value.compile !== undefined) {
         if (!isRecord(value.compile) || typeof value.compile.outDir !== 'string') {
             throw new SlateFormatError('slate.json compile.outDir must be a string');
@@ -542,6 +550,7 @@ export function serializeConfig(config: SlateConfig): string {
         name: config.name,
         language: config.language,
     };
+    if (config.slateToolVersion !== undefined) value.slateToolVersion = config.slateToolVersion;
     if (config.compile !== undefined) {
         value.compile = {
             outDir: config.compile.outDir,

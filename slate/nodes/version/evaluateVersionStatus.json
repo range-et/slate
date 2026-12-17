@@ -1,0 +1,90 @@
+{
+  "slate": 3,
+  "name": "evaluateVersionStatus",
+  "language": "typescript",
+  "intent": "Classify Slate version health across local installed version, project slate.json version, and remote GitHub Pages master version.",
+  "contract": "If remoteVersion is empty string, return 'project_mismatch' when projectVersion is non-empty and compareSemver(localVersion, projectVersion) !== 0, else 'offline'. Otherwise if compareSemver(remoteVersion, localVersion) > 0 return 'update_available'. Else if projectVersion is non-empty and compareSemver(localVersion, projectVersion) !== 0 return 'project_mismatch'. Else return 'up_to_date'.",
+  "context": [
+    "version/compareSemver"
+  ],
+  "cases": [
+    {
+      "name": "up_to_date",
+      "inputs": {
+        "localVersion": "0.2.0",
+        "projectVersion": "0.2.0",
+        "remoteVersion": "0.2.0"
+      },
+      "expected": "up_to_date"
+    },
+    {
+      "name": "update_available",
+      "inputs": {
+        "localVersion": "0.1.0",
+        "projectVersion": "0.1.0",
+        "remoteVersion": "0.2.0"
+      },
+      "expected": "update_available"
+    },
+    {
+      "name": "project_mismatch",
+      "inputs": {
+        "localVersion": "0.2.0",
+        "projectVersion": "0.1.0",
+        "remoteVersion": "0.2.0"
+      },
+      "expected": "project_mismatch"
+    },
+    {
+      "name": "offline",
+      "inputs": {
+        "localVersion": "0.2.0",
+        "projectVersion": "0.2.0",
+        "remoteVersion": ""
+      },
+      "expected": "offline"
+    }
+  ],
+  "check": [
+    "test('evaluateVersionStatus', () => {",
+    "    expect(evaluateVersionStatus('0.2.0', '0.2.0', '0.2.0')).toBe('up_to_date');",
+    "    expect(evaluateVersionStatus('0.1.0', '0.1.0', '0.2.0')).toBe('update_available');",
+    "    expect(evaluateVersionStatus('0.2.0', '0.1.0', '0.2.0')).toBe('project_mismatch');",
+    "    expect(evaluateVersionStatus('0.2.0', '0.2.0', '')).toBe('offline');",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "version/evaluateVersionStatus",
+    "state": "passed",
+    "timestamp": 1797553438009,
+    "sourceHash": "sha256:e3d47d0b8e0cf72a229df131d382ece26cf4793c482794bd53f72544e7b76236",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "version_core.ts",
+  "exported": true,
+  "code": [
+    "export function evaluateVersionStatus(localVersion: string, projectVersion: string, remoteVersion: string): 'up_to_date' | 'update_available' | 'project_mismatch' | 'offline' {",
+    "    if (remoteVersion === '') {",
+    "        if (projectVersion !== '' && compareSemver(localVersion, projectVersion) !== 0) {",
+    "            return 'project_mismatch';",
+    "        }",
+    "        return 'offline';",
+    "    }",
+    "",
+    "    if (compareSemver(remoteVersion, localVersion) > 0) {",
+    "        return 'update_available';",
+    "    }",
+    "",
+    "    if (projectVersion !== '' && compareSemver(localVersion, projectVersion) !== 0) {",
+    "        return 'project_mismatch';",
+    "    }",
+    "",
+    "    return 'up_to_date';",
+    "}"
+  ]
+}

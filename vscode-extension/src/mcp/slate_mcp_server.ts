@@ -19,6 +19,7 @@ import { runFlowGuardrails } from '../guardrails_runner';
 import { runNodeVerification } from '../verification_runner';
 import { buildOverrideProvenance, isScratchpadOverride, sanitizeSandboxName } from '../generated/scratchpad_core';
 import { classifyGlueSeverity, scoreGlueCandidate } from '../generated/composition_audit_core';
+import { compareSemver, evaluateVersionStatus } from '../generated/version_core';
 import {
     assertSafeNodeId, classFrameFromHeader, CONFIG_PATH, DEFAULT_NODE_LANGUAGE, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, NODES_DIR,
     nodeIdForPath, parseConfig, parseLayout, parseNode,
@@ -61,6 +62,9 @@ import {
     SLATE_MCP_INSTRUCTIONS,
 } from './slate_instructions';
 
+export const SLATE_TOOL_VERSION = '0.2.0';
+export const SLATE_MASTER_VERSION_URL = 'https://range-et.github.io/slate/version.json';
+
 export {
     SLATE_INSTRUCTIONS_PROMPT_NAME,
     SLATE_INSTRUCTIONS_URI,
@@ -73,6 +77,7 @@ export interface SlateMcpServerOptions {
     isTrusted?: boolean;
     approvedCredentialPairings?: ReadonlySet<string> | readonly string[];
     allowedWorkspaces?: readonly string[];
+    versionManifestUrl?: string;
     bridgeDir?: string;
 }
 
@@ -1202,6 +1207,23 @@ const RAW_MCP_TOOLS = [
                 },
             },
             required: ['nodeId'],
+        },
+    },
+    {
+        name: 'slate_check_updates',
+        description: 'Check local Slate version against the project slate.json slateToolVersion and the official GitHub Pages master version manifest; flags when the agent should ask the user to update.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                skipRemote: {
+                    type: 'boolean',
+                    description: 'When true, skips the remote HTTP fetch and only compares local vs project slate.json version.',
+                },
+                timeoutMs: {
+                    type: 'number',
+                    description: 'Optional HTTP fetch timeout in milliseconds (default 4000).',
+                },
+            },
         },
     },
 ];
@@ -4190,6 +4212,125 @@ export class SlateMcpServer {
         };
     }
 
+    /** Tool: slate_check_updates */
+    async toolCheckUpdates(args: {
+        skipRemote?: boolean;
+        timeoutMs?: number;
+    }): Promise<Record<string, unknown>> {
+        const rawConfig = await this.readTextIfExists(CONFIG_PATH);
+        const config = rawConfig ? parseConfig(rawConfig) : undefined;
+        const projectVersion = config?.slateToolVersion ?? '';
+
+        // Only the hardcoded official URL or an operator-supplied server option is permitted (never caller-chosen URLs).
+        const manifestUrl = this.options?.versionManifestUrl?.trim() || SLATE_MASTER_VERSION_URL;
+        let parsedUrl: URL;
+        try {
+            parsedUrl = new URL(manifestUrl);
+        } catch {
+            throw new Error(`Invalid configured versionManifestUrl: "${manifestUrl}".`);
+        }
+        const isLocalHttp = parsedUrl.protocol === 'http:'
+            && (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost');
+        if (parsedUrl.protocol !== 'https:' && !isLocalHttp) {
+            throw new Error(`Refusing non-HTTPS versionManifestUrl "${manifestUrl}".`);
+        }
+
+        let remoteVersion = '';
+        let remoteSchemaVersion: number | null = null;
+        let releaseUrl: string | null = 'https://github.com/range-et/slate/releases';
+        let fetchError: string | undefined;
+
+        const MAX_MANIFEST_BYTES = 65_536;
+        if (args.skipRemote !== true) {
+            if (!this.isWorkspaceTrusted()) {
+                fetchError = 'remote check skipped in untrusted workspace';
+            } else {
+                const timeoutMs = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
+                    ? Math.min(15_000, Math.floor(args.timeoutMs))
+                    : 4000;
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), timeoutMs);
+                try {
+                    const resp = await fetch(manifestUrl, {
+                        method: 'GET',
+                        headers: { Accept: 'application/json' },
+                        redirect: 'error',
+                        signal: controller.signal,
+                    });
+                    if (!resp.ok) {
+                        fetchError = `HTTP ${resp.status}`;
+                    } else {
+                        const contentLen = Number(resp.headers.get('content-length') ?? '0');
+                        if (Number.isFinite(contentLen) && contentLen > MAX_MANIFEST_BYTES) {
+                            fetchError = `manifest exceeds ${MAX_MANIFEST_BYTES} byte cap`;
+                        } else {
+                            const reader = resp.body?.getReader();
+                            let text = '';
+                            if (reader) {
+                                const decoder = new TextDecoder();
+                                let totalBytes = 0;
+                                for (;;) {
+                                    const { done, value } = await reader.read();
+                                    if (done) break;
+                                    totalBytes += value.byteLength;
+                                    if (totalBytes > MAX_MANIFEST_BYTES) {
+                                        await reader.cancel().catch(() => {});
+                                        throw new Error(`manifest exceeds ${MAX_MANIFEST_BYTES} byte cap`);
+                                    }
+                                    text += decoder.decode(value, { stream: true });
+                                }
+                                text += decoder.decode();
+                            } else {
+                                text = await resp.text();
+                                if (Buffer.byteLength(text, 'utf8') > MAX_MANIFEST_BYTES) {
+                                    throw new Error(`manifest exceeds ${MAX_MANIFEST_BYTES} byte cap`);
+                                }
+                            }
+                            const data = JSON.parse(text) as Record<string, unknown>;
+                            if (typeof data.slateToolVersion === 'string') {
+                                remoteVersion = data.slateToolVersion.trim();
+                            }
+                            if (typeof data.schemaVersion === 'number') {
+                                remoteSchemaVersion = data.schemaVersion;
+                            }
+                            if (typeof data.releaseUrl === 'string' && data.releaseUrl.startsWith('https://')) {
+                                releaseUrl = data.releaseUrl;
+                            }
+                        }
+                    }
+                } catch (err) {
+                    fetchError = err instanceof Error ? err.message : String(err);
+                } finally {
+                    clearTimeout(timer);
+                }
+            }
+        }
+
+        const status = evaluateVersionStatus(SLATE_TOOL_VERSION, projectVersion, remoteVersion);
+        const askUserToUpdate = status === 'update_available' || status === 'project_mismatch';
+        const message = status === 'update_available'
+            ? `A newer Slate version (${remoteVersion}) is available on GitHub Pages (local: ${SLATE_TOOL_VERSION}). Ask the user before updating.`
+            : status === 'project_mismatch'
+                ? `Project slate.json pins slateToolVersion "${projectVersion}", which differs from local Slate "${SLATE_TOOL_VERSION}" (cmp=${compareSemver(SLATE_TOOL_VERSION, projectVersion)}). Ask the user whether to update Slate or bump slate.json before compiling.`
+                : status === 'offline'
+                    ? `Could not fetch remote manifest (${fetchError ?? 'skipped'}); local Slate is ${SLATE_TOOL_VERSION}${projectVersion ? ` (matches project ${projectVersion})` : ''}.`
+                    : `Slate is up to date (${SLATE_TOOL_VERSION}).`;
+
+        return {
+            ok: status === 'up_to_date',
+            status,
+            localVersion: SLATE_TOOL_VERSION,
+            projectVersion: projectVersion || null,
+            remoteVersion: remoteVersion || null,
+            remoteSchemaVersion,
+            manifestUrl,
+            releaseUrl,
+            askUserToUpdate,
+            message,
+            ...(fetchError ? { fetchError } : {}),
+        };
+    }
+
     /** Call a tool directly by name and arguments */
     async callTool(name: string, rawArgs: Record<string, unknown>): Promise<McpToolCallResult> {
         try {
@@ -4279,6 +4420,9 @@ export class SlateMcpServer {
                     break;
                 case 'slate_lift_to_flow':
                     result = await this.runSerialized(() => this.toolLiftToFlow(args as any));
+                    break;
+                case 'slate_check_updates':
+                    result = await this.toolCheckUpdates(args as any);
                     break;
                 default:
                     return {
