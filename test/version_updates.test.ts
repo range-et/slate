@@ -149,4 +149,132 @@ describe('Slate Master Version Manifest & slate_check_updates', () => {
             srvHuge.close();
         }
     });
+
+    it('rejects invalid SemVer manifests and handles HTTP 500, timeout, and failed fetch with project mismatch', async () => {
+        const wsCurrent = await makeProject(SLATE_TOOL_VERSION);
+        const wsOld = await makeProject('0.1.0');
+
+        const urlInvalid = await startManifestServer({ slateToolVersion: 'latest', schemaVersion: 3 });
+        const url500 = await new Promise<string>((resolve, reject) => {
+            const srv = http.createServer((_req, res) => {
+                res.writeHead(500, { 'Content-Type': 'text/plain' });
+                res.end('Internal Server Error');
+            });
+            srv.on('error', reject);
+            srv.listen(0, '127.0.0.1', () => {
+                servers.push(srv);
+                const addr = srv.address();
+                resolve(`http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}/version.json`);
+            });
+        });
+        const urlSlow = await new Promise<string>((resolve, reject) => {
+            const srv = http.createServer((_req, res) => {
+                const t = setTimeout(() => {
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ slateToolVersion: SLATE_TOOL_VERSION }));
+                }, 400);
+                t.unref();
+            });
+            srv.on('error', reject);
+            srv.listen(0, '127.0.0.1', () => {
+                servers.push(srv);
+                const addr = srv.address();
+                resolve(`http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}/version.json`);
+            });
+        });
+
+        const srvInvalid = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlInvalid });
+        const srv500 = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: url500 });
+        const srv500Old = new SlateMcpServer(wsOld, undefined, { isTrusted: true, versionManifestUrl: url500 });
+        const srvSlow = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlSlow });
+        try {
+            // Invalid SemVer ("latest") must NOT look up_to_date
+            const inv = JSON.parse((await srvInvalid.callTool('slate_check_updates', {})).content[0].text);
+            expect(inv.status).toBe('offline');
+            expect(inv.fetchError).toMatch(/SemVer/i);
+
+            // HTTP 500 falls back to offline
+            const err500 = JSON.parse((await srv500.callTool('slate_check_updates', {})).content[0].text);
+            expect(err500.status).toBe('offline');
+            expect(err500.fetchError).toBe('HTTP 500');
+
+            // HTTP 500 with mismatched project pin still flags project_mismatch
+            const err500Old = JSON.parse((await srv500Old.callTool('slate_check_updates', {})).content[0].text);
+            expect(err500Old.status).toBe('project_mismatch');
+            expect(err500Old.askUserToUpdate).toBe(true);
+            expect(err500Old.fetchError).toBe('HTTP 500');
+
+            // Request timeout falls back to offline cleanly
+            const slow = JSON.parse((await srvSlow.callTool('slate_check_updates', { timeoutMs: 50 })).content[0].text);
+            expect(slow.status).toBe('offline');
+            expect(slow.fetchError).toBeTruthy();
+        } finally {
+            srvInvalid.close();
+            srv500.close();
+            srv500Old.close();
+            srvSlow.close();
+        }
+    });
+
+    it('validates SemVer 2.0.0 boundaries (+build, leading zeros, empty prerelease) and fractional schemaVersion via Zod', async () => {
+        const wsCurrent = await makeProject(SLATE_TOOL_VERSION);
+
+        const urlBuildMeta = await startManifestServer({
+            slateToolVersion: '0.9.0+build.1',
+            schemaVersion: 3,
+            releaseUrl: 'https://github.com/range-et/slate/releases/tag/v0.9.0',
+        });
+        const urlFractionalSchema = await startManifestServer({
+            slateToolVersion: SLATE_TOOL_VERSION,
+            schemaVersion: 3.5,
+            releaseUrl: 'http://insecure.example.com/releases',
+        });
+        const urlLeadingZero = await startManifestServer({ slateToolVersion: '00.2.0', schemaVersion: 3 });
+        const urlBadPre = await startManifestServer({ slateToolVersion: '0.2.0-..', schemaVersion: 3 });
+        const urlMalformedRel = await startManifestServer({
+            slateToolVersion: SLATE_TOOL_VERSION,
+            schemaVersion: 3,
+            releaseUrl: 'not-a-url',
+        });
+
+        const srvBuildMeta = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlBuildMeta });
+        const srvFrac = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlFractionalSchema });
+        const srvLeadingZero = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlLeadingZero });
+        const srvBadPre = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlBadPre });
+        const srvMalformedRel = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlMalformedRel });
+        try {
+            // Valid SemVer 2.0.0 with +build.1 metadata -> update_available, integer schemaVersion & HTTPS releaseUrl preserved
+            const bm = JSON.parse((await srvBuildMeta.callTool('slate_check_updates', {})).content[0].text);
+            expect(bm.status).toBe('update_available');
+            expect(bm.remoteVersion).toBe('0.9.0+build.1');
+            expect(bm.remoteSchemaVersion).toBe(3);
+            expect(bm.releaseUrl).toBe('https://github.com/range-et/slate/releases/tag/v0.9.0');
+
+            // Fractional schemaVersion -> null; non-HTTPS releaseUrl -> keeps default releaseUrl
+            const frac = JSON.parse((await srvFrac.callTool('slate_check_updates', {})).content[0].text);
+            expect(frac.status).toBe('up_to_date');
+            expect(frac.remoteSchemaVersion).toBeNull();
+            expect(frac.releaseUrl).toBe('https://github.com/range-et/slate/releases');
+
+            // Malformed releaseUrl -> keeps default releaseUrl
+            const malRel = JSON.parse((await srvMalformedRel.callTool('slate_check_updates', {})).content[0].text);
+            expect(malRel.status).toBe('up_to_date');
+            expect(malRel.releaseUrl).toBe('https://github.com/range-et/slate/releases');
+
+            // Invalid SemVer boundaries (leading zero & empty prerelease) -> rejected as offline
+            const lz = JSON.parse((await srvLeadingZero.callTool('slate_check_updates', {})).content[0].text);
+            expect(lz.status).toBe('offline');
+            expect(lz.fetchError).toMatch(/SemVer/i);
+
+            const bp = JSON.parse((await srvBadPre.callTool('slate_check_updates', {})).content[0].text);
+            expect(bp.status).toBe('offline');
+            expect(bp.fetchError).toMatch(/SemVer/i);
+        } finally {
+            srvBuildMeta.close();
+            srvFrac.close();
+            srvLeadingZero.close();
+            srvBadPre.close();
+            srvMalformedRel.close();
+        }
+    });
 });
