@@ -1,0 +1,37 @@
+{
+  "positions": {
+    "actions/format_abort_directive": {
+      "x": 0,
+      "y": 0
+    },
+    "actions/format_nominal_directive": {
+      "x": 328,
+      "y": 0
+    },
+    "scoring/battery_reserve_pct": {
+      "x": 728,
+      "y": 0
+    },
+    "scoring/evaluate_frame_risk": {
+      "x": 1056,
+      "y": 0
+    },
+    "scoring/is_critical_risk": {
+      "x": 728,
+      "y": 300
+    },
+    "sensors/compute_air_density": {
+      "x": 1456,
+      "y": 0
+    },
+    "sensors/compute_dynamic_pressure": {
+      "x": 1784,
+      "y": 0
+    },
+    "summary/aggregate_mission_report": {
+      "x": 0,
+      "y": 624
+    }
+  },
+  "notes": []
+}

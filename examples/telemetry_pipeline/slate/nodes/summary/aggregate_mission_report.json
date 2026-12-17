@@ -1,0 +1,129 @@
+{
+  "slate": 3,
+  "name": "aggregate_mission_report",
+  "intent": "Aggregate per-frame mission directives into an overall flight envelope report.",
+  "contract": "Validate each directive dict contains 'status' in {'ABORT', 'NOMINAL'} and finite numeric 'risk_score' (raise ValueError otherwise). Return {'total_frames': len, 'abort_count': aborts, 'nominal_count': nominals, 'max_risk': 0.0 if empty else round(max_risk, 2), 'mission_status': 'EMPTY' if empty else ('ABORT' if aborts > 0 else 'NOMINAL')}.",
+  "cases": [
+    {
+      "id": "empty_mission",
+      "inputs": {
+        "directives": []
+      },
+      "expected": {
+        "total_frames": 0,
+        "abort_count": 0,
+        "nominal_count": 0,
+        "max_risk": 0,
+        "mission_status": "EMPTY"
+      }
+    },
+    {
+      "id": "mixed_mission_aborts",
+      "inputs": {
+        "directives": [
+          {
+            "status": "NOMINAL",
+            "frame_id": "frame-0",
+            "risk_score": 15,
+            "recommended_action": "continue_mission"
+          },
+          {
+            "status": "ABORT",
+            "frame_id": "frame-1",
+            "risk_score": 78.5,
+            "recommended_action": "return_to_launch"
+          }
+        ]
+      },
+      "expected": {
+        "total_frames": 2,
+        "abort_count": 1,
+        "nominal_count": 1,
+        "max_risk": 78.5,
+        "mission_status": "ABORT"
+      }
+    },
+    {
+      "id": "reject_unknown_status",
+      "code": "with pytest.raises(ValueError):\n    aggregate_mission_report([{'status': 'UNKNOWN', 'risk_score': 10.0}])"
+    }
+  ],
+  "check": [
+    "def test_aggregate_mission_report():",
+    "    # Case \"empty_mission\"",
+    "    result = aggregate_mission_report([])",
+    "    assert result == {\"total_frames\": 0, \"abort_count\": 0, \"nominal_count\": 0, \"max_risk\": 0.0, \"mission_status\": \"EMPTY\"}",
+    "",
+    "    # Case \"mixed_mission_aborts\"",
+    "    directives = [",
+    "        {\"status\": \"NOMINAL\", \"frame_id\": \"frame-0\", \"risk_score\": 15, \"recommended_action\": \"continue_mission\"},",
+    "        {\"status\": \"ABORT\", \"frame_id\": \"frame-1\", \"risk_score\": 78.5, \"recommended_action\": \"return_to_launch\"}",
+    "    ]",
+    "    result = aggregate_mission_report(directives)",
+    "    assert result == {\"total_frames\": 2, \"abort_count\": 1, \"nominal_count\": 1, \"max_risk\": 78.5, \"mission_status\": \"ABORT\"}",
+    "",
+    "    # Case \"reject_unknown_status\"",
+    "    import pytest",
+    "    with pytest.raises(ValueError):",
+    "        aggregate_mission_report([{'status': 'UNKNOWN', 'risk_score': 10.0}])"
+  ],
+  "verification": {
+    "nodeId": "summary/aggregate_mission_report",
+    "state": "passed",
+    "timestamp": 1797557767883,
+    "sourceHash": "sha256:bbb0618ffab2077713af67368b32b26dc97e3f07d6240672c314477e9237b51d",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2,
+    "diagnostics": [
+      "Pytest passed; mutmut mutation testing skipped (mutmut requires Linux/WSL environment)."
+    ]
+  },
+  "describedBy": "human",
+  "locked": false,
+  "imports": [
+    "import math"
+  ],
+  "code": [
+    "def aggregate_mission_report(directives: list[dict[str, object]]) -> dict[str, object]:",
+    "    total_frames = len(directives)",
+    "    abort_count = 0",
+    "    nominal_count = 0",
+    "    max_risk = -math.inf",
+    "",
+    "    for d in directives:",
+    "        status = d.get('status')",
+    "        risk_score = d.get('risk_score')",
+    "",
+    "        if status not in {'ABORT', 'NOMINAL'}:",
+    "            raise ValueError(\"Invalid status value\")",
+    "",
+    "        if not isinstance(risk_score, (int, float)) or not math.isfinite(risk_score):",
+    "            raise ValueError(\"risk_score must be finite numeric\")",
+    "",
+    "        if status == 'ABORT':",
+    "            abort_count += 1",
+    "        else:",
+    "            nominal_count += 1",
+    "",
+    "        if risk_score > max_risk:",
+    "            max_risk = risk_score",
+    "",
+    "    if total_frames == 0:",
+    "        return {",
+    "            'total_frames': 0,",
+    "            'abort_count': 0,",
+    "            'nominal_count': 0,",
+    "            'max_risk': 0.0,",
+    "            'mission_status': 'EMPTY'",
+    "        }",
+    "",
+    "    return {",
+    "        'total_frames': total_frames,",
+    "        'abort_count': abort_count,",
+    "        'nominal_count': nominal_count,",
+    "        'max_risk': round(max_risk, 2),",
+    "        'mission_status': 'ABORT' if abort_count > 0 else 'NOMINAL'",
+    "    }"
+  ]
+}

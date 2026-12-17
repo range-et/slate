@@ -1,0 +1,177 @@
+{
+  "slate": 3,
+  "name": "analyze_frame",
+  "inputs": [
+    {
+      "name": "airspeed_ms",
+      "annotation": "float"
+    },
+    {
+      "name": "frame_index",
+      "annotation": "int"
+    },
+    {
+      "name": "altitude_m",
+      "annotation": "float"
+    },
+    {
+      "name": "temp_c",
+      "annotation": "float"
+    },
+    {
+      "name": "voltage_v",
+      "annotation": "float"
+    },
+    {
+      "name": "min_v",
+      "annotation": "float"
+    },
+    {
+      "name": "max_v",
+      "annotation": "float"
+    },
+    {
+      "name": "abort_threshold",
+      "annotation": "float"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "directive",
+      "annotation": "dict[str, object]"
+    }
+  ],
+  "instances": [
+    {
+      "id": "aero",
+      "node": "aero_pressure"
+    },
+    {
+      "id": "batt",
+      "node": "scoring/battery_reserve_pct"
+    },
+    {
+      "id": "risk",
+      "node": "scoring/evaluate_frame_risk"
+    },
+    {
+      "id": "crit",
+      "node": "scoring/is_critical_risk"
+    }
+  ],
+  "wires": [
+    {
+      "from": "input:altitude_m",
+      "to": "aero.in:altitude_m"
+    },
+    {
+      "from": "input:temp_c",
+      "to": "aero.in:temp_c"
+    },
+    {
+      "from": "input:airspeed_ms",
+      "to": "aero.in:airspeed_ms"
+    },
+    {
+      "from": "input:voltage_v",
+      "to": "batt.in:voltage_v"
+    },
+    {
+      "from": "input:min_v",
+      "to": "batt.in:min_v"
+    },
+    {
+      "from": "input:max_v",
+      "to": "batt.in:max_v"
+    },
+    {
+      "from": "aero.out",
+      "to": "risk.in:dynamic_pressure_pa"
+    },
+    {
+      "from": "batt.out",
+      "to": "risk.in:reserve_pct"
+    },
+    {
+      "from": "input:temp_c",
+      "to": "risk.in:temp_c"
+    },
+    {
+      "from": "risk.out",
+      "to": "crit.in:risk_score"
+    },
+    {
+      "from": "input:abort_threshold",
+      "to": "crit.in:threshold"
+    },
+    {
+      "from": "crit.out",
+      "to": "decide.in:is_critical"
+    },
+    {
+      "from": "input:frame_index",
+      "to": "decide.in:frame_index"
+    },
+    {
+      "from": "risk.out",
+      "to": "decide.in:risk_score"
+    },
+    {
+      "from": "decide.out",
+      "to": "output:directive"
+    }
+  ],
+  "regions": [
+    {
+      "id": "decide",
+      "kind": "branch",
+      "conditionPort": "is_critical",
+      "thenFlow": "abort_branch",
+      "elseFlow": "nominal_branch"
+    }
+  ],
+  "cases": [
+    {
+      "id": "nominal_hover",
+      "inputs": {
+        "airspeed_ms": 0,
+        "frame_index": 0,
+        "altitude_m": 0,
+        "temp_c": 20,
+        "voltage_v": 15.6,
+        "min_v": 12,
+        "max_v": 16.8,
+        "abort_threshold": 60
+      },
+      "expected": {
+        "directive": {
+          "status": "NOMINAL",
+          "frame_id": "frame-0",
+          "risk_score": 0,
+          "recommended_action": "continue_mission"
+        }
+      }
+    },
+    {
+      "id": "critical_high_speed_low_batt",
+      "inputs": {
+        "airspeed_ms": 50,
+        "frame_index": 3,
+        "altitude_m": 0,
+        "temp_c": 55,
+        "voltage_v": 12,
+        "min_v": 12,
+        "max_v": 16.8,
+        "abort_threshold": 60
+      },
+      "expected": {
+        "directive": {
+          "status": "ABORT",
+          "frame_id": "frame-3",
+          "risk_score": 100,
+          "recommended_action": "return_to_launch"
+        }
+      }
+    }
+  ]
+}

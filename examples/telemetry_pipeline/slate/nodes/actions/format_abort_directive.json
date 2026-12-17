@@ -1,0 +1,68 @@
+{
+  "slate": 3,
+  "name": "format_abort_directive",
+  "intent": "Format a structured ABORT directive payload for a critical telemetry frame.",
+  "contract": "Validate frame_index >= 0 and risk_score is finite in [0.0, 100.0] (raise ValueError otherwise). Return {'status': 'ABORT', 'frame_id': f'frame-{frame_index}', 'risk_score': round(float(risk_score), 2), 'recommended_action': 'return_to_launch'}.",
+  "cases": [
+    {
+      "id": "abort_frame_2",
+      "inputs": {
+        "frame_index": 2,
+        "risk_score": 88.456
+      },
+      "expected": {
+        "status": "ABORT",
+        "frame_id": "frame-2",
+        "risk_score": 88.46,
+        "recommended_action": "return_to_launch"
+      }
+    },
+    {
+      "id": "reject_negative_index",
+      "code": "with pytest.raises(ValueError):\n    format_abort_directive(-1, 80.0)"
+    }
+  ],
+  "check": [
+    "def test_format_abort_directive():",
+    "    # Case \"abort_frame_2\"",
+    "    result = format_abort_directive(2, 88.456)",
+    "    assert result[\"status\"] == \"ABORT\"",
+    "    assert result[\"frame_id\"] == \"frame-2\"",
+    "    assert result[\"risk_score\"] == pytest.approx(88.46, abs=1e-2)",
+    "    assert result[\"recommended_action\"] == \"return_to_launch\"",
+    "    ",
+    "    # Case \"reject_negative_index\"",
+    "    with pytest.raises(ValueError):",
+    "        format_abort_directive(-1, 80.0)"
+  ],
+  "verification": {
+    "nodeId": "actions/format_abort_directive",
+    "state": "passed",
+    "timestamp": 1797557754048,
+    "sourceHash": "sha256:cb49ee25bbb6b549a5a465eb106b2e4628d57c5c9ead92ca67dabbd35d481da6",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2,
+    "diagnostics": [
+      "Pytest passed; mutmut mutation testing skipped (mutmut requires Linux/WSL environment)."
+    ]
+  },
+  "describedBy": "human",
+  "locked": false,
+  "imports": [
+    "import math"
+  ],
+  "code": [
+    "def format_abort_directive(frame_index: int, risk_score: float) -> dict[str, object]:",
+    "    if frame_index < 0:",
+    "        raise ValueError(\"frame_index must be non-negative\")",
+    "    if not math.isfinite(risk_score) or risk_score < 0.0 or risk_score > 100.0:",
+    "        raise ValueError(\"risk_score must be finite and in [0.0, 100.0]\")",
+    "    return {",
+    "        \"status\": \"ABORT\",",
+    "        \"frame_id\": f\"frame-{frame_index}\",",
+    "        \"risk_score\": round(float(risk_score), 2),",
+    "        \"recommended_action\": \"return_to_launch\"",
+    "    }"
+  ]
+}

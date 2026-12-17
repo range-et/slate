@@ -1931,9 +1931,11 @@ suite('Slate native persistence and proposal QA', () => {
 
             // Interactive checkLlamaHealth declined -> still blocks credentials
             replaceMethod(vscode.window, 'showWarningMessage', async () => undefined);
+            await messages();
             await post({ type: 'checkLlamaHealth' });
-            const declinedMsg = (await messages()).find(m => m.type === 'llamaHealth') as any;
-            assert.equal(declinedMsg?.status?.ok, false);
+            const declinedHealthMsgs = (await messages()).filter(m => m.type === 'llamaHealth') as any[];
+            const declinedMsg = declinedHealthMsgs.at(-1);
+            assert.equal(declinedMsg?.status?.ok, false, JSON.stringify(declinedHealthMsgs));
             assert.equal(capturedAuth.length, 0, 'declining modal must not send credentials');
 
             // Interactive checkLlamaHealth allowed -> sends Bearer header once approved
@@ -1942,10 +1944,12 @@ suite('Slate native persistence and proposal QA', () => {
                 modalShown = opts?.modal === true && btn === 'Allow';
                 return 'Allow';
             });
+            await messages();
             await post({ type: 'checkLlamaHealth' });
-            const allowedMsg = (await messages()).find(m => m.type === 'llamaHealth') as any;
+            const allowedHealthMsgs = (await messages()).filter(m => m.type === 'llamaHealth') as any[];
+            const allowedMsg = allowedHealthMsgs.at(-1);
             assert.ok(modalShown, 'explicit modal confirmation dialog was shown');
-            assert.equal(allowedMsg?.status?.ok, true);
+            assert.equal(allowedMsg?.status?.ok, true, JSON.stringify(allowedHealthMsgs));
             assert.equal(capturedAuth[0], 'Bearer guard-secret-token');
 
             // Restore python-project slate.json without project llm so remaining assertions use suite server

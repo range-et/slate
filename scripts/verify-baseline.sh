@@ -39,4 +39,9 @@ node scripts/compile-slate.js examples/flow_demo "$TMP/flow_demo"
 SLATE_FLOW_DEMO_DIR="$TMP/flow_demo" \
   "$PYTHON" -m pytest --import-mode=importlib examples/flow_demo/tests
 
+# Flagship live-forged showcase (nested flows, branch ternary, foreach region): compile & test.
+node scripts/compile-slate.js examples/telemetry_pipeline "$TMP/telemetry_pipeline"
+SLATE_TELEMETRY_DIR="$TMP/telemetry_pipeline" \
+  "$PYTHON" -m pytest --import-mode=importlib examples/telemetry_pipeline/tests
+
 echo "Slate baseline verification passed."

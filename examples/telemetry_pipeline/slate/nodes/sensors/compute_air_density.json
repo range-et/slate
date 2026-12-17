@@ -1,0 +1,72 @@
+{
+  "slate": 3,
+  "name": "compute_air_density",
+  "intent": "Compute local air density in kg/m^3 from altitude and ambient temperature using an exponential ISA barometric model.",
+  "contract": "Validate altitude_m >= 0, temp_c > -273.15, and both finite (raise ValueError otherwise). Compute pressure_pa = 101325.0 * math.exp(-altitude_m / 8500.0) and return pressure_pa / (287.05 * (temp_c + 273.15)).",
+  "cases": [
+    {
+      "id": "sea_level_isa",
+      "code": "assert compute_air_density(0.0, 15.0) == pytest.approx(1.225022, rel=1e-4)"
+    },
+    {
+      "id": "altitude_2000m",
+      "code": "assert compute_air_density(2000.0, 5.0) == pytest.approx(1.002976, rel=1e-4)"
+    },
+    {
+      "id": "reject_negative_altitude",
+      "code": "with pytest.raises(ValueError):\n    compute_air_density(-1.0, 15.0)"
+    },
+    {
+      "id": "reject_absolute_zero",
+      "code": "with pytest.raises(ValueError):\n    compute_air_density(0.0, -273.15)"
+    }
+  ],
+  "check": [
+    "def test_compute_air_density():",
+    "    import pytest",
+    "    import math",
+    "    ",
+    "    # Case \"sea_level_isa\"",
+    "    assert compute_air_density(0.0, 15.0) == pytest.approx(1.225022, rel=1e-4)",
+    "    ",
+    "    # Case \"altitude_2000m\"",
+    "    assert compute_air_density(2000.0, 5.0) == pytest.approx(1.002976, rel=1e-4)",
+    "    ",
+    "    # Case \"reject_negative_altitude\"",
+    "    with pytest.raises(ValueError):",
+    "        compute_air_density(-1.0, 15.0)",
+    "    ",
+    "    # Case \"reject_absolute_zero\"",
+    "    with pytest.raises(ValueError):",
+    "        compute_air_density(0.0, -273.15)"
+  ],
+  "verification": {
+    "nodeId": "sensors/compute_air_density",
+    "state": "passed",
+    "timestamp": 1797557759862,
+    "sourceHash": "sha256:0d6f9f65d4df4438f467a186024a8eface99cd5cc9f5f77b51db97d14da21be1",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2,
+    "diagnostics": [
+      "Pytest passed; mutmut mutation testing skipped (mutmut requires Linux/WSL environment)."
+    ]
+  },
+  "describedBy": "human",
+  "locked": false,
+  "imports": [
+    "import math"
+  ],
+  "code": [
+    "def compute_air_density(altitude_m: float, temp_c: float) -> float:",
+    "    if altitude_m < 0 or not math.isfinite(altitude_m):",
+    "        raise ValueError(\"altitude_m must be non-negative and finite\")",
+    "    if temp_c <= -273.15 or not math.isfinite(temp_c):",
+    "        raise ValueError(\"temp_c must be greater than -273.15 and finite\")",
+    "    ",
+    "    pressure_pa = 101325.0 * math.exp(-altitude_m / 8500.0)",
+    "    temp_k = temp_c + 273.15",
+    "    density = pressure_pa / (287.05 * temp_k)",
+    "    return density"
+  ]
+}

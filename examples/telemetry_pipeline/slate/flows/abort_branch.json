@@ -1,0 +1,57 @@
+{
+  "slate": 3,
+  "name": "abort_branch",
+  "inputs": [
+    {
+      "name": "frame_index",
+      "annotation": "int"
+    },
+    {
+      "name": "risk_score",
+      "annotation": "float"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "directive",
+      "annotation": "dict[str, object]"
+    }
+  ],
+  "instances": [
+    {
+      "id": "fmt",
+      "node": "actions/format_abort_directive"
+    }
+  ],
+  "wires": [
+    {
+      "from": "input:frame_index",
+      "to": "fmt.in:frame_index"
+    },
+    {
+      "from": "input:risk_score",
+      "to": "fmt.in:risk_score"
+    },
+    {
+      "from": "fmt.out",
+      "to": "output:directive"
+    }
+  ],
+  "cases": [
+    {
+      "id": "abort_case",
+      "inputs": {
+        "frame_index": 1,
+        "risk_score": 85
+      },
+      "expected": {
+        "directive": {
+          "status": "ABORT",
+          "frame_id": "frame-1",
+          "risk_score": 85,
+          "recommended_action": "return_to_launch"
+        }
+      }
+    }
+  ]
+}

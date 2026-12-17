@@ -1,0 +1,70 @@
+{
+  "slate": 3,
+  "name": "compute_dynamic_pressure",
+  "intent": "Compute aerodynamic dynamic pressure q = 0.5 * rho * v^2 in Pascals.",
+  "contract": "Validate both inputs are finite, airspeed_ms >= 0, and density_kg_m3 > 0 (raise ValueError otherwise). Return 0.5 * density_kg_m3 * airspeed_ms * airspeed_ms.",
+  "cases": [
+    {
+      "id": "cruise_20ms",
+      "code": "assert compute_dynamic_pressure(20.0, 1.225) == pytest.approx(245.0)"
+    },
+    {
+      "id": "hover_zero_speed",
+      "code": "assert compute_dynamic_pressure(0.0, 1.225) == pytest.approx(0.0)"
+    },
+    {
+      "id": "reject_negative_speed",
+      "code": "with pytest.raises(ValueError):\n    compute_dynamic_pressure(-5.0, 1.225)"
+    },
+    {
+      "id": "reject_nonpositive_density",
+      "code": "with pytest.raises(ValueError):\n    compute_dynamic_pressure(10.0, 0.0)"
+    }
+  ],
+  "check": [
+    "import pytest",
+    "import math",
+    "",
+    "def test_compute_dynamic_pressure():",
+    "    # Case \"cruise_20ms\"",
+    "    assert compute_dynamic_pressure(20.0, 1.225) == pytest.approx(245.0)",
+    "    ",
+    "    # Case \"hover_zero_speed\"",
+    "    assert compute_dynamic_pressure(0.0, 1.225) == pytest.approx(0.0)",
+    "    ",
+    "    # Case \"reject_negative_speed\"",
+    "    with pytest.raises(ValueError):",
+    "        compute_dynamic_pressure(-5.0, 1.225)",
+    "    ",
+    "    # Case \"reject_nonpositive_density\"",
+    "    with pytest.raises(ValueError):",
+    "        compute_dynamic_pressure(10.0, 0.0)"
+  ],
+  "verification": {
+    "nodeId": "sensors/compute_dynamic_pressure",
+    "state": "passed",
+    "timestamp": 1797557763057,
+    "sourceHash": "sha256:507879e8e7563027c4138102e0eb4f93be7de3becda4009b268b7b13b7f25fe8",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2,
+    "diagnostics": [
+      "Pytest passed; mutmut mutation testing skipped (mutmut requires Linux/WSL environment)."
+    ]
+  },
+  "describedBy": "human",
+  "locked": false,
+  "imports": [
+    "import math"
+  ],
+  "code": [
+    "def compute_dynamic_pressure(airspeed_ms: float, density_kg_m3: float) -> float:",
+    "    if not (math.isfinite(airspeed_ms) and math.isfinite(density_kg_m3)):",
+    "        raise ValueError(\"Inputs must be finite\")",
+    "    if airspeed_ms < 0:",
+    "        raise ValueError(\"Airspeed must be non-negative\")",
+    "    if density_kg_m3 <= 0:",
+    "        raise ValueError(\"Density must be positive\")",
+    "    return 0.5 * density_kg_m3 * airspeed_ms * airspeed_ms"
+  ]
+}

@@ -585,10 +585,9 @@ describe('deterministic Python compilation and execution of regions (S-800)', ()
         const compiled = compilePython(nodes, DEFAULT_CONFIG, flows);
         expect(compiled.diagnostics.filter(d => d.severity === 'error')).toEqual([]);
         const pyCode = compiled.files.get('region_test_proj.py')!;
-        expect(pyCode).toContain('if flag:');
-        expect(pyCode).toContain('v_br_1 = then_flow(x=val)');
-        expect(pyCode).toContain('else:');
-        expect(pyCode).toContain('v_br_1 = else_flow(x=val)');
+        // F-014: same-target single-assignment branches emit Ruff SIM108-clean ternary syntax
+        expect(pyCode).toContain('v_br_1 = then_flow(x=val) if flag else else_flow(x=val)');
+        expect(pyCode).not.toContain('if flag:');
 
         // Execute with flag=True: else_flow raises RuntimeError if called, proving only then_flow runs!
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slate-branch-test-'));
@@ -656,6 +655,46 @@ describe('deterministic Python compilation and execution of regions (S-800)', ()
             ['then_only', thenFlow],
             ['main', mainFlow],
         ]);
+
+        // F-014: omitted elseFlow also compiles to a Ruff SIM108-clean ternary expression
+        const compiled = compilePython(nodes, DEFAULT_CONFIG, flows);
+        expect(compiled.diagnostics.filter(d => d.severity === 'error')).toEqual([]);
+        const pyCode = compiled.files.get('region_test_proj.py')!;
+        expect(pyCode).toContain('v_opt_branch = then_only(x=x) if cond else None');
+        expect(pyCode).not.toContain('if cond:');
+
+        // Multi-output omitted elseFlow must parenthesize `(None, None)` in ternary RHS
+        const multiThen: SlateFlow = {
+            name: 'multi_then',
+            inputs: [{ name: 'x', annotation: 'int' }],
+            outputs: [{ name: 'a', annotation: 'int' }, { name: 'b', annotation: 'int' }],
+            instances: [{ id: 'step', node: 'inc' }],
+            wires: [
+                { from: 'input:x', to: 'step.in:x' },
+                { from: 'step.out', to: 'output:a' },
+                { from: 'input:x', to: 'output:b' },
+            ],
+            extra: {},
+        };
+        const multiMain: SlateFlow = {
+            name: 'main',
+            inputs: [{ name: 'cond', annotation: 'bool' }, { name: 'x', annotation: 'int' }],
+            outputs: [{ name: 'a', annotation: 'int | None' }, { name: 'b', annotation: 'int | None' }],
+            instances: [],
+            regions: [{ id: 'opt_multi', kind: 'branch', thenFlow: 'multi_then' }],
+            wires: [
+                { from: 'input:cond', to: 'opt_multi.in:condition' },
+                { from: 'input:x', to: 'opt_multi.in:x' },
+                { from: 'opt_multi.out:a', to: 'output:a' },
+                { from: 'opt_multi.out:b', to: 'output:b' },
+            ],
+            extra: {},
+        };
+        const multiCompiled = compilePython(nodes, DEFAULT_CONFIG, new Map([['multi_then', multiThen], ['main', multiMain]]));
+        expect(multiCompiled.diagnostics.filter(d => d.severity === 'error')).toEqual([]);
+        expect(multiCompiled.files.get('region_test_proj.py')!).toContain(
+            'v_opt_multi_a, v_opt_multi_b = multi_then(x=x) if cond else (None, None)',
+        );
 
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slate-branch-none-'));
         try {

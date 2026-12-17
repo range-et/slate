@@ -1,0 +1,67 @@
+{
+  "slate": 3,
+  "name": "aero_pressure",
+  "inputs": [
+    {
+      "name": "altitude_m",
+      "annotation": "float"
+    },
+    {
+      "name": "temp_c",
+      "annotation": "float"
+    },
+    {
+      "name": "airspeed_ms",
+      "annotation": "float"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "dynamic_pressure_pa",
+      "annotation": "float"
+    }
+  ],
+  "instances": [
+    {
+      "id": "density",
+      "node": "sensors/compute_air_density"
+    },
+    {
+      "id": "q",
+      "node": "sensors/compute_dynamic_pressure"
+    }
+  ],
+  "wires": [
+    {
+      "from": "input:altitude_m",
+      "to": "density.in:altitude_m"
+    },
+    {
+      "from": "input:temp_c",
+      "to": "density.in:temp_c"
+    },
+    {
+      "from": "input:airspeed_ms",
+      "to": "q.in:airspeed_ms"
+    },
+    {
+      "from": "density.out",
+      "to": "q.in:density_kg_m3"
+    },
+    {
+      "from": "q.out",
+      "to": "output:dynamic_pressure_pa"
+    }
+  ],
+  "cases": [
+    {
+      "id": "zero_airspeed",
+      "inputs": {
+        "altitude_m": 0,
+        "temp_c": 15,
+        "airspeed_ms": 0
+      },
+      "expected": 0
+    }
+  ]
+}

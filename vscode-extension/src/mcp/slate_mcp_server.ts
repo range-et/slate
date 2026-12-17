@@ -1206,6 +1206,10 @@ const RAW_MCP_TOOLS = [
                     type: 'boolean',
                     description: 'When true, allows replacing an existing destination flow file (default false).',
                 },
+                dryRun: {
+                    type: 'boolean',
+                    description: 'When true, validates and computes the lifted flow without writing or removing files (default false).',
+                },
             },
             required: ['nodeId'],
         },
@@ -4064,6 +4068,7 @@ export class SlateMcpServer {
         flowId?: string;
         removeNode?: boolean;
         overwrite?: boolean;
+        dryRun?: boolean;
     }): Promise<Record<string, unknown>> {
         if (!args.nodeId || typeof args.nodeId !== 'string') {
             throw new Error('slate_lift_to_flow requires "nodeId".');
@@ -4192,20 +4197,24 @@ export class SlateMcpServer {
         });
 
         await this.assertNoFlowCycle(flowId, lifted.flow);
-        await this.writeJsonFile(flowRelPath, lifted.serialized);
+        const dryRun = args.dryRun === true;
+        if (!dryRun) {
+            await this.writeJsonFile(flowRelPath, lifted.serialized);
 
-        if (args.removeNode === true) {
-            await fs.unlink(this.absPath(nodeRelPath));
+            if (args.removeNode === true) {
+                await fs.unlink(this.absPath(nodeRelPath));
+            }
+
+            if (this.bridge?.onFlowWired) await this.bridge.onFlowWired(flowId);
         }
-
-        if (this.bridge?.onFlowWired) await this.bridge.onFlowWired(flowId);
 
         return {
             ok: true,
+            dryRun,
             sourceNodeId: nodeId,
             flowId,
             flowPath: flowRelPath,
-            removedSourceNode: args.removeNode === true,
+            removedSourceNode: !dryRun && args.removeNode === true,
             instanceCount: lifted.instanceCount,
             wireCount: lifted.wireCount,
             migratedCases: lifted.migratedCases,
@@ -4242,9 +4251,12 @@ export class SlateMcpServer {
         let fetchError: string | undefined;
 
         const MAX_MANIFEST_BYTES = 65_536;
+        // Read-only GET to the hardcoded official GitHub Pages manifest sends no workspace data or credentials,
+        // so it is safe without workspace trust (F-012). Custom operator-configured URLs still require trust.
+        const isOfficialManifestUrl = manifestUrl === SLATE_MASTER_VERSION_URL;
         if (args.skipRemote !== true) {
-            if (!this.isWorkspaceTrusted()) {
-                fetchError = 'remote check skipped in untrusted workspace';
+            if (!this.isWorkspaceTrusted() && !isOfficialManifestUrl) {
+                fetchError = 'remote check skipped in untrusted workspace for custom manifest URL (pass --trust-workspace or set SLATE_TRUST_WORKSPACE=1 to allow)';
             } else {
                 const timeoutMs = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
                     ? Math.min(15_000, Math.floor(args.timeoutMs))

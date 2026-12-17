@@ -1,0 +1,72 @@
+{
+  "slate": 3,
+  "name": "battery_reserve_pct",
+  "intent": "Convert pack voltage into a clamped [0.0, 100.0] battery reserve percentage.",
+  "contract": "Validate all inputs are finite and max_v > min_v (raise ValueError otherwise). Compute ((voltage_v - min_v) / (max_v - min_v)) * 100.0 and clamp into [0.0, 100.0].",
+  "cases": [
+    {
+      "id": "mid_charge",
+      "code": "assert battery_reserve_pct(14.4, 12.0, 16.8) == pytest.approx(50.0)"
+    },
+    {
+      "id": "clamped_low",
+      "code": "assert battery_reserve_pct(11.0, 12.0, 16.8) == pytest.approx(0.0)"
+    },
+    {
+      "id": "clamped_high",
+      "code": "assert battery_reserve_pct(17.5, 12.0, 16.8) == pytest.approx(100.0)"
+    },
+    {
+      "id": "reject_inverted_bounds",
+      "code": "with pytest.raises(ValueError):\n    battery_reserve_pct(14.0, 16.0, 12.0)"
+    }
+  ],
+  "check": [
+    "def test_battery_reserve_pct():",
+    "    # Case \"mid_charge\"",
+    "    assert battery_reserve_pct(14.4, 12.0, 16.8) == pytest.approx(50.0)",
+    "    ",
+    "    # Case \"clamped_low\"",
+    "    assert battery_reserve_pct(11.0, 12.0, 16.8) == pytest.approx(0.0)",
+    "    ",
+    "    # Case \"clamped_high\"",
+    "    assert battery_reserve_pct(17.5, 12.0, 16.8) == pytest.approx(100.0)",
+    "    ",
+    "    # Case \"reject_inverted_bounds\"",
+    "    with pytest.raises(ValueError):",
+    "        battery_reserve_pct(14.0, 16.0, 12.0)"
+  ],
+  "verification": {
+    "nodeId": "scoring/battery_reserve_pct",
+    "state": "passed",
+    "timestamp": 1797557753976,
+    "sourceHash": "sha256:0ca2fed19a6cf19887e9fb75e2ce03f7a973293b19645d9c9929bda4fb291fac",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2,
+    "diagnostics": [
+      "Pytest passed; mutmut mutation testing skipped (mutmut requires Linux/WSL environment)."
+    ]
+  },
+  "describedBy": "human",
+  "locked": false,
+  "imports": [
+    "import math"
+  ],
+  "code": [
+    "def battery_reserve_pct(voltage_v: float, min_v: float, max_v: float) -> float:",
+    "    # Validate inputs are finite",
+    "    if not (math.isfinite(voltage_v) and math.isfinite(min_v) and math.isfinite(max_v)):",
+    "        raise ValueError(\"All inputs must be finite\")",
+    "    ",
+    "    # Validate max_v > min_v",
+    "    if max_v <= min_v:",
+    "        raise ValueError(\"max_v must be greater than min_v\")",
+    "    ",
+    "    # Compute percentage",
+    "    pct = ((voltage_v - min_v) / (max_v - min_v)) * 100.0",
+    "    ",
+    "    # Clamp to [0.0, 100.0]",
+    "    return max(0.0, min(100.0, pct))"
+  ]
+}

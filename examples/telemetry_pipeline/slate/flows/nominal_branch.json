@@ -1,0 +1,57 @@
+{
+  "slate": 3,
+  "name": "nominal_branch",
+  "inputs": [
+    {
+      "name": "frame_index",
+      "annotation": "int"
+    },
+    {
+      "name": "risk_score",
+      "annotation": "float"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "directive",
+      "annotation": "dict[str, object]"
+    }
+  ],
+  "instances": [
+    {
+      "id": "fmt",
+      "node": "actions/format_nominal_directive"
+    }
+  ],
+  "wires": [
+    {
+      "from": "input:frame_index",
+      "to": "fmt.in:frame_index"
+    },
+    {
+      "from": "input:risk_score",
+      "to": "fmt.in:risk_score"
+    },
+    {
+      "from": "fmt.out",
+      "to": "output:directive"
+    }
+  ],
+  "cases": [
+    {
+      "id": "nominal_case",
+      "inputs": {
+        "frame_index": 0,
+        "risk_score": 10
+      },
+      "expected": {
+        "directive": {
+          "status": "NOMINAL",
+          "frame_id": "frame-0",
+          "risk_score": 10,
+          "recommended_action": "continue_mission"
+        }
+      }
+    }
+  ]
+}

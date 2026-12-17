@@ -2,9 +2,10 @@ import * as fs from 'fs/promises';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+    SLATE_MASTER_VERSION_URL,
     SLATE_MCP_INSTRUCTIONS,
     SLATE_TOOL_VERSION,
     SlateMcpServer,
@@ -128,12 +129,13 @@ describe('Slate Master Version Manifest & slate_check_updates', () => {
             expect(offlineJson.status).toBe('offline');
             expect(offlineJson.askUserToUpdate).toBe(false);
 
-            // untrusted workspace skips remote fetch (Greptile P1 Security)
+            // untrusted workspace still skips custom versionManifestUrl and surfaces actionable hint (F-012)
             const untrusted = await srvUntrusted.callTool('slate_check_updates', {});
             expect(untrusted.isError, untrusted.content[0].text).toBe(false);
             const untrustedJson = JSON.parse(untrusted.content[0].text);
             expect(untrustedJson.status).toBe('offline');
             expect(untrustedJson.fetchError).toMatch(/untrusted/i);
+            expect(untrustedJson.fetchError).toMatch(/--trust-workspace/i);
 
             // oversized manifest body (>64KB) rejected cleanly (Greptile P2 Security)
             const huge = await srvHuge.callTool('slate_check_updates', {});
@@ -275,6 +277,37 @@ describe('Slate Master Version Manifest & slate_check_updates', () => {
             srvLeadingZero.close();
             srvBadPre.close();
             srvMalformedRel.close();
+        }
+    });
+
+    it('allows read-only fetch of the hardcoded official GitHub Pages manifest in untrusted workspaces (F-012)', async () => {
+        const wsCurrent = await makeProject(SLATE_TOOL_VERSION);
+        const srvUntrustedOfficial = new SlateMcpServer(wsCurrent, undefined, { isTrusted: false });
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+            new Response(
+                JSON.stringify({
+                    slateToolVersion: SLATE_TOOL_VERSION,
+                    schemaVersion: 3,
+                    releaseUrl: 'https://github.com/range-et/slate/releases',
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            ),
+        );
+        try {
+            const res = await srvUntrustedOfficial.callTool('slate_check_updates', {});
+            expect(res.isError, res.content[0].text).toBe(false);
+            const parsed = JSON.parse(res.content[0].text);
+            expect(parsed.status).toBe('up_to_date');
+            expect(parsed.remoteVersion).toBe(SLATE_TOOL_VERSION);
+            expect(fetchSpy).toHaveBeenCalledTimes(1);
+            const [calledUrl, calledInit] = fetchSpy.mock.calls[0];
+            expect(calledUrl).toBe(SLATE_MASTER_VERSION_URL);
+            expect(calledInit?.method).toBe('GET');
+            expect(calledInit?.redirect).toBe('error');
+            expect(calledInit?.headers).toEqual({ Accept: 'application/json' });
+        } finally {
+            fetchSpy.mockRestore();
+            srvUntrustedOfficial.close();
         }
     });
 });
