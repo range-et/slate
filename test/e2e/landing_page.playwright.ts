@@ -13,8 +13,14 @@ test.describe('Landing Page (src/index.html) Monad & STE E2E', () => {
         await expect(stats.nth(2)).toContainText('Deterministic');
         await expect(stats.nth(3)).toContainText('Unbundled');
 
-        for (const id of ['thinking', 'structure', 'two-tier', 'languages', 'install']) {
+        for (const id of ['interface', 'thinking', 'structure', 'two-tier', 'languages', 'install']) {
             await expect(page.locator(`#${id}`)).toBeVisible();
+        }
+        const shots = page.locator('#interface img');
+        await expect(shots).toHaveCount(3);
+        for (let i = 0; i < 3; i += 1) {
+            await shots.nth(i).scrollIntoViewIfNeeded();
+            await expect.poll(async () => shots.nth(i).evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true);
         }
         await expect(page.locator('.atomos-table')).toContainText('slate_mcp_server.js');
         await expect(page.locator('#install')).toContainText('npm run package-extension -- --install');
@@ -45,7 +51,7 @@ test.describe('Landing Page (src/index.html) Monad & STE E2E', () => {
         await page.goto('/index.html');
 
         const geometry = await page.evaluate(() => {
-            const selectors = ['.monad-header', '.atomos-stat', '.atomos-card', '.atomos-btn', '.atomos-table'];
+            const selectors = ['.monad-header', '.atomos-stat', '.atomos-card', '.atomos-btn', '.atomos-table', '.slate-shot-frame'];
             return selectors.map(sel => {
                 const el = document.querySelector(sel);
                 if (!el) return { sel, missing: true };
@@ -96,7 +102,7 @@ test.describe('Landing Page (src/index.html) Monad & STE E2E', () => {
             await expect(page.locator('body')).toHaveCSS('background-color', expectedBg);
 
             const desktopMetrics = await page.evaluate(() => {
-                const selectors = ['.monad-header', '.hero-title', '#thinking', '#structure', '#two-tier', '#languages', '#install', '.atomos-table', 'footer'];
+                const selectors = ['.monad-header', '.hero-title', '#interface', '#thinking', '#structure', '#two-tier', '#languages', '#install', '.atomos-table', 'footer'];
                 const boxes = selectors.map(sel => {
                     const el = document.querySelector(sel);
                     const rect = el ? el.getBoundingClientRect() : null;

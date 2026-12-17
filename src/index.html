@@ -92,6 +92,25 @@
       background: transparent;
       font-size: inherit;
     }
+    .slate-shot-stack {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+    }
+    .slate-shot-frame {
+      margin: 0;
+      background: var(--strata-bg);
+      border-bottom: 1px solid var(--strata-border);
+    }
+    .slate-shot-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .slate-shot-caption {
+      font-size: var(--type-sm);
+      color: var(--strata-text-secondary);
+    }
     .slate-footer {
       padding: var(--space-6) var(--space-4);
       background: var(--strata-layer-01);
@@ -141,6 +160,7 @@
     <a href="#" class="monad-header__name">Slate</a>
 
     <nav class="threshold-nav" data-mn-threshold-nav aria-label="Primary navigation">
+      <a href="#interface">Interface</a>
       <a href="#thinking">Thinking</a>
       <a href="#structure">Structure</a>
       <a href="#two-tier">Two-Tier AI</a>
@@ -197,9 +217,66 @@
       </div>
     </section>
 
+    <section id="interface" class="slate-section slate-section--alt">
+      <div class="slate-section__inner">
+        <div class="slate-eyebrow">01 / Interface</div>
+        <h2 class="slate-section__title">How Slate looks in practice</h2>
+        <p class="slate-section__desc">
+          Every project opens as a live visual workspace backed by plain JSON under <code>slate/</code>: inspect atomic nodes on the root canvas, forge bounded bodies from exact micro-packets, and wire deterministic flows with inline runtime values.
+        </p>
+
+        <div class="slate-shot-stack">
+          <div class="atomos-card">
+            <div class="atomos-card__header">
+              <span class="atomos-card__title">Root Canvas — Atomic Functions, Class Frames &amp; Flows</span>
+              <span class="atomos-tag atomos-tag--info">Compose View</span>
+            </div>
+            <figure class="slate-shot-frame">
+              <img src="./assets/slate-canvas-overview.png" width="2720" height="1600" alt="Slate visual node canvas showing atomic functions, class frames, module state, flow blocks, and board notes" />
+            </figure>
+            <div class="atomos-card__body">
+              <p class="slate-shot-caption">Typed atomic function nodes (<code>clamp</code>, <code>normalize_score</code>), class frames (<code>Grader</code>), module state, flow blocks (<code>report</code>), placeholders, and board notes with live Tier-2 model status.</p>
+            </div>
+          </div>
+
+          <div class="monad-grid slate-grid-pad">
+            <div class="monad-col-8 monad-col-md-full">
+              <div class="atomos-card slate-card-full">
+                <div class="atomos-card__header">
+                  <span class="atomos-card__title">Micro-Packet Forging &amp; Confined Review</span>
+                  <span class="atomos-tag atomos-tag--warning">&lt;= 600 Tokens</span>
+                </div>
+                <figure class="slate-shot-frame">
+                  <img src="./assets/slate-workbench-forge.png" width="2720" height="1600" alt="Slate node workbench showing exact micro-packet budget and verified confined proposal" loading="lazy" />
+                </figure>
+                <div class="atomos-card__body">
+                  <p class="slate-shot-caption">Selecting a node reveals its explicit context wires, exact token budget (<code>284 / 600</code> tokens), and a syntax- and contract-checked proposal before accepting into the workspace.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="monad-col-8 monad-col-md-full">
+              <div class="atomos-card slate-card-full">
+                <div class="atomos-card__header">
+                  <span class="atomos-card__title">Deterministic Flow Graph &amp; Live Run</span>
+                  <span class="atomos-tag atomos-tag--success">Live Values</span>
+                </div>
+                <figure class="slate-shot-frame">
+                  <img src="./assets/slate-flow-graph.png" width="2720" height="1600" alt="Slate flow graph showing typed ports wired end to end with live observed execution values" loading="lazy" />
+                </figure>
+                <div class="atomos-card__body">
+                  <p class="slate-shot-caption">Typed ports wire project functions, constants, and read-only libraries end to end with live runtime values on nodes and edges, compiled deterministically with zero LLM glue code.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section id="thinking" class="slate-section">
       <div class="slate-section__inner">
-        <div class="slate-eyebrow">01 / Thinking</div>
+        <div class="slate-eyebrow">02 / Thinking</div>
         <h2 class="slate-section__title">Language models do not have memory</h2>
         <p class="slate-section__desc">
           A language model takes input text and returns output text. Chat tools imitate memory with a sliding window or a summary of older messages. When conversations grow, earlier design rules drop out of context and large edits break unrelated code.
@@ -237,7 +314,7 @@
 
     <section id="structure" class="slate-section slate-section--alt">
       <div class="slate-section__inner">
-        <div class="slate-eyebrow">02 / Structure</div>
+        <div class="slate-eyebrow">03 / Structure</div>
         <h2 class="slate-section__title">Files inside a Slate project</h2>
         <p class="slate-section__desc">
           A Slate workspace keeps code units, flow wires, canvas layout, and project settings in separate JSON files. Editing layout positions does not modify code files.
@@ -297,7 +374,7 @@
 
     <section id="two-tier" class="slate-section">
       <div class="slate-section__inner">
-        <div class="slate-eyebrow">03 / Two-tier AI</div>
+        <div class="slate-eyebrow">04 / Two-tier AI</div>
         <h2 class="slate-section__title">Separate architecture from implementation</h2>
         <p class="slate-section__desc">
           Slate splits software work between a frontier architect model and a smaller coder model. The frontier model designs contracts and wiring without writing function implementations.
@@ -346,7 +423,7 @@
 
     <section id="languages" class="slate-section slate-section--alt">
       <div class="slate-section__inner">
-        <div class="slate-eyebrow">04 / Scope</div>
+        <div class="slate-eyebrow">05 / Scope</div>
         <h2 class="slate-section__title">Supported languages and unbundled runtimes</h2>
         <p class="slate-section__desc">
           Slate does not bundle a model server. Connect your own local inference binary or remote HTTP endpoint, then port, forge, or compile supported targets.
@@ -389,7 +466,7 @@
 
     <section id="install" class="slate-section">
       <div class="slate-section__inner">
-        <div class="slate-eyebrow">05 / Install</div>
+        <div class="slate-eyebrow">06 / Install</div>
         <h2 class="slate-section__title">Install the extension or ask an agent</h2>
         <p class="slate-section__desc">
           Build and install the VS Code extension manually, or copy the setup instruction below for your AI coding agent. See <a href="https://github.com/range-et/slate/blob/main/README.md" target="_blank" rel="noopener">README.md</a> for full details.

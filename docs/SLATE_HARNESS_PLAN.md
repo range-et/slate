@@ -4,7 +4,7 @@ Status: active — revised 2026-11-11 (Phases 0–4 shipped; architecture and
 critical path updated for the Two-Tier AI Division of Labor, JPL-60 atomic
 component library, and Usability-First Python → Prose Mode sequence).
 Replaces the 2026-09-23 "source-first harness" plan. Shipped work is in
-[features.md](features.md); tasks are in [GitHub Issues](https://github.com/range-et/slate/issues).
+[features.md](../features.md); tasks are in [GitHub Issues](https://github.com/range-et/slate/issues).
 
 ## North star
 

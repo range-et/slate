@@ -16,9 +16,9 @@ Linux use `npx playwright install --with-deps chromium` and run the launch gate
 under `xvfb-run -a`. Python/pytest and extension dependencies are also required.
 
 Every behavior change must update unit tests and affected interaction-chain
-tests in the same change. See [AGENTS.md](AGENTS.md), the
-[unit coverage matrix](test/UNIT_TEST_MATRIX.md), and the
-[UX/QA interaction matrix](test/UX_QA_MATRIX.md) for the required coverage and
+tests in the same change. See [AGENTS.md](../AGENTS.md), the
+[unit coverage matrix](../test/UNIT_TEST_MATRIX.md), and the
+[UX/QA interaction matrix](../test/UX_QA_MATRIX.md) for the required coverage and
 remaining gaps. Repository administrators should require the `Launch gate` CI
 check in branch protection.
 
@@ -156,7 +156,7 @@ The landing page lives in `src/index.html` and is served alongside the harness d
 | llama.cpp demo | `examples/llama_demo/slate/` | node JSON format |
 | Folder format + loader | `vscode-extension/src/slate_folder.ts` | pure; host side in `slate_folder_host.ts` |
 | Web showcase | `dist/` | GitHub Pages product showcase and web demo |
-| Spec | `SLATE_HARNESS_PLAN.md` | source of truth |
+| Spec | `docs/SLATE_HARNESS_PLAN.md` | source of truth |
 | Open work | [GitHub Issues](https://github.com/range-et/slate/issues) | triage, priorities, dependencies and acceptance criteria |
 | Inventory | `features.md` | shipped / partial / not started |
 
@@ -211,7 +211,7 @@ When editing `vscode-extension/src/mcp/slate_mcp_server.ts` or running headless 
 3. Implement the issue completely, with meaningful regression tests and updated
    unit/UX coverage matrices. Use the relevant design and source files.
 4. Run focused tests during development and `npm run verify:launch` before handoff.
-5. Add the completed behavior to [features.md](features.md), with the date,
+5. Add the completed behavior to [features.md](../features.md), with the date,
    GitHub issue/PR links, validation and any limitations. Keep remaining work on
    GitHub rather than presenting it as shipped.
 6. Reference the issue in the commit/PR; use `Closes #N` when the PR satisfies it.
@@ -221,5 +221,5 @@ GitHub Issues is the sole backlog. Do not recreate a local issue list.
 
 ---
 
-*Related: [GitHub Issues](https://github.com/range-et/slate/issues) · [features.md](features.md) ·
+*Related: [GitHub Issues](https://github.com/range-et/slate/issues) · [features.md](../features.md) ·
 [SLATE_HARNESS_PLAN.md](SLATE_HARNESS_PLAN.md)*

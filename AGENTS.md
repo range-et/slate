@@ -4,7 +4,7 @@ This document provides instructions and architectural context for autonomous AI 
 
 ## Scope
 
-The active product is the React/XYFlow canvas in `src/harness/` and the VS Code extension in `vscode-extension/src/`. Read `BUILD_PLAN.md`, `SLATE_HARNESS_PLAN.md`, and the relevant source before changing behavior. Preserve unrelated user changes.
+The active product is the React/XYFlow canvas in `src/harness/` and the VS Code extension in `vscode-extension/src/`. Read `docs/BUILD_PLAN.md`, `docs/SLATE_HARNESS_PLAN.md`, and the relevant source before changing behavior. Preserve unrelated user changes.
 
 ## Project Overview
 
@@ -33,12 +33,12 @@ Core extension implementation files:
 - Compile project to Python modules: `compile/python.ts`.
 
 Documentation map:
-- Direction and architecture: [SLATE_HARNESS_PLAN.md](SLATE_HARNESS_PLAN.md)
+- Direction and architecture: [docs/SLATE_HARNESS_PLAN.md](docs/SLATE_HARNESS_PLAN.md)
 - Product feature inventory: [features.md](features.md)
 - Backlog and triage: [GitHub Issues](https://github.com/range-et/slate/issues)
 - Standing workflow: [AGENTS.md](AGENTS.md) — finish and verify GitHub issues, then record the shipped result in `features.md`; no local issue backlog.
-- Build plan and phase learnings: [BUILD_PLAN.md](BUILD_PLAN.md)
-- Development loop: [DEV.md](DEV.md); local llama.cpp demo: [DEMO.md](DEMO.md)
+- Build plan and phase learnings: [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md)
+- Development loop: [docs/DEV.md](docs/DEV.md); local llama.cpp demo: [docs/DEMO.md](docs/DEMO.md)
 
 ## Common Commands
 

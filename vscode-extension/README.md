@@ -81,4 +81,4 @@ Settings:
 - `slate.llama.outputTokens`
 - `slate.llama.timeoutSeconds`
 
-See `DEMO.md` at the repository root for the included playable project.
+See `docs/DEMO.md` in the repository for the included playable project.

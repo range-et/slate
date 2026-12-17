@@ -3,10 +3,13 @@
 Slate is a visual node canvas and Two-Tier build harness for composing software. Raw code lives only inside bounded atomic function nodes (`<= 60` lines with explicit types and contracts). Higher-level logic is wired as deterministic flow graphs and compiled directly into standard source modules without generative glue code.
 
 - **Shipped inventory:** [features.md](features.md)
-- **Architecture & plan:** [SLATE_HARNESS_PLAN.md](SLATE_HARNESS_PLAN.md)
+- **Architecture & plan:** [docs/SLATE_HARNESS_PLAN.md](docs/SLATE_HARNESS_PLAN.md)
 - **Why Slate exists:** [docs/motivation.md](docs/motivation.md)
-- **Development loop:** [DEV.md](DEV.md)
+- **Development loop:** [docs/DEV.md](docs/DEV.md)
 - **Backlog & issues:** [GitHub Issues](https://github.com/range-et/slate/issues)
+
+![Slate visual node canvas showing atomic functions, class frames, module state, flow blocks, and board notes](src/assets/slate-canvas-overview.png)
+*Root canvas: typed atomic function nodes (`clamp`, `normalize_score`), class frames (`Grader`), module state, flow blocks (`report`), placeholders, and board notes — all persisted as plain JSON under `slate/`.*
 
 ## How Slate Works
 
@@ -15,6 +18,18 @@ Slate is a visual node canvas and Two-Tier build harness for composing software.
 3. **Two-Tier AI Division of Labor:**
    - **Tier 1 — Frontier Architect (MCP):** Connects over the Model Context Protocol (`vscode-extension/out/mcp/slate_mcp_server.js`) to search nodes, place canvas notes, pan the canvas camera, define typed stubs (`slate_define_stub`, no body code allowed), wire flows, and trigger batch forging.
    - **Tier 2 — Component Forge (HTTP):** Receives bounded micro-packets (`<= 600` input tokens, `1536` default output tokens) over OpenAI-compatible HTTP SSE (`llama.cpp`, Ollama, LM Studio, or OpenRouter) and writes each bounded body plus unit check, verified automatically.
+
+### Micro-Packet Forging & Confined Review
+
+Selecting any atomic node opens the workbench with its **Required Context** (shown as dotted context wires on the canvas), the **Exact Packet** token budget (`<= 600` input tokens), and a **Confined Proposal** verified against syntax, line budget, signature, and contract checks before accepting into the workspace:
+
+![Slate node workbench showing exact micro-packet budget and verified confined proposal](src/assets/slate-workbench-forge.png)
+
+### Deterministic Flows & Live Run
+
+Above the 60-line atomic level, logic is wired as typed flow graphs combining project nodes, value constants, and read-only library functions — with live observed values displayed inline on nodes and edges (`Run`), then compiled deterministically to standard source modules with zero LLM-written glue code:
+
+![Slate flow graph showing typed ports wired end to end with live observed execution values](src/assets/slate-flow-graph.png)
 
 ## Language Support
 
@@ -184,7 +199,7 @@ npm run verify:contracts  # 4-pillar contract & CI check on example projects
 npm run verify:ci -- --workspace /path/to/project --require-tests  # Standalone 4-pillar CI CLI
 npm run verify:baseline   # Static checks + tests + mutation + contract + example round-trips
 npm run verify:launch     # Full launch gate (verify:baseline + Playwright + Extension Host + Workbench QA)
-npm run demo:llama        # Local llama.cpp demo loop (see DEMO.md)
+npm run demo:llama        # Local llama.cpp demo loop (see docs/DEMO.md)
 ```
 
 For external repositories (such as scientific Python or PyTorch codebases), configure optional `pythonPath` (e.g. `".venv/bin/python"`) and `ci: { "srcRoots": ["pkg"], "testRoots": ["tests"], "requireTests": true, "allowLibraryInOutDir": true }` in `slate/slate.json` (`allowLibraryInOutDir` / `--allow-library-in-out-dir` enables incremental burn-down of `library` files inside `compile.outDir` with `[LIBRARY_BURN_DOWN]` warnings), and call the reusable GitHub Actions template [`.github/workflows/slate-ci.yml`](.github/workflows/slate-ci.yml).

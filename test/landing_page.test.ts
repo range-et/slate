@@ -75,4 +75,20 @@ describe('Product landing page (src/index.html)', () => {
         expect(html).toContain('README.md');
         expect(html).not.toMatch(/flips this paradigm|sprawling|bloated|unleash|supercharge|blacksmiths|0 Guesswork|Ready in Seconds|Engineered for Verifiability/i);
     });
+
+    it('embeds verified Slate interface screenshots in both src/index.html and README.md', () => {
+        expect(html).toContain('id="interface"');
+        const files = [
+            'slate-canvas-overview.png',
+            'slate-workbench-forge.png',
+            'slate-flow-graph.png',
+        ];
+        for (const file of files) {
+            const diskPath = path.resolve(__dirname, '../src/assets', file);
+            expect(fs.existsSync(diskPath), `${file} exists in src/assets/`).toBe(true);
+            expect(fs.statSync(diskPath).size, `${file} is non-empty`).toBeGreaterThan(10_000);
+            expect(html).toContain(`./assets/${file}`);
+            expect(readme).toContain(`src/assets/${file}`);
+        }
+    });
 });

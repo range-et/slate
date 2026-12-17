@@ -4,8 +4,6 @@ npm-debug.log
 npm-debug.log.*
 yarn-debug.log*
 yarn-error.log*
-package-lock.json
-!vscode-extension/package-lock.json
 yarn.lock
 .pnpm-debug.log
 
@@ -148,3 +146,4 @@ reports/mutation/
 # Source coverage reports
 coverage/
 .slate/
+tmp/

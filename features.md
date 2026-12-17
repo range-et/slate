@@ -1,7 +1,7 @@
 # Slate — feature inventory
 
 Factual inventory of what exists, what is half-built, and what is not started.
-Direction and reasoning live in [SLATE_HARNESS_PLAN.md](SLATE_HARNESS_PLAN.md);
+Direction and reasoning live in [docs/SLATE_HARNESS_PLAN.md](docs/SLATE_HARNESS_PLAN.md);
 executable tasks and triage live only in [GitHub Issues](https://github.com/range-et/slate/issues).
 Product inventory audited 2026-10-13 (after Phase 4); verification and safety fixes
 updated 2026-11-09. Add completed, verified behavior here with issue/PR links;

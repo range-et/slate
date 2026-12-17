@@ -31,7 +31,7 @@
     "test:mutation": "stryker run",
     "test:coverage": "bash scripts/coverage-run.sh",
     "verify:coverage": "bash scripts/coverage-run.sh --check",
-    "test:mutation:full-unit": "stryker run stryker.full-unit.config.json",
+    "test:mutation:full-unit": "stryker run test/stryker.full-unit.config.json",
     "test:mutation:system": "bash scripts/system-mutation.sh"
   },
   "keywords": [],

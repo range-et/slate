@@ -289,11 +289,11 @@ Extension Host regression suites.
 - `scripts/source-instrumentation.cjs`: `instrumentSource` resolves POSIX paths
   via `path.posix.resolve(filename)` when `filename.startsWith('/')` so NYC's
   path-key lookup matches the instrumented source key across platforms.
-- `scripts/prepare-system-mutation.mjs` and `stryker.full-unit.config.json`:
+- `scripts/prepare-system-mutation.mjs` and `test/stryker.full-unit.config.json`:
   uses `'junction'` on Windows and `'dir'` on POSIX when linking tool
   directories into the Stryker sandbox, and runs
   `node scripts/prepare-system-mutation.mjs --optional-vscode-test` as
-  `buildCommand` in `stryker.full-unit.config.json` so
+  `buildCommand` in `test/stryker.full-unit.config.json` so
   `vscode-extension/node_modules` (`@lezer/python@1.1.19`) is linked inside
   full-unit mutation sandboxes without requiring a pre-downloaded
   `vscode-extension/.vscode-test` editor cache.
@@ -351,7 +351,7 @@ Audit of the 1 remaining uncovered line in `vscode-extension/src/harness_panel.t
 - Scoped palette mutation gate (`npx stryker run stryker.config.json`):
   **94.44% (`85 / 90` killed, `5` audited equivalent mutants, `0` timeouts, `0` errors)**.
 - Targeted `vscode-extension/src/python_adapter.ts:65-81,332-390` mutation audit
-  (`npx stryker run stryker.full-unit.config.json --mutate "vscode-extension/src/python_adapter.ts:65-81,vscode-extension/src/python_adapter.ts:332-390"`):
+  (`npx stryker run test/stryker.full-unit.config.json --mutate "vscode-extension/src/python_adapter.ts:65-81,vscode-extension/src/python_adapter.ts:332-390"`):
   improved from **68.24% (`101 / 148` killed, `45` survived, `2` no-coverage)**
   to **86.52% (`122 / 141` killed, `17` survived, `2` no-coverage)** before adding
   the final 4 cases (`\r`-only multiline params, 3-line trailing-indent params,

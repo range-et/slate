@@ -3,7 +3,7 @@
 The implementation playbook for whoever builds the next phase (human or
 agent). [SLATE_HARNESS_PLAN.md](SLATE_HARNESS_PLAN.md) says *what and why*,
 [GitHub Issues](https://github.com/range-et/slate/issues) lists tasks with acceptance criteria, and
-[features.md](features.md) is the shipped inventory. This file says *how*: the
+[features.md](../features.md) is the shipped inventory. This file says *how*: the
 code map, conventions, verification recipe, learnings, and a step-by-step
 design per phase.
 
@@ -147,7 +147,7 @@ npm run package-extension              # VSIX smoke (needs network for npx vsce)
 Static verification is now checked in: `npm run verify:static` runs strict
 TypeScript checks for both active products and targeted ESLint correctness rules.
 `verify:baseline` also runs the property/snapshot tests and the scoped Stryker
-mutation gate. See [test/VERIFICATION.md](test/VERIFICATION.md) for scope and replay.
+mutation gate. See [test/VERIFICATION.md](../test/VERIFICATION.md) for scope and replay.
 
 Visual checks: start `npx vite --port 5199`, then use a Playwright script that
 stubs `window.acquireVsCodeApi` (record `postMessage` calls in
