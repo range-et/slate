@@ -1,0 +1,81 @@
+{
+  "slate": 3,
+  "name": "buildOverrideProvenance",
+  "language": "typescript",
+  "intent": "Create canonical scratchpad-override provenance metadata for a direct node override.",
+  "contract": "Return { author: 'scratchpad-override', reason: trimmed reason or 'direct override', timestampMs: finite non-negative integer (0 if invalid/negative) }.",
+  "cases": [
+    {
+      "name": "standard",
+      "inputs": {
+        "reason": "  fix edge case  ",
+        "timestampMs": 1700000000123.9
+      },
+      "expected": {
+        "author": "scratchpad-override",
+        "reason": "fix edge case",
+        "timestampMs": 1700000000123
+      }
+    },
+    {
+      "name": "defaults",
+      "inputs": {
+        "reason": "   ",
+        "timestampMs": -5
+      },
+      "expected": {
+        "author": "scratchpad-override",
+        "reason": "direct override",
+        "timestampMs": 0
+      }
+    }
+  ],
+  "check": [
+    "test('buildOverrideProvenance', () => {",
+    "    // Case \"standard\"",
+    "    const result1 = buildOverrideProvenance(\"  fix edge case  \", 1700000000123.9);",
+    "    expect(result1).toEqual({",
+    "        author: 'scratchpad-override',",
+    "        reason: 'fix edge case',",
+    "        timestampMs: 1700000000123",
+    "    });",
+    "",
+    "    // Case \"defaults\"",
+    "    const result2 = buildOverrideProvenance(\"   \", -5);",
+    "    expect(result2).toEqual({",
+    "        author: 'scratchpad-override',",
+    "        reason: 'direct override',",
+    "        timestampMs: 0",
+    "    });",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "scratchpad/buildOverrideProvenance",
+    "state": "passed",
+    "timestamp": 1797548397570,
+    "sourceHash": "sha256:ec8426777bab2ac1e6b6199ecd8d5317d5c226ae324763eebdaeea578da5ce27",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "scratchpad_core.ts",
+  "exported": true,
+  "code": [
+    "export function buildOverrideProvenance(reason: string, timestampMs: number): { author: string; reason: string; timestampMs: number } {",
+    "    const trimmedReason = reason.trim();",
+    "    const reasonValue = trimmedReason.length > 0 ? trimmedReason : 'direct override';",
+    "    const timestampValue = typeof timestampMs === 'number' && isFinite(timestampMs) && timestampMs >= 0 ",
+    "        ? Math.floor(timestampMs) ",
+    "        : 0;",
+    "    ",
+    "    return {",
+    "        author: 'scratchpad-override',",
+    "        reason: reasonValue,",
+    "        timestampMs: timestampValue",
+    "    };",
+    "}"
+  ]
+}

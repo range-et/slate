@@ -119,6 +119,45 @@
         { "from": "input:puzzle", "to": "dup.in:grid" },
         { "from": "dup.out", "to": "solver.in:grid" },
         { "from": "solver.out", "to": "output:solution" }
+      ],
+      "cases": [
+        {
+          "id": "invalid_returns_none",
+          "description": "Invalid duplicate grid returns None",
+          "inputs": { "puzzle": [[1, 1, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0]] },
+          "expected": null
+        }
+      ]
+    },
+    {
+      "flow": "solve_batch",
+      "inputs": [
+        { "name": "puzzles", "annotation": "list[list[list[int]]]" }
+      ],
+      "outputs": [
+        { "name": "solutions", "annotation": "list[list[list[int]] | None]" }
+      ],
+      "regions": [
+        {
+          "id": "each_puzzle",
+          "kind": "foreach",
+          "label": "Solve each puzzle",
+          "bodyFlow": "solve_from_copy",
+          "collectionPort": "puzzles",
+          "itemPort": "puzzle"
+        }
+      ],
+      "wires": [
+        { "from": "input:puzzles", "to": "each_puzzle.in:puzzles" },
+        { "from": "each_puzzle.out", "to": "output:solutions" }
+      ],
+      "cases": [
+        {
+          "id": "empty_batch",
+          "description": "Empty puzzle batch returns empty list",
+          "inputs": { "puzzles": [] },
+          "expected": []
+        }
       ]
     }
   ],
@@ -188,7 +227,14 @@
     "    out = sudoku_app.solve_from_copy(snapshot)",
     "    assert out is not None",
     "    assert sudoku.is_solved(out) is True",
-    "    assert snapshot == CLASSIC_PUZZLE"
+    "    assert snapshot == CLASSIC_PUZZLE",
+    "",
+    "def test_solve_batch_foreach_flow():",
+    "    bad = [[1, 1] + [0]*7] + [[0]*9 for _ in range(8)]",
+    "    results = sudoku_app.solve_batch([CLASSIC_PUZZLE, bad])",
+    "    assert len(results) == 2",
+    "    assert results[0] is not None and sudoku.is_solved(results[0]) is True",
+    "    assert results[1] is None"
   ],
   "fakeResponses": {
     "sudoku/validate_grid": "### Implementation\n```python\ndef validate_grid(grid: list[list[int]]) -> bool:\n    if not isinstance(grid, list) or len(grid) != 9:\n        return False\n    cols: list[set[int]] = [set() for _ in range(9)]\n    boxes: list[set[int]] = [set() for _ in range(9)]\n    for r, row in enumerate(grid):\n        if not isinstance(row, list) or len(row) != 9:\n            return False\n        seen_row: set[int] = set()\n        for c, val in enumerate(row):\n            if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 9:\n                return False\n            if val != 0:\n                b = (r // 3) * 3 + (c // 3)\n                if val in seen_row or val in cols[c] or val in boxes[b]:\n                    return False\n                seen_row.add(val)\n                cols[c].add(val)\n                boxes[b].add(val)\n    return True\n```\n\n### Unit Check\n```python\ndef test_validate_grid():\n    assert validate_grid([[0]*9 for _ in range(9)]) is True\n    assert validate_grid([[1]]) is False\n```",

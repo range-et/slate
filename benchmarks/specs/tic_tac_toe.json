@@ -1,0 +1,198 @@
+{
+  "name": "tic_tac_toe_app",
+  "description": "Tic-Tac-Toe core atoms composed with nested flows and branch/repeat control-flow regions",
+  "outDir": "src",
+  "stubs": [
+    {
+      "name": "ttt/is_game_active",
+      "signature": "def is_game_active(board: list[str]) -> bool",
+      "intent": "Return True iff the 9-cell board has no winner yet and still has at least one empty cell '.'.",
+      "contract": "Board is a list of 9 strings in {'.', 'X', 'O'}. Returns True iff no 3-in-a-row winner and '.' in board.",
+      "cases": [
+        { "name": "empty", "input": { "board": [".", ".", ".", ".", ".", ".", ".", ".", "."] }, "expected": true },
+        { "name": "x_won", "input": { "board": ["X", "X", "X", ".", ".", ".", ".", ".", "."] }, "expected": false },
+        { "name": "draw", "input": { "board": ["X", "O", "X", "X", "O", "O", "O", "X", "X"] }, "expected": false }
+      ]
+    },
+    {
+      "name": "ttt/check_winner",
+      "signature": "def check_winner(board: list[str]) -> str | None",
+      "intent": "Return 'X' or 'O' if that player has 3 in a row on the 3x3 board, else None.",
+      "contract": "Board has length 9 with '.', 'X', or 'O'. Checks all 8 winning lines.",
+      "cases": [
+        { "name": "none", "input": { "board": [".", ".", ".", ".", ".", ".", ".", ".", "."] }, "expected": null },
+        { "name": "row_x", "input": { "board": ["X", "X", "X", ".", ".", ".", ".", ".", "."] }, "expected": "X" },
+        { "name": "diag_o", "input": { "board": ["O", ".", ".", ".", "O", ".", ".", ".", "O"] }, "expected": "O" }
+      ]
+    },
+    {
+      "name": "ttt/next_player",
+      "signature": "def next_player(board: list[str]) -> str",
+      "intent": "Return 'X' if count('X') <= count('O'), else 'O'.",
+      "contract": "Deterministic turn order starting with 'X'.",
+      "cases": [
+        { "name": "start", "input": { "board": [".", ".", ".", ".", ".", ".", ".", ".", "."] }, "expected": "X" },
+        { "name": "after_x", "input": { "board": ["X", ".", ".", ".", ".", ".", ".", ".", "."] }, "expected": "O" }
+      ]
+    },
+    {
+      "name": "ttt/play_first_open",
+      "signature": "def play_first_open(board: list[str], mark: str) -> list[str]",
+      "intent": "Return a new board copy with mark placed in the first '.' cell, or unchanged copy if board is full.",
+      "contract": "Does not mutate input board. Places mark at lowest index where board[i] == '.'.",
+      "cases": [
+        { "name": "first_cell", "input": { "board": [".", ".", ".", ".", ".", ".", ".", ".", "."], "mark": "X" }, "expected": ["X", ".", ".", ".", ".", ".", ".", ".", "."] },
+        { "name": "second_cell", "input": { "board": ["X", ".", ".", ".", ".", ".", ".", ".", "."], "mark": "O" }, "expected": ["X", "O", ".", ".", ".", ".", ".", ".", "."] }
+      ]
+    },
+    {
+      "name": "ttt/identity_board",
+      "signature": "def identity_board(board: list[str]) -> list[str]",
+      "intent": "Return a shallow copy list(board) without modifying it.",
+      "contract": "Returns list(board).",
+      "cases": [
+        { "name": "copy", "input": { "board": ["X", "X", "X", ".", ".", ".", ".", ".", "."] }, "expected": ["X", "X", "X", ".", ".", ".", ".", ".", "."] }
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "flow": "take_turn",
+      "inputs": [
+        { "name": "board", "annotation": "list[str]" }
+      ],
+      "outputs": [
+        { "name": "board", "annotation": "list[str]" }
+      ],
+      "instances": [
+        { "id": "who", "node": "ttt/next_player" },
+        { "id": "move", "node": "ttt/play_first_open" }
+      ],
+      "wires": [
+        { "from": "input:board", "to": "who.in:board" },
+        { "from": "input:board", "to": "move.in:board" },
+        { "from": "who.out", "to": "move.in:mark" },
+        { "from": "move.out", "to": "output:board" }
+      ],
+      "cases": [
+        { "id": "first_turn", "inputs": { "board": [".", ".", ".", ".", ".", ".", ".", ".", "."] }, "expected": ["X", ".", ".", ".", ".", ".", ".", ".", "."] }
+      ]
+    },
+    {
+      "flow": "noop_turn",
+      "inputs": [
+        { "name": "board", "annotation": "list[str]" }
+      ],
+      "outputs": [
+        { "name": "board", "annotation": "list[str]" }
+      ],
+      "instances": [
+        { "id": "keep", "node": "ttt/identity_board" }
+      ],
+      "wires": [
+        { "from": "input:board", "to": "keep.in:board" },
+        { "from": "keep.out", "to": "output:board" }
+      ]
+    },
+    {
+      "flow": "guarded_turn",
+      "inputs": [
+        { "name": "board", "annotation": "list[str]" }
+      ],
+      "outputs": [
+        { "name": "board", "annotation": "list[str]" }
+      ],
+      "instances": [
+        { "id": "active", "node": "ttt/is_game_active" }
+      ],
+      "regions": [
+        {
+          "id": "if_active",
+          "kind": "branch",
+          "label": "Play only while active",
+          "conditionPort": "condition",
+          "thenFlow": "take_turn",
+          "elseFlow": "noop_turn"
+        }
+      ],
+      "wires": [
+        { "from": "input:board", "to": "active.in:board" },
+        { "from": "active.out", "to": "if_active.in:condition" },
+        { "from": "input:board", "to": "if_active.in:board" },
+        { "from": "if_active.out", "to": "output:board" }
+      ],
+      "cases": [
+        {
+          "id": "active_plays",
+          "inputs": { "board": [".", ".", ".", ".", ".", ".", ".", ".", "."] },
+          "expected": ["X", ".", ".", ".", ".", ".", ".", ".", "."]
+        },
+        {
+          "id": "finished_noops",
+          "inputs": { "board": ["X", "X", "X", ".", ".", ".", ".", ".", "."] },
+          "expected": ["X", "X", "X", ".", ".", ".", ".", ".", "."]
+        }
+      ]
+    },
+    {
+      "flow": "play_to_finish",
+      "inputs": [
+        { "name": "board", "annotation": "list[str]" }
+      ],
+      "outputs": [
+        { "name": "winner", "annotation": "str | None" }
+      ],
+      "instances": [
+        { "id": "judge", "node": "ttt/check_winner" }
+      ],
+      "regions": [
+        {
+          "id": "turns",
+          "kind": "repeat",
+          "label": "Run up to 9 guarded turns",
+          "bodyFlow": "guarded_turn",
+          "maxIterations": 9,
+          "statePorts": ["board"]
+        }
+      ],
+      "wires": [
+        { "from": "input:board", "to": "turns.in:board" },
+        { "from": "turns.out", "to": "judge.in:board" },
+        { "from": "judge.out", "to": "output:winner" }
+      ],
+      "cases": [
+        {
+          "id": "empty_board_x_wins",
+          "description": "Sequential first-open play ends with X winning on diagonal",
+          "inputs": { "board": [".", ".", ".", ".", ".", ".", ".", ".", "."] },
+          "expected": "X"
+        }
+      ]
+    }
+  ],
+  "pytestSource": [
+    "import os",
+    "import sys",
+    "",
+    "SRC_DIR = os.path.join(os.path.dirname(__file__), 'src')",
+    "if SRC_DIR not in sys.path:",
+    "    sys.path.insert(0, SRC_DIR)",
+    "",
+    "import tic_tac_toe_app",
+    "",
+    "def test_guarded_turn_branch_flow():",
+    "    assert tic_tac_toe_app.guarded_turn(['.'] * 9) == ['X'] + ['.'] * 8",
+    "    won = ['X', 'X', 'X'] + ['.'] * 6",
+    "    assert tic_tac_toe_app.guarded_turn(won) == won",
+    "",
+    "def test_play_to_finish_repeat_branch_flow():",
+    "    assert tic_tac_toe_app.play_to_finish(['.'] * 9) == 'X'"
+  ],
+  "fakeResponses": {
+    "ttt/is_game_active": "### Implementation\n```python\ndef is_game_active(board: list[str]) -> bool:\n    lines = ((0,1,2),(3,4,5),(6,7,8),(0,3,6),(1,4,7),(2,5,8),(0,4,8),(2,4,6))\n    for a, b, c in lines:\n        if board[a] != '.' and board[a] == board[b] == board[c]:\n            return False\n    return '.' in board\n```\n\n### Unit Check\n```python\ndef test_is_game_active():\n    assert is_game_active(['.'] * 9) is True\n    assert is_game_active(['X', 'X', 'X'] + ['.'] * 6) is False\n```",
+    "ttt/check_winner": "### Implementation\n```python\ndef check_winner(board: list[str]) -> str | None:\n    lines = ((0,1,2),(3,4,5),(6,7,8),(0,3,6),(1,4,7),(2,5,8),(0,4,8),(2,4,6))\n    for a, b, c in lines:\n        if board[a] != '.' and board[a] == board[b] == board[c]:\n            return board[a]\n    return None\n```\n\n### Unit Check\n```python\ndef test_check_winner():\n    assert check_winner(['.'] * 9) is None\n    assert check_winner(['X', 'X', 'X'] + ['.'] * 6) == 'X'\n```",
+    "ttt/next_player": "### Implementation\n```python\ndef next_player(board: list[str]) -> str:\n    return 'X' if board.count('X') <= board.count('O') else 'O'\n```\n\n### Unit Check\n```python\ndef test_next_player():\n    assert next_player(['.'] * 9) == 'X'\n    assert next_player(['X'] + ['.'] * 8) == 'O'\n```",
+    "ttt/play_first_open": "### Implementation\n```python\ndef play_first_open(board: list[str], mark: str) -> list[str]:\n    out = list(board)\n    for i, cell in enumerate(out):\n        if cell == '.':\n            out[i] = mark\n            break\n    return out\n```\n\n### Unit Check\n```python\ndef test_play_first_open():\n    b = ['.'] * 9\n    assert play_first_open(b, 'X')[0] == 'X'\n    assert b[0] == '.'\n```",
+    "ttt/identity_board": "### Implementation\n```python\ndef identity_board(board: list[str]) -> list[str]:\n    return list(board)\n```\n\n### Unit Check\n```python\ndef test_identity_board():\n    b = ['X'] + ['.'] * 8\n    assert identity_board(b) == b\n```"
+  }
+}

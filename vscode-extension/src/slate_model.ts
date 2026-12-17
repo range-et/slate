@@ -60,7 +60,7 @@ export interface SlateConfig {
     slate: 3;
     name: string;
     language: string;
-    compile?: { outDir: string };
+    compile?: { outDir: string; emitInitPy?: boolean };
     /** Read-only library files (relative to the project root), callable from flows and refs. */
     library?: string[];
     /** Optional Python interpreter path (e.g. ".venv/bin/python" or ".venv/Scripts/python.exe"). */
@@ -519,7 +519,13 @@ export function parseConfig(text: string): SlateConfig {
         if (!isRecord(value.compile) || typeof value.compile.outDir !== 'string') {
             throw new SlateFormatError('slate.json compile.outDir must be a string');
         }
-        config.compile = { outDir: value.compile.outDir };
+        config.compile = {
+            outDir: value.compile.outDir,
+            ...(value.compile.emitInitPy === true ? { emitInitPy: true } : {}),
+        };
+        if (value.compile.emitInitPy !== undefined && typeof value.compile.emitInitPy !== 'boolean') {
+            throw new SlateFormatError('slate.json compile.emitInitPy must be true or false');
+        }
     }
     if (value.library !== undefined) config.library = stringList(value.library, 'slate.json library');
     if (value.pythonPath !== undefined) config.pythonPath = parsePythonPath(value.pythonPath);
@@ -536,7 +542,12 @@ export function serializeConfig(config: SlateConfig): string {
         name: config.name,
         language: config.language,
     };
-    if (config.compile !== undefined) value.compile = { outDir: config.compile.outDir };
+    if (config.compile !== undefined) {
+        value.compile = {
+            outDir: config.compile.outDir,
+            ...(config.compile.emitInitPy === true ? { emitInitPy: true } : {}),
+        };
+    }
     if (config.library !== undefined) value.library = config.library;
     if (config.pythonPath !== undefined) value.pythonPath = parsePythonPath(config.pythonPath);
     if (config.ci !== undefined) value.ci = parseCiConfig(config.ci);

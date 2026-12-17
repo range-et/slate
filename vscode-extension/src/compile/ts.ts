@@ -1278,7 +1278,11 @@ export function flowToTsNode(
             ? `: ${annotations.length === 1 ? annotations[0] : `[${annotations.join(', ')}]`}`
             : '';
 
-    const code = [`export function ${flow.name}(${parameters})${returns} {`, ...body, `}`];
+    const tsReturns = flow.async === true && returns
+        ? `: Promise<${returns.slice(2)}>`
+        : returns;
+    const asyncKeyword = flow.async === true ? 'async ' : '';
+    const code = [`export ${asyncKeyword}function ${flow.name}(${parameters})${tsReturns} {`, ...body, `}`];
     const used = tsIdentifierNames(code.join('\n'));
     const regionTargets = (flow.regions ?? [])
         .flatMap(r => {

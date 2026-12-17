@@ -1,0 +1,65 @@
+{
+  "slate": 3,
+  "name": "classifyGlueSeverity",
+  "language": "typescript",
+  "intent": "Classify a glue-atom score into none, consider, or strong lift-to-flow recommendation.",
+  "contract": "Return 'strong' when usesCount >= 3 and score >= 60; 'consider' when usesCount >= 2 and score >= 30; otherwise 'none'.",
+  "cases": [
+    {
+      "name": "strong",
+      "inputs": {
+        "score": 75,
+        "usesCount": 3
+      },
+      "expected": "strong"
+    },
+    {
+      "name": "consider",
+      "inputs": {
+        "score": 40,
+        "usesCount": 2
+      },
+      "expected": "consider"
+    },
+    {
+      "name": "none",
+      "inputs": {
+        "score": 25,
+        "usesCount": 2
+      },
+      "expected": "none"
+    }
+  ],
+  "check": [
+    "test('classifyGlueSeverity', () => {",
+    "    expect(classifyGlueSeverity(75, 3)).toBe('strong');",
+    "    expect(classifyGlueSeverity(40, 2)).toBe('consider');",
+    "    expect(classifyGlueSeverity(25, 2)).toBe('none');",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "composition/classifyGlueSeverity",
+    "state": "passed",
+    "timestamp": 1797548390736,
+    "sourceHash": "sha256:87417c56098c66d6fca364eace3d57dff6fe37d2f62eeffe41cc6c3bce9ff815",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "composition_audit_core.ts",
+  "exported": true,
+  "code": [
+    "export function classifyGlueSeverity(score: number, usesCount: number): 'none' | 'consider' | 'strong' {",
+    "    if (usesCount >= 3 && score >= 60) {",
+    "        return 'strong';",
+    "    }",
+    "    if (usesCount >= 2 && score >= 30) {",
+    "        return 'consider';",
+    "    }",
+    "    return 'none';",
+    "}"
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "slate": 3,
+  "name": "computeGrasshopperRatio",
+  "language": "typescript",
+  "intent": "Compute the ratio of composed flows to atomic nodes rounded to 3 decimal places.",
+  "contract": "Return 0 if either input is non-finite, flowsWired < 0, or totalAtoms <= 0; otherwise return Math.round((flowsWired / totalAtoms) * 1000) / 1000.",
+  "cases": [
+    {
+      "name": "normal",
+      "inputs": {
+        "flowsWired": 4,
+        "totalAtoms": 5
+      },
+      "expected": 0.8
+    },
+    {
+      "name": "zero_atoms",
+      "inputs": {
+        "flowsWired": 2,
+        "totalAtoms": 0
+      },
+      "expected": 0
+    },
+    {
+      "name": "rounded",
+      "inputs": {
+        "flowsWired": 2,
+        "totalAtoms": 9
+      },
+      "expected": 0.222
+    }
+  ],
+  "check": [
+    "test('computeGrasshopperRatio', () => {",
+    "    expect(computeGrasshopperRatio(4, 5)).toBe(0.8);",
+    "    expect(computeGrasshopperRatio(2, 0)).toBe(0);",
+    "    expect(computeGrasshopperRatio(2, 9)).toBe(0.222);",
+    "    expect(computeGrasshopperRatio(Infinity, 5)).toBe(0);",
+    "    expect(computeGrasshopperRatio(4, -1)).toBe(0);",
+    "    expect(computeGrasshopperRatio(-1, 5)).toBe(0);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "benchmark/computeGrasshopperRatio",
+    "state": "passed",
+    "timestamp": 1797548391756,
+    "sourceHash": "sha256:1a7871f4390778cea79cd379686f2fae54d48afbce821058b75b3ef7147d58c5",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "benchmark_compare_core.ts",
+  "exported": true,
+  "code": [
+    "export function computeGrasshopperRatio(flowsWired: number, totalAtoms: number): number {",
+    "    if (!Number.isFinite(flowsWired) || !Number.isFinite(totalAtoms) || flowsWired < 0 || totalAtoms <= 0) {",
+    "        return 0;",
+    "    }",
+    "    const ratio = flowsWired / totalAtoms;",
+    "    return Math.round(ratio * 1000) / 1000;",
+    "}"
+  ]
+}

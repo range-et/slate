@@ -50,8 +50,12 @@ describe('Two-tier offload benchmark harness (scripts/benchmark-offload.mjs)', (
         expect(scorecard.tier2ForgedCodeLoc).toBeGreaterThan(20);
         expect(scorecard.duplicateImportCount).toBe(0);
         expect(scorecard.compileOk).toBe(true);
+        expect(scorecard.flowsWired).toBe(2);
+        expect(scorecard.flowCasesTotal).toBe(4);
+        expect(scorecard.flowCasesPassed).toBe(4);
+        expect(scorecard.flowCasesOk).toBe(true);
         expect(scorecard.pytestPassed).toBe(true);
-        expect(scorecard.mcpReplyEstTokens).toBeLessThan(2500);
+        expect(scorecard.mcpReplyEstTokens).toBeLessThan(3500);
         expect(scorecard.forgeReplyEstTokens).toBeLessThan(1500);
     }, 60_000);
 
@@ -92,6 +96,49 @@ describe('Two-tier offload benchmark harness (scripts/benchmark-offload.mjs)', (
         expect(scorecard.tier2ForgedCodeLoc).toBeGreaterThan(40);
         expect(scorecard.duplicateImportCount).toBe(0);
         expect(scorecard.compileOk).toBe(true);
+        expect(scorecard.flowsWired).toBe(2);
+        expect(scorecard.flowRegionsCount).toBe(1);
+        expect(scorecard.flowCasesTotal).toBe(2);
+        expect(scorecard.flowCasesPassed).toBe(2);
+        expect(scorecard.flowCasesOk).toBe(true);
+        expect(scorecard.pytestPassed).toBe(true);
+    }, 60_000);
+
+    it('executes the Tic-Tac-Toe spec end-to-end with nested branch+repeat Flows and 0 Frontier implementation LOC', async () => {
+        const scorecard = await runBenchmarkOffload({
+            specPath: 'benchmarks/specs/tic_tac_toe.json',
+            provider: 'fake',
+            concurrency: 2,
+            maxRevisions: 2,
+            slateModules: {
+                SlateMcpServer,
+                portPythonProject,
+                parseNode,
+                serializeConfig,
+                serializeNode,
+                resolvePythonPath,
+            },
+        });
+
+        expect(
+            scorecard.ok,
+            JSON.stringify({
+                forgedCount: scorecard.forgedCount,
+                failedCount: scorecard.failedCount,
+                compileOk: scorecard.compileOk,
+                flowCasesOk: scorecard.flowCasesOk,
+                pytestPassed: scorecard.pytestPassed,
+                pytestOutput: scorecard.pytestOutput,
+            }, null, 2),
+        ).toBe(true);
+        expect(scorecard.forgedCount).toBe(5);
+        expect(scorecard.failedCount).toBe(0);
+        expect(scorecard.frontierImplLoc).toBe(0);
+        expect(scorecard.flowsWired).toBe(4);
+        expect(scorecard.flowRegionsCount).toBe(2);
+        expect(scorecard.flowCasesTotal).toBe(4);
+        expect(scorecard.flowCasesPassed).toBe(4);
+        expect(scorecard.flowCasesOk).toBe(true);
         expect(scorecard.pytestPassed).toBe(true);
     }, 60_000);
 

@@ -2,7 +2,11 @@
   "name": "slate",
   "version": "1.0.0",
   "description": "Slate: a visual node canvas for composing Python with local LLMs (VS Code custom editor + web showcase)",
+  "bin": {
+    "slate": "./scripts/slate-cli.mjs"
+  },
   "scripts": {
+    "slate": "node scripts/slate-cli.mjs",
     "clean": "rimraf dist/",
     "prebuild": "npm run clean",
     "build": "vite build",
@@ -23,6 +27,7 @@
     "verify:launch": "npm run verify:baseline && npm run test:qa",
     "package-extension": "node scripts/package-extension.js",
     "benchmark:offload": "node scripts/benchmark-offload.mjs --spec benchmarks/specs/sci_calc.json --provider fake",
+    "benchmark:suite": "node scripts/benchmark-offload.mjs --suite all --provider fake",
     "demo:llama": "bash scripts/start-llama-demo.sh",
     "typecheck": "tsc -p tsconfig.json && tsc -p vscode-extension/tsconfig.json --noEmit",
     "lint": "eslint src/harness vscode-extension/src --max-warnings 0",

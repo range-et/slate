@@ -11,5 +11,19 @@
     "model": "qwen/qwen3-coder-next",
     "apiKeyEnv": "OPENROUTER_API_KEY",
     "concurrency": 6
+  },
+  "forge": {
+    "policy": {
+      "candidates": 2,
+      "autoMerge": true,
+      "reviewer": {
+        "enabled": true,
+        "provider": "jev",
+        "endpoint": "https://openrouter.ai/api/alpha/decisions",
+        "model": "typesafe/jev-1.14",
+        "apiKeyEnv": "OPENROUTER_API_KEY",
+        "when": "always"
+      }
+    }
   }
 }

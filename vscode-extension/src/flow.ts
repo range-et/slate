@@ -22,7 +22,7 @@ import type {
 export const FLOWS_DIR = 'slate/flows';
 /** The root canvas's data wires live in this flow. */
 export const MAIN_FLOW = 'main';
-const FLOW_KEYS = ['slate', 'name', 'inputs', 'outputs', 'instances', 'wires', 'cases', 'regions'];
+const FLOW_KEYS = ['slate', 'name', 'inputs', 'outputs', 'instances', 'wires', 'cases', 'regions', 'async'];
 const FLOW_INSTANCE_ID = /^[A-Za-z0-9_:/-]+$/;
 const FLOW_REGION_ID = /^[A-Za-z0-9_-]+$/;
 
@@ -211,6 +211,10 @@ export function parseFlow(text: string): SlateFlow {
             error: typeof c.error === 'string' ? c.error : undefined,
         };
     }) : undefined;
+    const isAsync = value.async === true ? true : undefined;
+    if (value.async !== undefined && typeof value.async !== 'boolean') {
+        throw new FlowFormatError('flow "async" must be true or false');
+    }
     return {
         name: value.name,
         inputs: ports(value.inputs, 'inputs'),
@@ -218,6 +222,7 @@ export function parseFlow(text: string): SlateFlow {
         instances: parsedInstances,
         wires: (wires as FlowWire[]).map(wire => ({ from: wire.from, to: wire.to })),
         ...(parsedRegions ? { regions: parsedRegions } : {}),
+        ...(isAsync ? { async: true } : {}),
         cases: parsedCases,
         extra,
     };
@@ -237,6 +242,9 @@ export function serializeFlow(flow: SlateFlow): string {
     }
     if (flow.cases && flow.cases.length > 0) {
         obj.cases = flow.cases;
+    }
+    if (flow.async === true) {
+        obj.async = true;
     }
     Object.assign(obj, flow.extra);
     return `${JSON.stringify(obj, null, 2)}\n`;

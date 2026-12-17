@@ -1,0 +1,67 @@
+{
+  "slate": 3,
+  "name": "scoreGlueCandidate",
+  "language": "typescript",
+  "intent": "Score how strongly an atomic node behaves like imperative glue that should be lifted into a Flow.",
+  "contract": "Return 0 if usesCount < 2 or codeLines <= 0 or non-finite. Otherwise compute base = min(70, usesCount * 15) + min(25, Math.round((usesCount / codeLines) * 100)) + (isOrchestrator ? 10 : 0), clamped to integer [0, 100].",
+  "cases": [
+    {
+      "name": "leaf_atom",
+      "inputs": {
+        "usesCount": 1,
+        "codeLines": 10,
+        "isOrchestrator": false
+      },
+      "expected": 0
+    },
+    {
+      "name": "glue_atom",
+      "inputs": {
+        "usesCount": 4,
+        "codeLines": 8,
+        "isOrchestrator": true
+      },
+      "expected": 95
+    },
+    {
+      "name": "moderate",
+      "inputs": {
+        "usesCount": 2,
+        "codeLines": 20,
+        "isOrchestrator": false
+      },
+      "expected": 40
+    }
+  ],
+  "check": [
+    "test('scoreGlueCandidate', () => {",
+    "    expect(scoreGlueCandidate(1, 10, false)).toBe(0);",
+    "    expect(scoreGlueCandidate(4, 8, true)).toBe(95);",
+    "    expect(scoreGlueCandidate(2, 20, false)).toBe(40);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "composition/scoreGlueCandidate",
+    "state": "passed",
+    "timestamp": 1797548394068,
+    "sourceHash": "sha256:1ab05d411748b313bdf119838d7a7dbe9e04476db1493848f8a614eafffcfa27",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "composition_audit_core.ts",
+  "exported": true,
+  "code": [
+    "export function scoreGlueCandidate(usesCount: number, codeLines: number, isOrchestrator: boolean): number {",
+    "    if (usesCount < 2 || codeLines <= 0 || !Number.isFinite(usesCount) || !Number.isFinite(codeLines)) {",
+    "        return 0;",
+    "    }",
+    "",
+    "    const base = Math.min(70, usesCount * 15) + Math.min(25, Math.round((usesCount / codeLines) * 100)) + (isOrchestrator ? 10 : 0);",
+    "    return Math.max(0, Math.min(100, Math.round(base)));",
+    "}"
+  ]
+}
