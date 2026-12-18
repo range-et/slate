@@ -77,6 +77,7 @@ export interface SlateMcpServerOptions {
     isTrusted?: boolean;
     approvedCredentialPairings?: ReadonlySet<string> | readonly string[];
     allowedWorkspaces?: readonly string[];
+    versionManifestUrl?: string;
     bridgeDir?: string;
 }
 
@@ -1210,14 +1211,10 @@ const RAW_MCP_TOOLS = [
     },
     {
         name: 'slate_check_updates',
-        description: 'Check local Slate version against the project slate.json slateToolVersion and the master version manifest on GitHub Pages; flags when the agent should ask the user to update.',
+        description: 'Check local Slate version against the project slate.json slateToolVersion and the official GitHub Pages master version manifest; flags when the agent should ask the user to update.',
         inputSchema: {
             type: 'object',
             properties: {
-                manifestUrl: {
-                    type: 'string',
-                    description: 'Optional override URL for the master version.json manifest (defaults to https://range-et.github.io/slate/version.json; must be https or localhost).',
-                },
                 skipRemote: {
                     type: 'boolean',
                     description: 'When true, skips the remote HTTP fetch and only compares local vs project slate.json version.',
@@ -4217,7 +4214,6 @@ export class SlateMcpServer {
 
     /** Tool: slate_check_updates */
     async toolCheckUpdates(args: {
-        manifestUrl?: string;
         skipRemote?: boolean;
         timeoutMs?: number;
     }): Promise<Record<string, unknown>> {
@@ -4225,19 +4221,18 @@ export class SlateMcpServer {
         const config = rawConfig ? parseConfig(rawConfig) : undefined;
         const projectVersion = config?.slateToolVersion ?? '';
 
-        const manifestUrl = typeof args.manifestUrl === 'string' && args.manifestUrl.trim()
-            ? args.manifestUrl.trim()
-            : SLATE_MASTER_VERSION_URL;
+        // Only the hardcoded official URL or an operator-supplied server option is permitted (never caller-chosen URLs).
+        const manifestUrl = this.options?.versionManifestUrl?.trim() || SLATE_MASTER_VERSION_URL;
         let parsedUrl: URL;
         try {
             parsedUrl = new URL(manifestUrl);
         } catch {
-            throw new Error(`Invalid manifestUrl: "${manifestUrl}".`);
+            throw new Error(`Invalid configured versionManifestUrl: "${manifestUrl}".`);
         }
         const isLocalHttp = parsedUrl.protocol === 'http:'
             && (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost');
         if (parsedUrl.protocol !== 'https:' && !isLocalHttp) {
-            throw new Error(`Refusing non-HTTPS manifestUrl "${manifestUrl}" (only https:// or localhost http:// is allowed).`);
+            throw new Error(`Refusing non-HTTPS versionManifestUrl "${manifestUrl}".`);
         }
 
         let remoteVersion = '';
@@ -4245,36 +4240,69 @@ export class SlateMcpServer {
         let releaseUrl: string | null = 'https://github.com/range-et/slate/releases';
         let fetchError: string | undefined;
 
+        const MAX_MANIFEST_BYTES = 65_536;
         if (args.skipRemote !== true) {
-            const timeoutMs = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
-                ? Math.min(15_000, Math.floor(args.timeoutMs))
-                : 4000;
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), timeoutMs);
-            try {
-                const resp = await fetch(manifestUrl, {
-                    method: 'GET',
-                    headers: { Accept: 'application/json' },
-                    signal: controller.signal,
-                });
-                if (resp.ok) {
-                    const data = (await resp.json()) as Record<string, unknown>;
-                    if (typeof data.slateToolVersion === 'string') {
-                        remoteVersion = data.slateToolVersion.trim();
+            if (!this.isWorkspaceTrusted()) {
+                fetchError = 'remote check skipped in untrusted workspace';
+            } else {
+                const timeoutMs = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
+                    ? Math.min(15_000, Math.floor(args.timeoutMs))
+                    : 4000;
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), timeoutMs);
+                try {
+                    const resp = await fetch(manifestUrl, {
+                        method: 'GET',
+                        headers: { Accept: 'application/json' },
+                        redirect: 'error',
+                        signal: controller.signal,
+                    });
+                    if (!resp.ok) {
+                        fetchError = `HTTP ${resp.status}`;
+                    } else {
+                        const contentLen = Number(resp.headers.get('content-length') ?? '0');
+                        if (Number.isFinite(contentLen) && contentLen > MAX_MANIFEST_BYTES) {
+                            fetchError = `manifest exceeds ${MAX_MANIFEST_BYTES} byte cap`;
+                        } else {
+                            const reader = resp.body?.getReader();
+                            let text = '';
+                            if (reader) {
+                                const decoder = new TextDecoder();
+                                let totalBytes = 0;
+                                for (;;) {
+                                    const { done, value } = await reader.read();
+                                    if (done) break;
+                                    totalBytes += value.byteLength;
+                                    if (totalBytes > MAX_MANIFEST_BYTES) {
+                                        await reader.cancel().catch(() => {});
+                                        throw new Error(`manifest exceeds ${MAX_MANIFEST_BYTES} byte cap`);
+                                    }
+                                    text += decoder.decode(value, { stream: true });
+                                }
+                                text += decoder.decode();
+                            } else {
+                                text = await resp.text();
+                                if (Buffer.byteLength(text, 'utf8') > MAX_MANIFEST_BYTES) {
+                                    throw new Error(`manifest exceeds ${MAX_MANIFEST_BYTES} byte cap`);
+                                }
+                            }
+                            const data = JSON.parse(text) as Record<string, unknown>;
+                            if (typeof data.slateToolVersion === 'string') {
+                                remoteVersion = data.slateToolVersion.trim();
+                            }
+                            if (typeof data.schemaVersion === 'number') {
+                                remoteSchemaVersion = data.schemaVersion;
+                            }
+                            if (typeof data.releaseUrl === 'string' && data.releaseUrl.startsWith('https://')) {
+                                releaseUrl = data.releaseUrl;
+                            }
+                        }
                     }
-                    if (typeof data.schemaVersion === 'number') {
-                        remoteSchemaVersion = data.schemaVersion;
-                    }
-                    if (typeof data.releaseUrl === 'string') {
-                        releaseUrl = data.releaseUrl;
-                    }
-                } else {
-                    fetchError = `HTTP ${resp.status}`;
+                } catch (err) {
+                    fetchError = err instanceof Error ? err.message : String(err);
+                } finally {
+                    clearTimeout(timer);
                 }
-            } catch (err) {
-                fetchError = err instanceof Error ? err.message : String(err);
-            } finally {
-                clearTimeout(timer);
             }
         }
 

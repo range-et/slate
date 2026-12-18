@@ -85,25 +85,29 @@ describe('Slate Master Version Manifest & slate_check_updates', () => {
         expect(SLATE_MCP_INSTRUCTIONS).toContain('slate_check_updates');
     });
 
-    it('reports up_to_date, update_available, project_mismatch, offline, and blocks non-HTTPS non-localhost URLs', async () => {
+    it('reports up_to_date, update_available, project_mismatch, offline, untrusted skip, and enforces 64KB byte cap', async () => {
         const wsCurrent = await makeProject(SLATE_TOOL_VERSION);
         const wsOld = await makeProject('0.1.0');
 
         const urlSame = await startManifestServer({ slateToolVersion: SLATE_TOOL_VERSION, schemaVersion: 3 });
         const urlNewer = await startManifestServer({ slateToolVersion: '0.9.0', schemaVersion: 3 });
+        const urlHuge = await startManifestServer({ slateToolVersion: '0.9.0', padding: 'x'.repeat(80_000) });
 
-        const srvCurrent = new SlateMcpServer(wsCurrent);
-        const srvOld = new SlateMcpServer(wsOld);
+        const srvSame = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlSame });
+        const srvNewer = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlNewer });
+        const srvOld = new SlateMcpServer(wsOld, undefined, { isTrusted: true, versionManifestUrl: urlSame });
+        const srvUntrusted = new SlateMcpServer(wsCurrent, undefined, { isTrusted: false, versionManifestUrl: urlNewer });
+        const srvHuge = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlHuge });
         try {
             // up_to_date
-            const up = await srvCurrent.callTool('slate_check_updates', { manifestUrl: urlSame });
+            const up = await srvSame.callTool('slate_check_updates', {});
             expect(up.isError, up.content[0].text).toBe(false);
             const upJson = JSON.parse(up.content[0].text);
             expect(upJson.status).toBe('up_to_date');
             expect(upJson.askUserToUpdate).toBe(false);
 
             // update_available
-            const newer = await srvCurrent.callTool('slate_check_updates', { manifestUrl: urlNewer });
+            const newer = await srvNewer.callTool('slate_check_updates', {});
             expect(newer.isError, newer.content[0].text).toBe(false);
             const newerJson = JSON.parse(newer.content[0].text);
             expect(newerJson.status).toBe('update_available');
@@ -111,26 +115,38 @@ describe('Slate Master Version Manifest & slate_check_updates', () => {
             expect(newerJson.remoteVersion).toBe('0.9.0');
 
             // project_mismatch
-            const mismatch = await srvOld.callTool('slate_check_updates', { manifestUrl: urlSame });
+            const mismatch = await srvOld.callTool('slate_check_updates', {});
             expect(mismatch.isError, mismatch.content[0].text).toBe(false);
             const mismatchJson = JSON.parse(mismatch.content[0].text);
             expect(mismatchJson.status).toBe('project_mismatch');
             expect(mismatchJson.askUserToUpdate).toBe(true);
 
             // offline (skipRemote)
-            const offline = await srvCurrent.callTool('slate_check_updates', { skipRemote: true });
+            const offline = await srvSame.callTool('slate_check_updates', { skipRemote: true });
             expect(offline.isError, offline.content[0].text).toBe(false);
             const offlineJson = JSON.parse(offline.content[0].text);
             expect(offlineJson.status).toBe('offline');
             expect(offlineJson.askUserToUpdate).toBe(false);
 
-            // SSRF guard: reject non-HTTPS non-localhost URL
-            const ssrf = await srvCurrent.callTool('slate_check_updates', { manifestUrl: 'http://169.254.169.254/latest/meta-data' });
-            expect(ssrf.isError).toBe(true);
-            expect(ssrf.content[0].text).toMatch(/non-HTTPS/i);
+            // untrusted workspace skips remote fetch (Greptile P1 Security)
+            const untrusted = await srvUntrusted.callTool('slate_check_updates', {});
+            expect(untrusted.isError, untrusted.content[0].text).toBe(false);
+            const untrustedJson = JSON.parse(untrusted.content[0].text);
+            expect(untrustedJson.status).toBe('offline');
+            expect(untrustedJson.fetchError).toMatch(/untrusted/i);
+
+            // oversized manifest body (>64KB) rejected cleanly (Greptile P2 Security)
+            const huge = await srvHuge.callTool('slate_check_updates', {});
+            expect(huge.isError, huge.content[0].text).toBe(false);
+            const hugeJson = JSON.parse(huge.content[0].text);
+            expect(hugeJson.status).toBe('offline');
+            expect(hugeJson.fetchError).toMatch(/byte cap/i);
         } finally {
-            srvCurrent.close();
+            srvSame.close();
+            srvNewer.close();
             srvOld.close();
+            srvUntrusted.close();
+            srvHuge.close();
         }
     });
 });
