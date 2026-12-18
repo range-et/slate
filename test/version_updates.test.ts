@@ -149,4 +149,70 @@ describe('Slate Master Version Manifest & slate_check_updates', () => {
             srvHuge.close();
         }
     });
+
+    it('rejects invalid SemVer manifests and handles HTTP 500, timeout, and failed fetch with project mismatch', async () => {
+        const wsCurrent = await makeProject(SLATE_TOOL_VERSION);
+        const wsOld = await makeProject('0.1.0');
+
+        const urlInvalid = await startManifestServer({ slateToolVersion: 'latest', schemaVersion: 3 });
+        const url500 = await new Promise<string>((resolve, reject) => {
+            const srv = http.createServer((_req, res) => {
+                res.writeHead(500, { 'Content-Type': 'text/plain' });
+                res.end('Internal Server Error');
+            });
+            srv.on('error', reject);
+            srv.listen(0, '127.0.0.1', () => {
+                servers.push(srv);
+                const addr = srv.address();
+                resolve(`http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}/version.json`);
+            });
+        });
+        const urlSlow = await new Promise<string>((resolve, reject) => {
+            const srv = http.createServer((_req, res) => {
+                const t = setTimeout(() => {
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ slateToolVersion: SLATE_TOOL_VERSION }));
+                }, 400);
+                t.unref();
+            });
+            srv.on('error', reject);
+            srv.listen(0, '127.0.0.1', () => {
+                servers.push(srv);
+                const addr = srv.address();
+                resolve(`http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}/version.json`);
+            });
+        });
+
+        const srvInvalid = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlInvalid });
+        const srv500 = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: url500 });
+        const srv500Old = new SlateMcpServer(wsOld, undefined, { isTrusted: true, versionManifestUrl: url500 });
+        const srvSlow = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlSlow });
+        try {
+            // Invalid SemVer ("latest") must NOT look up_to_date
+            const inv = JSON.parse((await srvInvalid.callTool('slate_check_updates', {})).content[0].text);
+            expect(inv.status).toBe('offline');
+            expect(inv.fetchError).toMatch(/SemVer/i);
+
+            // HTTP 500 falls back to offline
+            const err500 = JSON.parse((await srv500.callTool('slate_check_updates', {})).content[0].text);
+            expect(err500.status).toBe('offline');
+            expect(err500.fetchError).toBe('HTTP 500');
+
+            // HTTP 500 with mismatched project pin still flags project_mismatch
+            const err500Old = JSON.parse((await srv500Old.callTool('slate_check_updates', {})).content[0].text);
+            expect(err500Old.status).toBe('project_mismatch');
+            expect(err500Old.askUserToUpdate).toBe(true);
+            expect(err500Old.fetchError).toBe('HTTP 500');
+
+            // Request timeout falls back to offline cleanly
+            const slow = JSON.parse((await srvSlow.callTool('slate_check_updates', { timeoutMs: 50 })).content[0].text);
+            expect(slow.status).toBe('offline');
+            expect(slow.fetchError).toBeTruthy();
+        } finally {
+            srvInvalid.close();
+            srv500.close();
+            srv500Old.close();
+            srvSlow.close();
+        }
+    });
 });

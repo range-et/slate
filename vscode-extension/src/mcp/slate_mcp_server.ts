@@ -4287,10 +4287,13 @@ export class SlateMcpServer {
                                 }
                             }
                             const data = JSON.parse(text) as Record<string, unknown>;
-                            if (typeof data.slateToolVersion === 'string') {
+                            const SEMVER_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+                            if (typeof data.slateToolVersion === 'string' && SEMVER_RE.test(data.slateToolVersion.trim())) {
                                 remoteVersion = data.slateToolVersion.trim();
+                            } else {
+                                fetchError = 'invalid manifest: slateToolVersion must be a SemVer string (e.g. "0.2.0")';
                             }
-                            if (typeof data.schemaVersion === 'number') {
+                            if (typeof data.schemaVersion === 'number' && Number.isInteger(data.schemaVersion)) {
                                 remoteSchemaVersion = data.schemaVersion;
                             }
                             if (typeof data.releaseUrl === 'string' && data.releaseUrl.startsWith('https://')) {
