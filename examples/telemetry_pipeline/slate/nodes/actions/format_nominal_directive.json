@@ -1,0 +1,68 @@
+{
+  "slate": 3,
+  "name": "format_nominal_directive",
+  "intent": "Format a structured NOMINAL directive payload for an acceptable telemetry frame.",
+  "contract": "Validate frame_index >= 0 and risk_score is finite in [0.0, 100.0] (raise ValueError otherwise). Return {'status': 'NOMINAL', 'frame_id': f'frame-{frame_index}', 'risk_score': round(float(risk_score), 2), 'recommended_action': 'continue_mission'}.",
+  "cases": [
+    {
+      "id": "nominal_frame_0",
+      "inputs": {
+        "frame_index": 0,
+        "risk_score": 12.344
+      },
+      "expected": {
+        "status": "NOMINAL",
+        "frame_id": "frame-0",
+        "risk_score": 12.34,
+        "recommended_action": "continue_mission"
+      }
+    },
+    {
+      "id": "reject_invalid_risk",
+      "code": "with pytest.raises(ValueError):\n    format_nominal_directive(0, -5.0)"
+    }
+  ],
+  "check": [
+    "def test_format_nominal_directive():",
+    "    # Case \"nominal_frame_0\"",
+    "    result = format_nominal_directive(0, 12.344)",
+    "    assert result[\"status\"] == \"NOMINAL\"",
+    "    assert result[\"frame_id\"] == \"frame-0\"",
+    "    assert result[\"risk_score\"] == pytest.approx(12.34, abs=1e-6)",
+    "    assert result[\"recommended_action\"] == \"continue_mission\"",
+    "    ",
+    "    # Case \"reject_invalid_risk\"",
+    "    with pytest.raises(ValueError):",
+    "        format_nominal_directive(0, -5.0)"
+  ],
+  "verification": {
+    "nodeId": "actions/format_nominal_directive",
+    "state": "passed",
+    "timestamp": 1797557752853,
+    "sourceHash": "sha256:39beafddb3c153f844952899dd17170aedae3fc37d6877d9b4550b0e3b026d9b",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2,
+    "diagnostics": [
+      "Pytest passed; mutmut mutation testing skipped (mutmut requires Linux/WSL environment)."
+    ]
+  },
+  "describedBy": "human",
+  "locked": false,
+  "imports": [
+    "import math"
+  ],
+  "code": [
+    "def format_nominal_directive(frame_index: int, risk_score: float) -> dict[str, object]:",
+    "    if frame_index < 0:",
+    "        raise ValueError(\"frame_index must be non-negative\")",
+    "    if not math.isfinite(risk_score) or risk_score < 0.0 or risk_score > 100.0:",
+    "        raise ValueError(\"risk_score must be finite and in [0.0, 100.0]\")",
+    "    return {",
+    "        'status': 'NOMINAL',",
+    "        'frame_id': f'frame-{frame_index}',",
+    "        'risk_score': round(float(risk_score), 2),",
+    "        'recommended_action': 'continue_mission'",
+    "    }"
+  ]
+}

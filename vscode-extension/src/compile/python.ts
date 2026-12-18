@@ -968,14 +968,19 @@ export function flowToNode(
                     body.push(`        except Exception as ${traceError}:`);
                     body.push(`            _slate_trace.trace_error(${traceId}, f"{type(${traceError}).__name__}: {${traceError}}")`);
                     body.push(`            raise`);
+                } else if (lhs && (!elseCall || elseLhs === lhs)) {
+                    // Emit ternary expression for same-target single-assignment branches (avoids Ruff SIM108, F-014).
+                    const elseRhs = elseCall ?? (outVars.length > 1 ? `(${defaultRhs})` : defaultRhs);
+                    body.push(`    ${lhs} = ${thenCall} if ${condExpr} else ${elseRhs}`);
                 } else {
                     body.push(`    if ${condExpr}:`);
                     body.push(`        ${lhs ? `${lhs} = ${thenCall}` : thenCall}`);
-                    body.push(`    else:`);
                     if (elseCall) {
+                        body.push(`    else:`);
                         body.push(`        ${elseLhs ? `${elseLhs} = ${elseCall}` : elseCall}`);
-                    } else {
-                        body.push(`        ${lhs ? `${lhs} = ${defaultRhs}` : 'pass'}`);
+                    } else if (lhs) {
+                        body.push(`    else:`);
+                        body.push(`        ${lhs} = ${defaultRhs}`);
                     }
                 }
                 continue;

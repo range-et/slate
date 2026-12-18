@@ -1,0 +1,80 @@
+{
+  "slate": 3,
+  "name": "is_critical_risk",
+  "intent": "Check whether a frame risk score meets or exceeds the mission abort threshold.",
+  "contract": "Validate both inputs are finite and within [0.0, 100.0] (raise ValueError otherwise). Return risk_score >= threshold.",
+  "cases": [
+    {
+      "id": "below_threshold",
+      "inputs": {
+        "risk_score": 45,
+        "threshold": 60
+      },
+      "expected": false
+    },
+    {
+      "id": "at_threshold",
+      "inputs": {
+        "risk_score": 60,
+        "threshold": 60
+      },
+      "expected": true
+    },
+    {
+      "id": "above_threshold",
+      "inputs": {
+        "risk_score": 82.5,
+        "threshold": 60
+      },
+      "expected": true
+    },
+    {
+      "id": "reject_invalid_threshold",
+      "code": "with pytest.raises(ValueError):\n    is_critical_risk(50.0, 150.0)"
+    }
+  ],
+  "check": [
+    "def test_is_critical_risk():",
+    "    # Case \"below_threshold\"",
+    "    assert is_critical_risk(45, 60) is False",
+    "    ",
+    "    # Case \"at_threshold\"",
+    "    assert is_critical_risk(60, 60) is True",
+    "    ",
+    "    # Case \"above_threshold\"",
+    "    assert is_critical_risk(82.5, 60) is True",
+    "    ",
+    "    # Case \"reject_invalid_threshold\"",
+    "    with pytest.raises(ValueError):",
+    "        is_critical_risk(50.0, 150.0)"
+  ],
+  "verification": {
+    "nodeId": "scoring/is_critical_risk",
+    "state": "passed",
+    "timestamp": 1797557756646,
+    "sourceHash": "sha256:c9d3a377214b9567af0d0fa77f0a44ff2a80872a095082cfbfe5b7e0d997cf88",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2,
+    "diagnostics": [
+      "Pytest passed; mutmut mutation testing skipped (mutmut requires Linux/WSL environment)."
+    ]
+  },
+  "describedBy": "human",
+  "locked": false,
+  "imports": [
+    "import math"
+  ],
+  "code": [
+    "def is_critical_risk(risk_score: float, threshold: float) -> bool:",
+    "    # Validate inputs are finite",
+    "    if not (math.isfinite(risk_score) and math.isfinite(threshold)):",
+    "        raise ValueError(\"Inputs must be finite\")",
+    "    ",
+    "    # Validate inputs are within [0.0, 100.0]",
+    "    if not (0.0 <= risk_score <= 100.0 and 0.0 <= threshold <= 100.0):",
+    "        raise ValueError(\"Inputs must be in range [0.0, 100.0]\")",
+    "    ",
+    "    return risk_score >= threshold"
+  ]
+}

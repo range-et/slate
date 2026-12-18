@@ -1,0 +1,166 @@
+{
+  "slate": 3,
+  "name": "main",
+  "inputs": [
+    {
+      "name": "airspeeds_ms",
+      "annotation": "list[float]"
+    },
+    {
+      "name": "altitude_m",
+      "annotation": "float"
+    },
+    {
+      "name": "temp_c",
+      "annotation": "float"
+    },
+    {
+      "name": "voltage_v",
+      "annotation": "float"
+    },
+    {
+      "name": "min_v",
+      "annotation": "float"
+    },
+    {
+      "name": "max_v",
+      "annotation": "float"
+    },
+    {
+      "name": "abort_threshold",
+      "annotation": "float"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "report",
+      "annotation": "dict[str, object]"
+    }
+  ],
+  "instances": [
+    {
+      "id": "agg",
+      "node": "summary/aggregate_mission_report"
+    }
+  ],
+  "wires": [
+    {
+      "from": "input:airspeeds_ms",
+      "to": "sweep.in:airspeeds_ms"
+    },
+    {
+      "from": "input:altitude_m",
+      "to": "sweep.in:altitude_m"
+    },
+    {
+      "from": "input:temp_c",
+      "to": "sweep.in:temp_c"
+    },
+    {
+      "from": "input:voltage_v",
+      "to": "sweep.in:voltage_v"
+    },
+    {
+      "from": "input:min_v",
+      "to": "sweep.in:min_v"
+    },
+    {
+      "from": "input:max_v",
+      "to": "sweep.in:max_v"
+    },
+    {
+      "from": "input:abort_threshold",
+      "to": "sweep.in:abort_threshold"
+    },
+    {
+      "from": "sweep.out",
+      "to": "agg.in:directives"
+    },
+    {
+      "from": "agg.out",
+      "to": "output:report"
+    }
+  ],
+  "regions": [
+    {
+      "id": "sweep",
+      "kind": "foreach",
+      "bodyFlow": "analyze_frame",
+      "collectionPort": "airspeeds_ms",
+      "itemPort": "airspeed_ms",
+      "indexPort": "frame_index",
+      "maxIterations": 256
+    }
+  ],
+  "cases": [
+    {
+      "id": "empty_burst",
+      "inputs": {
+        "airspeeds_ms": [],
+        "altitude_m": 0,
+        "temp_c": 20,
+        "voltage_v": 15.6,
+        "min_v": 12,
+        "max_v": 16.8,
+        "abort_threshold": 60
+      },
+      "expected": {
+        "report": {
+          "total_frames": 0,
+          "abort_count": 0,
+          "nominal_count": 0,
+          "max_risk": 0,
+          "mission_status": "EMPTY"
+        }
+      }
+    },
+    {
+      "id": "nominal_hover_burst",
+      "inputs": {
+        "airspeeds_ms": [
+          0,
+          0
+        ],
+        "altitude_m": 0,
+        "temp_c": 20,
+        "voltage_v": 15.6,
+        "min_v": 12,
+        "max_v": 16.8,
+        "abort_threshold": 60
+      },
+      "expected": {
+        "report": {
+          "total_frames": 2,
+          "abort_count": 0,
+          "nominal_count": 2,
+          "max_risk": 0,
+          "mission_status": "NOMINAL"
+        }
+      }
+    },
+    {
+      "id": "mixed_abort_burst",
+      "inputs": {
+        "airspeeds_ms": [
+          0,
+          50
+        ],
+        "altitude_m": 0,
+        "temp_c": 55,
+        "voltage_v": 12,
+        "min_v": 12,
+        "max_v": 16.8,
+        "abort_threshold": 60
+      },
+      "expected": {
+        "report": {
+          "total_frames": 2,
+          "abort_count": 1,
+          "nominal_count": 1,
+          "max_risk": 100,
+          "mission_status": "ABORT"
+        }
+      }
+    }
+  ]
+}

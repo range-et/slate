@@ -1,0 +1,95 @@
+{
+  "slate": 3,
+  "name": "evaluate_frame_risk",
+  "intent": "Compute a bounded [0.0, 100.0] composite flight risk score from dynamic pressure, battery reserve, and temperature.",
+  "contract": "Validate finite inputs, dynamic_pressure_pa >= 0, and 0 <= reserve_pct <= 100 (raise ValueError otherwise). Compute pressure_term = min(50.0, (dynamic_pressure_pa / 1000.0) * 50.0), battery_term = max(0.0, (30.0 - reserve_pct) * 1.5), thermal_term = max(0.0, temp_c - 45.0) + max(0.0, -10.0 - temp_c). Return round(min(100.0, pressure_term + battery_term + thermal_term), 2).",
+  "cases": [
+    {
+      "id": "nominal_frame",
+      "inputs": {
+        "dynamic_pressure_pa": 200,
+        "reserve_pct": 80,
+        "temp_c": 20
+      },
+      "expected": 10
+    },
+    {
+      "id": "high_risk_frame",
+      "inputs": {
+        "dynamic_pressure_pa": 1200,
+        "reserve_pct": 10,
+        "temp_c": 55
+      },
+      "expected": 90
+    },
+    {
+      "id": "saturated_cap",
+      "inputs": {
+        "dynamic_pressure_pa": 2000,
+        "reserve_pct": 0,
+        "temp_c": 80
+      },
+      "expected": 100
+    },
+    {
+      "id": "reject_out_of_range_battery",
+      "code": "with pytest.raises(ValueError):\n    evaluate_frame_risk(100.0, 120.0, 20.0)"
+    }
+  ],
+  "check": [
+    "import pytest",
+    "",
+    "def test_evaluate_frame_risk():",
+    "    # Nominal frame",
+    "    assert evaluate_frame_risk(200, 80, 20) == pytest.approx(10.0)",
+    "    ",
+    "    # High risk frame",
+    "    assert evaluate_frame_risk(1200, 10, 55) == pytest.approx(90.0)",
+    "    ",
+    "    # Saturated cap",
+    "    assert evaluate_frame_risk(2000, 0, 80) == pytest.approx(100.0)",
+    "    ",
+    "    # Reject out of range battery",
+    "    with pytest.raises(ValueError):",
+    "        evaluate_frame_risk(100.0, 120.0, 20.0)"
+  ],
+  "verification": {
+    "nodeId": "scoring/evaluate_frame_risk",
+    "state": "passed",
+    "timestamp": 1797557763986,
+    "sourceHash": "sha256:a1c95046056897b04a889ce00a65ccb689ac2c3b44600a9295f485fec40747ea",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2,
+    "diagnostics": [
+      "Pytest passed; mutmut mutation testing skipped (mutmut requires Linux/WSL environment)."
+    ]
+  },
+  "describedBy": "human",
+  "locked": false,
+  "imports": [
+    "import math"
+  ],
+  "code": [
+    "def evaluate_frame_risk(dynamic_pressure_pa: float, reserve_pct: float, temp_c: float) -> float:",
+    "    # Validate inputs are finite",
+    "    if not (math.isfinite(dynamic_pressure_pa) and math.isfinite(reserve_pct) and math.isfinite(temp_c)):",
+    "        raise ValueError(\"All inputs must be finite\")",
+    "    ",
+    "    # Validate dynamic_pressure_pa >= 0",
+    "    if dynamic_pressure_pa < 0:",
+    "        raise ValueError(\"dynamic_pressure_pa must be non-negative\")",
+    "    ",
+    "    # Validate reserve_pct in [0, 100]",
+    "    if reserve_pct < 0 or reserve_pct > 100:",
+    "        raise ValueError(\"reserve_pct must be between 0 and 100 inclusive\")",
+    "    ",
+    "    # Compute terms",
+    "    pressure_term = min(50.0, (dynamic_pressure_pa / 1000.0) * 50.0)",
+    "    battery_term = max(0.0, (30.0 - reserve_pct) * 1.5)",
+    "    thermal_term = max(0.0, temp_c - 45.0) + max(0.0, -10.0 - temp_c)",
+    "    ",
+    "    # Compute and return bounded composite score",
+    "    return round(min(100.0, pressure_term + battery_term + thermal_term), 2)"
+  ]
+}

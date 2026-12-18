@@ -11,7 +11,7 @@ import {
     SlateMcpServer,
     type McpToolCallResult,
 } from '../vscode-extension/src/mcp/slate_mcp_server';
-import { runSlateCli } from '../scripts/slate-cli.mjs';
+import { loadExtensionModule, runSlateCli, translateCommandArgs } from '../scripts/slate-cli.mjs';
 
 const tempDirs: string[] = [];
 
@@ -303,5 +303,134 @@ describe('Slice 1 (#95): Unified slate CLI entrypoint', () => {
         const badCallCap = captureIo();
         expect(await runSlateCli(['call'], badCallCap.io)).toBe(1);
         expect(badCallCap.stderr()).toContain('requires a tool name');
+    });
+
+    it('F-011: distinguishes missing build artifacts from nested MODULE_NOT_FOUND and runtime load errors', async () => {
+        const tmpOut = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-cli-load-'));
+        tempDirs.push(tmpOut);
+
+        // 1. Truly missing file -> reports build output missing
+        expect(() => loadExtensionModule('mcp/does_not_exist.js', tmpOut))
+            .toThrow(/Slate extension build output missing/i);
+
+        // 2. Existing file with nested MODULE_NOT_FOUND -> does NOT falsely say build output missing
+        await fs.mkdir(path.join(tmpOut, 'mcp'), { recursive: true });
+        await fs.writeFile(
+            path.join(tmpOut, 'mcp', 'nested_missing.js'),
+            "require('./nonexistent_nested_dep_xyz');\n",
+            'utf8',
+        );
+        try {
+            loadExtensionModule('mcp/nested_missing.js', tmpOut);
+            expect.unreachable('expected nested_missing.js to throw');
+        } catch (err) {
+            const msg = (err as Error).message;
+            expect(msg).not.toMatch(/build output missing/i);
+            expect(msg).toMatch(/nested dependency missing/i);
+            expect(msg).toContain('nonexistent_nested_dep_xyz');
+        }
+
+        // 3. Existing file with runtime init error -> reports actual error
+        await fs.writeFile(
+            path.join(tmpOut, 'mcp', 'runtime_boom.js'),
+            "throw new TypeError('init exploded');\n",
+            'utf8',
+        );
+        try {
+            loadExtensionModule('mcp/runtime_boom.js', tmpOut);
+            expect.unreachable('expected runtime_boom.js to throw');
+        } catch (err) {
+            const msg = (err as Error).message;
+            expect(msg).not.toMatch(/build output missing/i);
+            expect(msg).toContain('init exploded');
+        }
+    });
+
+    it('F-013: translates positional args and shorthand flags cleanly and rejects invalid combinations', async () => {
+        expect(translateCommandArgs('verify-flow', ['dcsctl/voice_pipeline', '--workspace', '/repo', '--trust-workspace']))
+            .toEqual({
+                forwarded: ['--workspace', '/repo', '--trust-workspace'],
+                shorthandArgs: { flow: 'dcsctl/voice_pipeline' },
+            });
+
+        expect(translateCommandArgs('lift', ['math/calc', '--dry-run', '--flow-id=calc_flow']))
+            .toEqual({
+                forwarded: [],
+                shorthandArgs: { nodeId: 'math/calc', dryRun: true, flowId: 'calc_flow' },
+            });
+
+        expect(translateCommandArgs('compile', ['--dry-run', '--modules', 'a,b', '--modules=c']))
+            .toEqual({
+                forwarded: [],
+                shorthandArgs: { dryRun: true, modules: ['a', 'b', 'c'] },
+            });
+
+        expect(translateCommandArgs('forge', ['mod/a', 'mod/b', '--candidates', '3', '--no-write', '--verbose']))
+            .toEqual({
+                forwarded: [],
+                shorthandArgs: { nodeIds: ['mod/a', 'mod/b'], candidates: 3, write: false, verbose: true },
+            });
+
+        expect(translateCommandArgs('run-flow', ['main', '--inputs', '{"x":42}', '--timeout-ms', '5000']))
+            .toEqual({
+                forwarded: [],
+                shorthandArgs: { flow: 'main', inputs: { x: 42 }, timeoutMs: 5000 },
+            });
+
+        // Rejects mixing shorthand with --args
+        expect(() => translateCommandArgs('compile', ['--dry-run', '--args', '{}']))
+            .toThrow(/Cannot combine shorthand/i);
+
+        // Rejects invalid integer, unknown option, and extra positional
+        expect(() => translateCommandArgs('audit-composition', ['--min-uses', '-1']))
+            .toThrow(/non-negative integer/i);
+        expect(() => translateCommandArgs('compile', ['--bogus-flag']))
+            .toThrow(/Unknown option/i);
+        expect(() => translateCommandArgs('lift', ['a', 'b']))
+            .toThrow(/Unexpected positional/i);
+
+        // End-to-end shorthand CLI execution against real workspace: find, compile --dry-run, lift --dry-run, check-updates --skip-remote
+        const ws = await makeSlateWorkspace('cli_shorthand', {
+            'ops/double': {
+                slate: 3,
+                name: 'double',
+                code: ['def double(x: int) -> int:', '    return x * 2'],
+                intent: 'Doubles an integer.',
+                contract: 'Returns 2 * x.',
+            },
+            'ops/quad': {
+                slate: 3,
+                name: 'quad',
+                uses: ['ops/double'],
+                code: ['def quad(x: int) -> int:', '    a = double(x)', '    return double(a)'],
+                intent: 'Quadruples an integer.',
+                contract: 'Returns 4 * x.',
+                cases: [{ name: 'basic', inputs: { x: 3 }, expected: 12 }],
+            },
+        });
+
+        const findCap = captureIo(ws);
+        expect(await runSlateCli(['find', 'quad', '--workspace', ws], findCap.io)).toBe(0);
+        expect(findCap.stdout()).toContain('ops/quad');
+
+        const compileCap = captureIo(ws);
+        expect(await runSlateCli(['compile', '--dry-run', '--modules', 'ops', '--workspace', ws], compileCap.io)).toBe(0);
+        const compileJson = JSON.parse(compileCap.stdout());
+        expect(compileJson.dryRun).toBe(true);
+        expect(compileJson.writtenFiles).toEqual([]);
+
+        const liftCap = captureIo(ws);
+        expect(await runSlateCli(['lift', 'ops/quad', '--dry-run', '--flow-id', 'quad_flow', '--workspace', ws], liftCap.io)).toBe(0);
+        const liftJson = JSON.parse(liftCap.stdout());
+        expect(liftJson.ok).toBe(true);
+        expect(liftJson.dryRun).toBe(true);
+        expect(liftJson.flowId).toBe('quad_flow');
+        const writtenFlowExists = await fs.stat(path.join(ws, 'slate', 'flows', 'quad_flow.json')).then(() => true, () => false);
+        expect(writtenFlowExists).toBe(false);
+
+        const updCap = captureIo(ws);
+        expect(await runSlateCli(['check-updates', '--skip-remote', '--workspace', ws], updCap.io)).toBe(0);
+        const updJson = JSON.parse(updCap.stdout());
+        expect(updJson.status).toBe('offline');
     });
 });

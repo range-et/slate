@@ -1,0 +1,30 @@
+{
+  "slate": 3,
+  "name": "telemetry_pipeline",
+  "language": "python",
+  "slateToolVersion": "0.2.0",
+  "compile": {
+    "outDir": "src"
+  },
+  "llm": {
+    "provider": "openrouter",
+    "endpoint": "https://openrouter.ai/api/v1",
+    "model": "qwen/qwen3-coder-next",
+    "apiKeyEnv": "OPENROUTER_API_KEY",
+    "concurrency": 6
+  },
+  "forge": {
+    "policy": {
+      "candidates": 2,
+      "autoMerge": true,
+      "reviewer": {
+        "enabled": true,
+        "provider": "jev",
+        "endpoint": "https://openrouter.ai/api/alpha/decisions",
+        "model": "typesafe/jev-1.14",
+        "apiKeyEnv": "OPENROUTER_API_KEY",
+        "when": "always"
+      }
+    }
+  }
+}
