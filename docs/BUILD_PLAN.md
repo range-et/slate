@@ -625,3 +625,5 @@ critical path (before TypeScript self-hosting).
   Typed stubs created from wire drops and canvas search with auto-wiring.
   Full launch gate green (736 Vitest unit tests, 103 Playwright webview tests,
   66 Extension Host tests, and workbench QA).
+- **2026-11-22 to 2026-12-17 — Control-Flow Regions, Multi-Language Engine, Best-of-N + Jev, Flows-First v0.2.0 & Flagship Live Showcase.**
+  Ongoing chronological build log moved to [BUILDLOG.md](../BUILDLOG.md) (PRs #49–#105, including control-flow regions & Prose Mode, 13 P0 security fixes, 4-pillar CI, language-agnostic adapter core, graph analytics & LCOM4/CBO metrics, Monad monochrome UI, worker pool + Best-of-N + Jev reviewer, Flows-First MCP/CLI + scratchpad + flow lifting, master version manifest v0.2.0, and `F-011..F-015` + live-forged `examples/telemetry_pipeline/`).

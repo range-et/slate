@@ -3,6 +3,7 @@
 Slate is a visual node canvas and Two-Tier build harness for composing software. Raw code lives only inside bounded atomic function nodes (`<= 60` lines with explicit types and contracts). Higher-level logic is wired as deterministic flow graphs and compiled directly into standard source modules without generative glue code.
 
 - **Shipped inventory:** [features.md](features.md)
+- **Build log:** [BUILDLOG.md](BUILDLOG.md)
 - **Architecture & plan:** [docs/SLATE_HARNESS_PLAN.md](docs/SLATE_HARNESS_PLAN.md)
 - **Why Slate exists:** [docs/motivation.md](docs/motivation.md)
 - **Development loop:** [docs/DEV.md](docs/DEV.md)

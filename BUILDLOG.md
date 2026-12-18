@@ -1,0 +1,97 @@
+# Slate Build Log
+
+Chronological engineering log of Slate milestones, architecture shifts, field-run feedback cycles, live benchmark metrics, and verification results.
+
+> **Standing rule:** Append a new entry at the top of this file whenever a feature slice, feedback batch, or release milestone lands (see [AGENTS.md](AGENTS.md)). Keep entries factual with dates, PR/issue links, shipped changes, real metrics/learnings, and verification status.
+
+---
+
+## 2026-12-17 — v0.2.0 Field Feedback (`F-011..F-015`) & Live-Forged `telemetry_pipeline` Showcase
+
+- **PR / Issues:** [#105](https://github.com/range-et/slate/pull/105) (`fc87d42`), Closes [#104](https://github.com/range-et/slate/issues/104)
+- **What shipped:**
+  - **CLI Load Diagnostics (`F-011`):** `scripts/slate-cli.mjs` resolves `REPO_ROOT` through symlinks (`fs.realpathSync`), checks `fs.existsSync(absPath)` before blaming a missing build artifact, and surfaces actual nested `MODULE_NOT_FOUND` (`requireStack`) or runtime initialization errors.
+  - **Untrusted Official Version Check (`F-012`):** `slate_check_updates` permits read-only `GET` to the hardcoded official `https://range-et.github.io/slate/version.json` URL without `--trust-workspace` (zero workspace data/credentials sent), while keeping custom `versionManifestUrl` overrides, code execution, and LLM endpoints strictly trust-gated.
+  - **PowerShell-Friendly CLI Shorthand (`F-013`):** Added `translateCommandArgs` for positional args & typed flags (`verify-flow <flow>`, `run-flow <flow> --inputs ...`, `lift <nodeId> --dry-run`, `find <query>`, `compile --dry-run --modules ...`, `forge [nodeIds...] --all-stubs`, `layout --dry-run`, `check-updates --skip-remote`), plus `dryRun` on `slate_lift_to_flow`, rejecting option-swallowing missing values and preserving legacy `--verbose` forwarding.
+  - **Ruff `SIM108`-Clean Python Branches (`F-014`):** `compile/python.ts` compiles non-traced single-assignment branch regions to Python ternary expressions (`lhs = thenCall if cond else elseCall`, parenthesizing `(None, None)` for multi-output omitted-else branches).
+  - **Extension Host CI Race Fix (`F-015`):** `persistence.test.ts` drains `testMessages` before interactive `checkLlamaHealth` posts and inspects `.filter(...).at(-1)` so async webview `ready` broadcasts cannot flake CI.
+  - **Flagship Live Showcase (`examples/telemetry_pipeline/`):** Built a UAV flight telemetry risk & mission analyzer end-to-end (8 pure JPL-60 atoms + 5 composable flows including nested `aero_pressure`, `branch` ternary, and bounded `foreach` sweep), gated in `scripts/verify-baseline.sh`.
+- **Live Offload Metrics (`examples/telemetry_pipeline/`):**
+  - `qwen/qwen3-coder-next` (Tier-2 Forge, Best-of-2): 16 requests, 15,181 tokens, **\$0.00575**
+  - `typesafe/jev-1.14` (Typed Decision Reviewer): 8 requests, 10,366 tokens, **\$0.00039**
+  - **Total:** 24 requests, 25,547 tokens, **\$0.00614**, **25.8s** wall-clock, **8/8 atoms merged on Attempt 1** (`wastedTokens: 0`, 0 glue atoms, 8/8 flow cases passed, 4/4 CI pillars passed).
+- **Verification:** Local `npm run verify:launch` green (all Vitest, Stryker mutation, Playwright 125/125, Extension Host 77/77, Workbench QA) + GitHub Actions `Launch gate` & Greptile Review/Security approved.
+
+---
+
+## 2026-12-17 — Master Version Manifest, `slateToolVersion` Pinning & `slate_check_updates` (v0.2.0)
+
+- **PRs:** [#102](https://github.com/range-et/slate/pull/102) (`fc460af`), [#103](https://github.com/range-et/slate/pull/103) (`40e719d`)
+- **What shipped:**
+  - Published `slate-version.json` → GitHub Pages `dist/version.json` (`0.2.0`, `schemaVersion: 3`).
+  - Added `slateToolVersion` pinning in `slate/slate.json`, Slate-forged `version_core.ts`, and `slate_check_updates` (`slate check-updates` / `doctor`) with strict Zod SemVer 2.0.0 validation, HTTPS enforcement, 64KB byte cap, and HTTP 500/timeout handling.
+- **Verification:** `test/version_updates.test.ts` + full CI Launch gate.
+
+---
+
+## 2026-12-17 — Flows-First MCP/CLI, Governed Code Scratchpad, Flow Lifting & 3-App Benchmark Suite
+
+- **PR / Issues:** [#101](https://github.com/range-et/slate/pull/101) (`018d226`), Closes [#95](https://github.com/range-et/slate/issues/95), [#96](https://github.com/range-et/slate/issues/96), [#97](https://github.com/range-et/slate/issues/97), [#98](https://github.com/range-et/slate/issues/98)
+- **What shipped:**
+  - **Slice 1 (#95):** Built-in Frontier Architect System Prompt via MCP (`initialize.instructions`, `slate://instructions`, `slate-architect-instructions`), per-call `workspace` allowlisted routing on all MCP tools, and unified `slate` CLI (`scripts/slate-cli.mjs`, `bin.slate`).
+  - **Slice 2 (#96):** First-class Flows parity in MCP (`slate_run_flow`, `slate_verify_flow`, flow `cases`, `regions`, and `runFlows` in `slate_verify_ci`).
+  - **Slice 3 (#97):** Governed Code Scratchpad (`slate_scratchpad` + Slate-forged `scratchpad_core.ts`) for direct node overrides with provenance and sandbox files.
+  - **Slice 4 (#98):** Composition Lint (`slate_audit_composition` + `composition_audit_core.ts`) and deterministic straight-line Flow Lifting (`slate_lift_to_flow`).
+  - **Benchmark Harness (#100 groundwork):** 3-app benchmark specs/baselines (`sci_calc`, `sudoku`, `tic_tac_toe`) and `benchmark_compare_core.ts`.
+- **Verification:** Full `npm run verify:launch` green.
+
+---
+
+## 2026-12-13 — HAWA-CFD Orchestration Friction Fixes, Headless Auto-Layout & Blind Test-Forge
+
+- **PR / Issues:** [#93](https://github.com/range-et/slate/pull/93) (`537a53c`), Closes [#90](https://github.com/range-et/slate/issues/90), [#91](https://github.com/range-et/slate/issues/91), [#92](https://github.com/range-et/slate/issues/92); [#94](https://github.com/range-et/slate/issues/94) (`ad61595`)
+- **What shipped:**
+  - `F-001..F-010b` from real 11-issue HAWA-CFD run: `--no-dependencies` VSIX packaging, actionable stub case AST diagnostics, UTF-8 BOM stripping on `--args-file`, Pydantic/NumPy prompt guardrails, OpenRouter `/api/alpha/decisions` `"noul"` Jev parsing + surfaced `reviewError`, incremental/idempotent `slate_compile` (`modules`/`nodeIds` + byte-identical skip).
+  - Headless `slate_auto_layout` + full `inputSchema` in `--list-tools`.
+  - Deterministic `slate_export_contract_tests` and isolated stub-only blind `slate_forge_tests`.
+- **Verification:** `test/orchestration_friction_and_tests.test.ts`, live OpenRouter Jev probe, and `npm run verify:launch`.
+
+---
+
+## 2026-12-12 to 2026-12-13 — Multi-Endpoint Pool, Async Staged Jobs, Best-of-N, Jev Reviewer & Staged Self-Hosting
+
+- **PRs / Issues:** [#86](https://github.com/range-et/slate/pull/86) (`257c616`), [#87](https://github.com/range-et/slate/pull/87) (`cd3dc9a`), [#88](https://github.com/range-et/slate/pull/88) (`dab6a55`), [#89](https://github.com/range-et/slate/pull/89) (`ee4c31c`); Issues [#16](https://github.com/range-et/slate/issues/16), [#68](https://github.com/range-et/slate/issues/68), [#80](https://github.com/range-et/slate/issues/80)–[#85](https://github.com/range-et/slate/issues/85)
+- **What shipped:**
+  - Horizontal `elkjs` auto-arrange (`layout_core.ts`), per-project token usage ledger (`usage_core.ts`, `slate_usage`, Usage panel).
+  - Multi-endpoint `ForgeWorkerPool` (`forge_pool_core.ts`) and async staged forge jobs (`slate_forge_submit` / `status` / `results` / `cancel`).
+  - Best-of-N deterministic candidate selection (`forge_policy_core.ts`) and optional Jev-style typed decision reviewer (`decision_reviewer.ts`).
+  - Hardened stub decorator validation (`#68`) and 4-stage `S-901` self-hosting gate (`#16`).
+
+---
+
+## 2026-12-04 to 2026-12-09 — Language-Agnostic Core, Graph Analytics, Monad Monochrome UI & TS Class-as-Frame
+
+- **PRs / Issues:** [#67](https://github.com/range-et/slate/pull/67) (`9455607`), [#69](https://github.com/range-et/slate/pull/69) (`ee16a94`), [#76](https://github.com/range-et/slate/pull/76) (`c226ff9`), [#77](https://github.com/range-et/slate/pull/77) (`c08d1e4`), [#78](https://github.com/range-et/slate/pull/78) (`29c5ab5`–`b7dd5a0`), [#79](https://github.com/range-et/slate/pull/79) (`2682f9f`–`2447966`)
+- **What shipped:**
+  - Language-agnostic core engine & rich `LanguageAdapter` contract (`#70`).
+  - TypeScript Class-as-Frame, `kind: "type"` nodes, declaration merging, and ESM verification (`#69`).
+  - Graph analytics (`slate_blast_radius`, `slate_hotspots`), LCOM4/CBO cohesion metrics, fingerprinted CI baseline diff (`--baseline`), Map Mermaid/SVG diagrams, and user-private incremental content-hash cache (`#71–#75`).
+  - Monad monochrome design-token migration with zero-violation dual-theme `axe` WCAG accessibility scans.
+
+---
+
+## 2026-11-22 to 2026-11-27 — Control-Flow Regions, Prose Mode, Security Audit, 4-Pillar CI & Two-Tier Hardening
+
+- **PRs / Issues:** [#49](https://github.com/range-et/slate/pull/49) (`085e9d0`), [#50](https://github.com/range-et/slate/pull/50) (`ae4f045`), [#51](https://github.com/range-et/slate/pull/51)–[#57](https://github.com/range-et/slate/pull/57), [#59](https://github.com/range-et/slate/pull/59) (`be1731c`), [#60](https://github.com/range-et/slate/pull/60) (`658eb46`)
+- **What shipped:**
+  - Explicit control-flow regions (`branch`, `foreach`, `repeat`) and Prose Mode (`language: "prose"`, `.md`/`.tex` compile).
+  - Multi-language adapters (Python, TS/JS, C#, C++/Arduino), LLM batch forge, and Stage 1 TS self-hosting.
+  - Resolved 13 P0 security & data-integrity audit findings across trust, SSRF, path traversal, races, and importers (`#58`).
+  - OpenRouter Qwen3 preset, 4-pillar CI gate (`slate_verify_ci`), PyTorch verification, Class-as-Frame architecture, and Monad STE landing page rewrite.
+
+---
+
+## 2026-10-13 to 2026-11-13 — Foundation Phases 0–7 (Canvas, Port/Compile, Flows, Two-Tier Micro-Packets)
+
+- **Summary:** Retired legacy LibCST/notebook engine; established per-node JSON `slate/` folder format, XYFlow harness webview, Python port/describe/compile round-trips (`calculator`, `tic_tac_toe`, `flow_demo`), typed Flows + Ctrl+G extraction, JPL-60 Grasshopper mental model, occurrence-aware `<=600`-token micro-packets (`S-700`), and scratch-verified candidates with bounded 3-revision loop (`S-701`).
+- See detailed early phase handoff notes in [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md#phase-log).

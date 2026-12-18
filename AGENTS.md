@@ -35,8 +35,9 @@ Core extension implementation files:
 Documentation map:
 - Direction and architecture: [docs/SLATE_HARNESS_PLAN.md](docs/SLATE_HARNESS_PLAN.md)
 - Product feature inventory: [features.md](features.md)
+- Chronological build log: [BUILDLOG.md](BUILDLOG.md)
 - Backlog and triage: [GitHub Issues](https://github.com/range-et/slate/issues)
-- Standing workflow: [AGENTS.md](AGENTS.md) — finish and verify GitHub issues, then record the shipped result in `features.md`; no local issue backlog.
+- Standing workflow: [AGENTS.md](AGENTS.md) — finish and verify GitHub issues, then record the shipped result in `features.md` and append a dated entry to `BUILDLOG.md`; no local issue backlog.
 - Build plan and phase learnings: [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md)
 - Development loop: [docs/DEV.md](docs/DEV.md); local llama.cpp demo: [docs/DEMO.md](docs/DEMO.md)
 
@@ -60,7 +61,7 @@ npm run demo:llama        # Start the local llama.cpp demo server
 
 When choosing work, triage the open GitHub issues and their comments/linked PRs: reproduce reported bugs, check for duplicates, establish acceptance criteria and prerequisites, and prioritize owner requests and blockers before the next planned slice. Record scope and unresolved dependencies on the GitHub issue. Read the relevant design documents and source, then carry the selected issue through implementation, regression tests and the required launch gate.
 
-When the work is complete and verified, update `features.md` in the same change with the shipped behavior, completion date, GitHub issue/PR link, verification and any material limitations. `features.md` is the factual product inventory, not the task queue. Do not list unfinished targets as completed features. Reference the issue in the PR (`Closes #N` only when it is fully addressed), and close it once acceptance criteria are met and the work is merged. Keep partial work and follow-ups open on GitHub.
+When the work is complete and verified, update `features.md` and prepend a dated entry to `BUILDLOG.md` in the same change with the shipped behavior, completion date, GitHub issue/PR link, verification, real metrics/learnings when applicable, and any material limitations. `features.md` is the factual product inventory, `BUILDLOG.md` is the chronological engineering build log, and neither is a task queue. Do not list unfinished targets as completed features. Reference the issue in the PR (`Closes #N` only when it is fully addressed), and close it once acceptance criteria are met and the work is merged. Keep partial work and follow-ups open on GitHub.
 
 ## Required Regression Coverage for Every Code Change
 
