@@ -3,6 +3,7 @@ import * as http from 'http';
 import * as path from 'path';
 import * as readline from 'readline';
 import { randomUUID } from 'crypto';
+import { z } from 'zod';
 
 import { batchForgeWorkspace, compactBatchForgeResult } from '../batch_forge';
 import { exportContractTests, forgeBlindTests } from '../contract_tests';
@@ -4286,18 +4287,26 @@ export class SlateMcpServer {
                                     throw new Error(`manifest exceeds ${MAX_MANIFEST_BYTES} byte cap`);
                                 }
                             }
-                            const data = JSON.parse(text) as Record<string, unknown>;
-                            const SEMVER_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-                            if (typeof data.slateToolVersion === 'string' && SEMVER_RE.test(data.slateToolVersion.trim())) {
-                                remoteVersion = data.slateToolVersion.trim();
+                            const rawJson = JSON.parse(text) as unknown;
+                            const SEMVER_2_RE = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
+                            const manifestSchema = z.object({
+                                slateToolVersion: z.string().trim().regex(SEMVER_2_RE, 'slateToolVersion must be a valid SemVer 2.0.0 string'),
+                                schemaVersion: z.unknown().optional(),
+                                releaseUrl: z.unknown().optional(),
+                            });
+                            const parsedManifest = manifestSchema.safeParse(rawJson);
+                            if (parsedManifest.success) {
+                                remoteVersion = parsedManifest.data.slateToolVersion;
+                                const parsedSchemaVer = z.number().int().positive().safeParse(parsedManifest.data.schemaVersion);
+                                if (parsedSchemaVer.success) {
+                                    remoteSchemaVersion = parsedSchemaVer.data;
+                                }
+                                const parsedReleaseUrl = z.string().url().refine(u => u.startsWith('https://')).safeParse(parsedManifest.data.releaseUrl);
+                                if (parsedReleaseUrl.success) {
+                                    releaseUrl = parsedReleaseUrl.data;
+                                }
                             } else {
-                                fetchError = 'invalid manifest: slateToolVersion must be a SemVer string (e.g. "0.2.0")';
-                            }
-                            if (typeof data.schemaVersion === 'number' && Number.isInteger(data.schemaVersion)) {
-                                remoteSchemaVersion = data.schemaVersion;
-                            }
-                            if (typeof data.releaseUrl === 'string' && data.releaseUrl.startsWith('https://')) {
-                                releaseUrl = data.releaseUrl;
+                                fetchError = `invalid manifest: ${parsedManifest.error.issues[0]?.message ?? 'schema validation failed'}`;
                             }
                         }
                     }

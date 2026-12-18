@@ -215,4 +215,44 @@ describe('Slate Master Version Manifest & slate_check_updates', () => {
             srvSlow.close();
         }
     });
+
+    it('validates SemVer 2.0.0 boundaries (+build, leading zeros, empty prerelease) and fractional schemaVersion via Zod', async () => {
+        const wsCurrent = await makeProject(SLATE_TOOL_VERSION);
+
+        const urlBuildMeta = await startManifestServer({ slateToolVersion: '0.9.0+build.1', schemaVersion: 3 });
+        const urlFractionalSchema = await startManifestServer({ slateToolVersion: SLATE_TOOL_VERSION, schemaVersion: 3.5 });
+        const urlLeadingZero = await startManifestServer({ slateToolVersion: '00.2.0', schemaVersion: 3 });
+        const urlBadPre = await startManifestServer({ slateToolVersion: '0.2.0-..', schemaVersion: 3 });
+
+        const srvBuildMeta = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlBuildMeta });
+        const srvFrac = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlFractionalSchema });
+        const srvLeadingZero = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlLeadingZero });
+        const srvBadPre = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlBadPre });
+        try {
+            // Valid SemVer 2.0.0 with +build.1 metadata -> update_available & integer schemaVersion preserved
+            const bm = JSON.parse((await srvBuildMeta.callTool('slate_check_updates', {})).content[0].text);
+            expect(bm.status).toBe('update_available');
+            expect(bm.remoteVersion).toBe('0.9.0+build.1');
+            expect(bm.remoteSchemaVersion).toBe(3);
+
+            // Fractional schemaVersion -> remoteSchemaVersion is null without breaking status
+            const frac = JSON.parse((await srvFrac.callTool('slate_check_updates', {})).content[0].text);
+            expect(frac.status).toBe('up_to_date');
+            expect(frac.remoteSchemaVersion).toBeNull();
+
+            // Invalid SemVer boundaries (leading zero & empty prerelease) -> rejected as offline
+            const lz = JSON.parse((await srvLeadingZero.callTool('slate_check_updates', {})).content[0].text);
+            expect(lz.status).toBe('offline');
+            expect(lz.fetchError).toMatch(/SemVer/i);
+
+            const bp = JSON.parse((await srvBadPre.callTool('slate_check_updates', {})).content[0].text);
+            expect(bp.status).toBe('offline');
+            expect(bp.fetchError).toMatch(/SemVer/i);
+        } finally {
+            srvBuildMeta.close();
+            srvFrac.close();
+            srvLeadingZero.close();
+            srvBadPre.close();
+        }
+    });
 });
