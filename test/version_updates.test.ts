@@ -219,26 +219,47 @@ describe('Slate Master Version Manifest & slate_check_updates', () => {
     it('validates SemVer 2.0.0 boundaries (+build, leading zeros, empty prerelease) and fractional schemaVersion via Zod', async () => {
         const wsCurrent = await makeProject(SLATE_TOOL_VERSION);
 
-        const urlBuildMeta = await startManifestServer({ slateToolVersion: '0.9.0+build.1', schemaVersion: 3 });
-        const urlFractionalSchema = await startManifestServer({ slateToolVersion: SLATE_TOOL_VERSION, schemaVersion: 3.5 });
+        const urlBuildMeta = await startManifestServer({
+            slateToolVersion: '0.9.0+build.1',
+            schemaVersion: 3,
+            releaseUrl: 'https://github.com/range-et/slate/releases/tag/v0.9.0',
+        });
+        const urlFractionalSchema = await startManifestServer({
+            slateToolVersion: SLATE_TOOL_VERSION,
+            schemaVersion: 3.5,
+            releaseUrl: 'http://insecure.example.com/releases',
+        });
         const urlLeadingZero = await startManifestServer({ slateToolVersion: '00.2.0', schemaVersion: 3 });
         const urlBadPre = await startManifestServer({ slateToolVersion: '0.2.0-..', schemaVersion: 3 });
+        const urlMalformedRel = await startManifestServer({
+            slateToolVersion: SLATE_TOOL_VERSION,
+            schemaVersion: 3,
+            releaseUrl: 'not-a-url',
+        });
 
         const srvBuildMeta = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlBuildMeta });
         const srvFrac = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlFractionalSchema });
         const srvLeadingZero = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlLeadingZero });
         const srvBadPre = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlBadPre });
+        const srvMalformedRel = new SlateMcpServer(wsCurrent, undefined, { isTrusted: true, versionManifestUrl: urlMalformedRel });
         try {
-            // Valid SemVer 2.0.0 with +build.1 metadata -> update_available & integer schemaVersion preserved
+            // Valid SemVer 2.0.0 with +build.1 metadata -> update_available, integer schemaVersion & HTTPS releaseUrl preserved
             const bm = JSON.parse((await srvBuildMeta.callTool('slate_check_updates', {})).content[0].text);
             expect(bm.status).toBe('update_available');
             expect(bm.remoteVersion).toBe('0.9.0+build.1');
             expect(bm.remoteSchemaVersion).toBe(3);
+            expect(bm.releaseUrl).toBe('https://github.com/range-et/slate/releases/tag/v0.9.0');
 
-            // Fractional schemaVersion -> remoteSchemaVersion is null without breaking status
+            // Fractional schemaVersion -> null; non-HTTPS releaseUrl -> keeps default releaseUrl
             const frac = JSON.parse((await srvFrac.callTool('slate_check_updates', {})).content[0].text);
             expect(frac.status).toBe('up_to_date');
             expect(frac.remoteSchemaVersion).toBeNull();
+            expect(frac.releaseUrl).toBe('https://github.com/range-et/slate/releases');
+
+            // Malformed releaseUrl -> keeps default releaseUrl
+            const malRel = JSON.parse((await srvMalformedRel.callTool('slate_check_updates', {})).content[0].text);
+            expect(malRel.status).toBe('up_to_date');
+            expect(malRel.releaseUrl).toBe('https://github.com/range-et/slate/releases');
 
             // Invalid SemVer boundaries (leading zero & empty prerelease) -> rejected as offline
             const lz = JSON.parse((await srvLeadingZero.callTool('slate_check_updates', {})).content[0].text);
@@ -253,6 +274,7 @@ describe('Slate Master Version Manifest & slate_check_updates', () => {
             srvFrac.close();
             srvLeadingZero.close();
             srvBadPre.close();
+            srvMalformedRel.close();
         }
     });
 });
