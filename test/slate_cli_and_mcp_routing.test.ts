@@ -381,13 +381,38 @@ describe('Slice 1 (#95): Unified slate CLI entrypoint', () => {
         expect(() => translateCommandArgs('compile', ['--dry-run', '--args', '{}']))
             .toThrow(/Cannot combine shorthand/i);
 
-        // Rejects invalid integer, unknown option, and extra positional
+        // Rejects invalid integer, unknown option, extra positional, and missing value before another option
         expect(() => translateCommandArgs('audit-composition', ['--min-uses', '-1']))
             .toThrow(/non-negative integer/i);
         expect(() => translateCommandArgs('compile', ['--bogus-flag']))
             .toThrow(/Unknown option/i);
         expect(() => translateCommandArgs('lift', ['a', 'b']))
             .toThrow(/Unexpected positional/i);
+        expect(() => translateCommandArgs('compile', ['--out-dir', '--dry-run']))
+            .toThrow(/requires a value.*--out-dir=/i);
+        expect(() => translateCommandArgs('compile', ['--modules', '-h']))
+            .toThrow(/requires a value/i);
+        expect(() => translateCommandArgs('compile', ['--workspace', '--dry-run']))
+            .toThrow(/requires a value.*--workspace=/i);
+
+        // Values starting with `--` are allowed via explicit `--flag=value` syntax
+        expect(translateCommandArgs('compile', ['--out-dir=--literal', '--dry-run']))
+            .toEqual({
+                forwarded: [],
+                shorthandArgs: { outDir: '--literal', dryRun: true },
+            });
+
+        // Preserves legacy `--verbose` forwarding on non-forge commands while keeping forge's tool-level `verbose: true`
+        expect(translateCommandArgs('compile', ['--verbose']))
+            .toEqual({
+                forwarded: ['--verbose'],
+                shorthandArgs: null,
+            });
+        expect(translateCommandArgs('compile', ['--dry-run', '--verbose']))
+            .toEqual({
+                forwarded: ['--verbose'],
+                shorthandArgs: { dryRun: true },
+            });
 
         // End-to-end shorthand CLI execution against real workspace: find, compile --dry-run, lift --dry-run, check-updates --skip-remote
         const ws = await makeSlateWorkspace('cli_shorthand', {
@@ -414,7 +439,7 @@ describe('Slice 1 (#95): Unified slate CLI entrypoint', () => {
         expect(findCap.stdout()).toContain('ops/quad');
 
         const compileCap = captureIo(ws);
-        expect(await runSlateCli(['compile', '--dry-run', '--modules', 'ops', '--workspace', ws], compileCap.io)).toBe(0);
+        expect(await runSlateCli(['compile', '--dry-run', '--verbose', '--modules', 'ops', '--workspace', ws], compileCap.io)).toBe(0);
         const compileJson = JSON.parse(compileCap.stdout());
         expect(compileJson.dryRun).toBe(true);
         expect(compileJson.writtenFiles).toEqual([]);

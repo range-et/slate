@@ -89,9 +89,14 @@ const GLOBAL_VALUE_FLAGS = new Set([
 
 const GLOBAL_BOOL_FLAGS = new Set([
     '--trust-workspace',
+    '--verbose',
     '--help',
     '-h',
 ]);
+
+function isOptionToken(token) {
+    return typeof token === 'string' && (token.startsWith('--') || /^-[a-zA-Z]/.test(token));
+}
 
 /**
  * Per-command shorthand argument specs so PowerShell / shell callers do not need
@@ -286,25 +291,6 @@ export function translateCommandArgs(cmd, rest) {
         const flagName = eqIdx > 0 ? token.slice(0, eqIdx) : token;
         const inlineValue = eqIdx > 0 ? token.slice(eqIdx + 1) : undefined;
 
-        if (GLOBAL_BOOL_FLAGS.has(flagName)) {
-            if (inlineValue !== undefined) {
-                throw new Error(`Flag "${flagName}" does not take a value.`);
-            }
-            forwarded.push(flagName);
-            continue;
-        }
-        if (GLOBAL_VALUE_FLAGS.has(flagName)) {
-            const val = inlineValue !== undefined ? inlineValue : rest[++i];
-            if (val === undefined) {
-                throw new Error(`Option "${flagName}" requires a value.`);
-            }
-            if (flagName === '--args' || flagName === '--args-file') {
-                hasExplicitRawArgs = true;
-            }
-            forwarded.push(flagName, val);
-            continue;
-        }
-
         const flagSpec = spec.flags?.[flagName];
         if (flagSpec) {
             hasShorthand = true;
@@ -314,11 +300,17 @@ export function translateCommandArgs(cmd, rest) {
                 }
                 shorthandArgs[flagSpec.key] = flagSpec.value;
             } else {
-                const rawVal = inlineValue !== undefined ? inlineValue : rest[++i];
-                if (rawVal === undefined) {
+                const nextToken = inlineValue !== undefined ? inlineValue : rest[i + 1];
+                if (nextToken === undefined) {
                     throw new Error(`Flag "${flagName}" requires a value.`);
                 }
-                const parsed = parseTypedFlagValue(flagName, rawVal, flagSpec.type);
+                if (inlineValue === undefined && isOptionToken(nextToken)) {
+                    throw new Error(`Flag "${flagName}" requires a value (got option "${nextToken}"; use "${flagName}=..." if the value starts with "-").`);
+                }
+                if (inlineValue === undefined) {
+                    i += 1;
+                }
+                const parsed = parseTypedFlagValue(flagName, nextToken, flagSpec.type);
                 if (flagSpec.type === 'csv') {
                     const prev = Array.isArray(shorthandArgs[flagSpec.key]) ? shorthandArgs[flagSpec.key] : [];
                     shorthandArgs[flagSpec.key] = [...prev, ...parsed];
@@ -326,6 +318,31 @@ export function translateCommandArgs(cmd, rest) {
                     shorthandArgs[flagSpec.key] = parsed;
                 }
             }
+            continue;
+        }
+
+        if (GLOBAL_BOOL_FLAGS.has(flagName)) {
+            if (inlineValue !== undefined) {
+                throw new Error(`Flag "${flagName}" does not take a value.`);
+            }
+            forwarded.push(flagName);
+            continue;
+        }
+        if (GLOBAL_VALUE_FLAGS.has(flagName)) {
+            const val = inlineValue !== undefined ? inlineValue : rest[i + 1];
+            if (val === undefined) {
+                throw new Error(`Option "${flagName}" requires a value.`);
+            }
+            if (inlineValue === undefined && isOptionToken(val)) {
+                throw new Error(`Option "${flagName}" requires a value (got option "${val}"; use "${flagName}=..." if the value starts with "-").`);
+            }
+            if (inlineValue === undefined) {
+                i += 1;
+            }
+            if (flagName === '--args' || flagName === '--args-file') {
+                hasExplicitRawArgs = true;
+            }
+            forwarded.push(flagName, val);
             continue;
         }
 
