@@ -19,6 +19,7 @@ import { runFlowGuardrails } from '../guardrails_runner';
 import { runNodeVerification } from '../verification_runner';
 import { buildOverrideProvenance, isScratchpadOverride, sanitizeSandboxName } from '../generated/scratchpad_core';
 import { classifyGlueSeverity, scoreGlueCandidate } from '../generated/composition_audit_core';
+import { compareSemver, evaluateVersionStatus } from '../generated/version_core';
 import {
     assertSafeNodeId, classFrameFromHeader, CONFIG_PATH, DEFAULT_NODE_LANGUAGE, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, NODES_DIR,
     nodeIdForPath, parseConfig, parseLayout, parseNode,
@@ -60,6 +61,9 @@ import {
     SLATE_INSTRUCTIONS_URI,
     SLATE_MCP_INSTRUCTIONS,
 } from './slate_instructions';
+
+export const SLATE_TOOL_VERSION = '0.2.0';
+export const SLATE_MASTER_VERSION_URL = 'https://range-et.github.io/slate/version.json';
 
 export {
     SLATE_INSTRUCTIONS_PROMPT_NAME,
@@ -1202,6 +1206,27 @@ const RAW_MCP_TOOLS = [
                 },
             },
             required: ['nodeId'],
+        },
+    },
+    {
+        name: 'slate_check_updates',
+        description: 'Check local Slate version against the project slate.json slateToolVersion and the master version manifest on GitHub Pages; flags when the agent should ask the user to update.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                manifestUrl: {
+                    type: 'string',
+                    description: 'Optional override URL for the master version.json manifest (defaults to https://range-et.github.io/slate/version.json; must be https or localhost).',
+                },
+                skipRemote: {
+                    type: 'boolean',
+                    description: 'When true, skips the remote HTTP fetch and only compares local vs project slate.json version.',
+                },
+                timeoutMs: {
+                    type: 'number',
+                    description: 'Optional HTTP fetch timeout in milliseconds (default 4000).',
+                },
+            },
         },
     },
 ];
@@ -4190,6 +4215,94 @@ export class SlateMcpServer {
         };
     }
 
+    /** Tool: slate_check_updates */
+    async toolCheckUpdates(args: {
+        manifestUrl?: string;
+        skipRemote?: boolean;
+        timeoutMs?: number;
+    }): Promise<Record<string, unknown>> {
+        const rawConfig = await this.readTextIfExists(CONFIG_PATH);
+        const config = rawConfig ? parseConfig(rawConfig) : undefined;
+        const projectVersion = config?.slateToolVersion ?? '';
+
+        const manifestUrl = typeof args.manifestUrl === 'string' && args.manifestUrl.trim()
+            ? args.manifestUrl.trim()
+            : SLATE_MASTER_VERSION_URL;
+        let parsedUrl: URL;
+        try {
+            parsedUrl = new URL(manifestUrl);
+        } catch {
+            throw new Error(`Invalid manifestUrl: "${manifestUrl}".`);
+        }
+        const isLocalHttp = parsedUrl.protocol === 'http:'
+            && (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost');
+        if (parsedUrl.protocol !== 'https:' && !isLocalHttp) {
+            throw new Error(`Refusing non-HTTPS manifestUrl "${manifestUrl}" (only https:// or localhost http:// is allowed).`);
+        }
+
+        let remoteVersion = '';
+        let remoteSchemaVersion: number | null = null;
+        let releaseUrl: string | null = 'https://github.com/range-et/slate/releases';
+        let fetchError: string | undefined;
+
+        if (args.skipRemote !== true) {
+            const timeoutMs = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
+                ? Math.min(15_000, Math.floor(args.timeoutMs))
+                : 4000;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const resp = await fetch(manifestUrl, {
+                    method: 'GET',
+                    headers: { Accept: 'application/json' },
+                    signal: controller.signal,
+                });
+                if (resp.ok) {
+                    const data = (await resp.json()) as Record<string, unknown>;
+                    if (typeof data.slateToolVersion === 'string') {
+                        remoteVersion = data.slateToolVersion.trim();
+                    }
+                    if (typeof data.schemaVersion === 'number') {
+                        remoteSchemaVersion = data.schemaVersion;
+                    }
+                    if (typeof data.releaseUrl === 'string') {
+                        releaseUrl = data.releaseUrl;
+                    }
+                } else {
+                    fetchError = `HTTP ${resp.status}`;
+                }
+            } catch (err) {
+                fetchError = err instanceof Error ? err.message : String(err);
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        const status = evaluateVersionStatus(SLATE_TOOL_VERSION, projectVersion, remoteVersion);
+        const askUserToUpdate = status === 'update_available' || status === 'project_mismatch';
+        const message = status === 'update_available'
+            ? `A newer Slate version (${remoteVersion}) is available on GitHub Pages (local: ${SLATE_TOOL_VERSION}). Ask the user before updating.`
+            : status === 'project_mismatch'
+                ? `Project slate.json pins slateToolVersion "${projectVersion}", which differs from local Slate "${SLATE_TOOL_VERSION}" (cmp=${compareSemver(SLATE_TOOL_VERSION, projectVersion)}). Ask the user whether to update Slate or bump slate.json before compiling.`
+                : status === 'offline'
+                    ? `Could not fetch remote manifest (${fetchError ?? 'skipped'}); local Slate is ${SLATE_TOOL_VERSION}${projectVersion ? ` (matches project ${projectVersion})` : ''}.`
+                    : `Slate is up to date (${SLATE_TOOL_VERSION}).`;
+
+        return {
+            ok: status === 'up_to_date',
+            status,
+            localVersion: SLATE_TOOL_VERSION,
+            projectVersion: projectVersion || null,
+            remoteVersion: remoteVersion || null,
+            remoteSchemaVersion,
+            manifestUrl,
+            releaseUrl,
+            askUserToUpdate,
+            message,
+            ...(fetchError ? { fetchError } : {}),
+        };
+    }
+
     /** Call a tool directly by name and arguments */
     async callTool(name: string, rawArgs: Record<string, unknown>): Promise<McpToolCallResult> {
         try {
@@ -4279,6 +4392,9 @@ export class SlateMcpServer {
                     break;
                 case 'slate_lift_to_flow':
                     result = await this.runSerialized(() => this.toolLiftToFlow(args as any));
+                    break;
+                case 'slate_check_updates':
+                    result = await this.toolCheckUpdates(args as any);
                     break;
                 default:
                     return {
