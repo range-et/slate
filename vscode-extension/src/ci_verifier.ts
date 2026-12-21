@@ -412,10 +412,29 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
         }
         set.add(name);
     };
+    const extractImportBindings = (impLine: string): string[] => {
+        const trimmed = impLine.trim();
+        const fromMatch = trimmed.match(/^from\s+\S+\s+import\s+(.+)$/);
+        if (fromMatch && fromMatch[1].trim() !== '*') {
+            return fromMatch[1].split(',').map(part => {
+                const asMatch = part.trim().match(/^(?:[A-Za-z_][A-Za-z0-9_]*)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+                return asMatch ? asMatch[1] : part.trim();
+            }).filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+        }
+        const impMatch = trimmed.match(/^import\s+(.+)$/);
+        if (impMatch) {
+            return impMatch[1].split(',').map(part => {
+                const asMatch = part.trim().match(/^\S+\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+                return asMatch ? asMatch[1] : part.trim().split('.')[0];
+            }).filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+        }
+        return [];
+    };
     for (const [nodeId, node] of parsedNodes) {
         const folder = nodeId.includes('/') ? nodeId.slice(0, nodeId.lastIndexOf('/')) : '';
         if (node.kind === 'prelude') {
             for (const line of node.code) {
+                for (const b of extractImportBindings(line)) addReserved(folder, b);
                 const m = line.match(/^(?:(?:async\s+)?def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b|^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=/);
                 const binding = m?.[1] ?? m?.[2];
                 if (binding) addReserved(folder, binding);
@@ -435,6 +454,13 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
                 const folderSet = new Set<string>(reservedFlowResultNames.get(folder) ?? []);
                 folderSet.add(flow.name);
                 for (const input of flow.inputs) folderSet.add(input.name);
+                for (const inst of flow.instances) {
+                    if (!inst.node) continue;
+                    const targetNode = parsedNodes.get(inst.node);
+                    for (const imp of targetNode?.imports ?? []) {
+                        for (const b of extractImportBindings(imp)) folderSet.add(b);
+                    }
+                }
                 const resultClass = flowResultClassName(flow.name, folderSet);
                 addReserved(folder, resultClass);
                 addReserved(folder, flow.name);

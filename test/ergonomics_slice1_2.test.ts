@@ -1,3 +1,4 @@
+import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -193,5 +194,32 @@ describe('Slice 2 — compile --check, ruff formatter, pytest conftest, verify -
         });
         expect(untrustedCode).toBe(1);
         expect(JSON.parse(out).errors.some((e: string) => e.includes('requires a trusted workspace'))).toBe(true);
+    });
+
+    it('scripts/verify-contracts.mjs blocks ruff formatter without --trust-workspace and forwards --trust-workspace when passed', async () => {
+        const dir = makeTempProject();
+        const server = new SlateMcpServer(dir);
+        try {
+            await server.toolCompile({});
+        } finally {
+            server.close();
+        }
+        fs.writeFileSync(
+            path.join(dir, 'slate', 'slate.json'),
+            serializeConfig({ slate: 3, name: 'demo', language: 'python', compile: { outDir: 'src', formatter: 'ruff' } }),
+            'utf8',
+        );
+        const scriptPath = path.resolve(process.cwd(), 'scripts', 'verify-contracts.mjs');
+
+        // Without --trust-workspace: must block ruff formatter with trust error
+        const untrusted = spawnSync(process.execPath, [scriptPath, '--json', dir], { encoding: 'utf8' });
+        expect(untrusted.status).toBe(1);
+        const untrustedJson = JSON.parse(untrusted.stdout);
+        expect(untrustedJson.errors.some((e: string) => e.includes('requires a trusted workspace'))).toBe(true);
+
+        // With --trust-workspace: must NOT fail with trust error (reaches formatter layer)
+        const trusted = spawnSync(process.execPath, [scriptPath, '--json', '--trust-workspace', dir], { encoding: 'utf8' });
+        const trustedJson = JSON.parse(trusted.stdout);
+        expect(trustedJson.errors.some((e: string) => e.includes('requires a trusted workspace'))).toBe(false);
     });
 });
