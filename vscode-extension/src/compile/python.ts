@@ -1388,7 +1388,8 @@ export function flowToNode(
     }
     return {
         name: flow.name, intent: '', contract: '', context: [], examples: [], locked: true,
-        order: 1e9, imports, uses: targets.sort(), code, extra: { flow: true },
+        order: 1e9, imports, uses: targets.sort(), code,
+        extra: { flow: true, ...(resultClassName ? { resultClassName } : {}) },
     };
 }
 
@@ -1456,8 +1457,8 @@ export function compilePython(
         const folderReserved = getReserved(folderOf(flowId));
         const node = flowToNode(flowId, flow, resolve, diagnostics, { ...options, reservedNames: folderReserved });
         if (node) {
-            if (canEmitFlowNamedTuple(flow)) {
-                folderReserved.add(flowResultClassName(flow.name, folderReserved));
+            if (typeof node.extra?.resultClassName === 'string') {
+                folderReserved.add(node.extra.resultClassName);
             }
             folderReserved.add(flow.name);
             nodes.set(flowId, node);
