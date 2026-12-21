@@ -62,6 +62,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename
             options.requireTests = true;
         } else if (arg === '--no-require-tests') {
             options.requireTests = false;
+        } else if (arg === '--trust-workspace') {
+            options.isTrusted = true;
         } else if (arg === '--src-roots' && rawArgs[i + 1]) {
             options.srcRoots = splitRoots(rawArgs[++i]);
         } else if (arg.startsWith('--src-roots=')) {
