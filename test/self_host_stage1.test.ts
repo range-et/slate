@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { readNodeFromDisk } from '../vscode-extension/src/node_storage';
 import { SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
 import { credentialPairingKey } from '../vscode-extension/src/llama_transport';
 import { portTsProject } from '../vscode-extension/src/port/ts_importer';
@@ -259,9 +260,9 @@ describe('Stage 1 TypeScript self-hosting gate', () => {
             expect(observedPrompts.some(p => p.includes('### Target stub: clampScore') && p.includes('Bounded Retry Feedback'))).toBe(true);
             expect(observedPrompts.some(p => p.includes('### Target stub: formatPercent') && p.includes('Dependency: clampScore'))).toBe(true);
 
-            // Check updated slate/nodes on disk
-            const persistedClamp = JSON.parse(await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'clampScore.json'), 'utf8'));
-            expect(persistedClamp.verification.state).toBe('passed');
+            // Check updated slate/nodes on disk (paired .ts + .json)
+            const persistedClamp = (await readNodeFromDisk(tmpDir, 'clampScore', 'typescript')).node;
+            expect(persistedClamp.verification?.state).toBe('passed');
             expect(persistedClamp.code.join('\n')).toContain('Math.min(max');
 
             // Compile into dist-ts and verify runtime execution of compiled TS module

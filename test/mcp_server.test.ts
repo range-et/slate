@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     SlateMcpServer, validateStubBody, MCP_TOOLS, runSlateMcpCli
 } from '../vscode-extension/src/mcp/slate_mcp_server';
+import { readNodeFromDisk, writePairedNodeToDisk } from '../vscode-extension/src/node_storage';
 import { credentialPairingKey } from '../vscode-extension/src/llama_transport';
 import { startFakeLlamaServer } from './support/fake_llama_server';
 
@@ -112,7 +113,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             });
         });
 
-        it('tools/list enumerates all 28 required frontier architect tools', async () => {
+        it('tools/list enumerates all 30 required frontier architect tools', async () => {
             const resp = await server.handleRequest({
                 jsonrpc: '2.0',
                 id: 3,
@@ -120,7 +121,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             });
             expect(resp).not.toBeNull();
             const tools = (resp as any).result.tools;
-            expect(tools).toHaveLength(28);
+            expect(tools).toHaveLength(30);
             const toolNames = tools.map((t: any) => t.name);
             expect(toolNames).toEqual([
                 'slate_find',
@@ -151,6 +152,8 @@ describe('Frontier Architect MCP Server (S-510)', () => {
                 'slate_audit_composition',
                 'slate_lift_to_flow',
                 'slate_check_updates',
+                'slate_migrate_nodes',
+                'slate_sync_hashes',
             ]);
             for (const tool of tools) {
                 expect(tool.description).toBeTruthy();
@@ -357,9 +360,10 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             expect(parsed.ok).toBe(true);
             expect(parsed.created).toEqual(['clamp']);
 
-            // Verify file written to slate/nodes/clamp.json
-            const nodeRaw = await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'clamp.json'), 'utf8');
-            const node = JSON.parse(nodeRaw);
+            // Verify paired files written to slate/nodes/clamp.json + clamp.py
+            const hydratedClamp = await readNodeFromDisk(tmpDir, 'clamp', 'python');
+            expect(hydratedClamp.handshakeValid).toBe(true);
+            const node = hydratedClamp.node;
             expect(node.name).toBe('clamp');
             expect(node.intent).toBe('Clamp value to range [lower, upper]');
             expect(node.contract).toBe('lower <= upper');
@@ -450,8 +454,8 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             expect(res.content[0].text).toContain('already has an active implementation');
 
             // Verify original implementation is intact
-            const raw = await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'calc.json'), 'utf8');
-            expect(raw).toContain('return value * 2');
+            const hydratedCalc = await readNodeFromDisk(tmpDir, 'calc', 'python');
+            expect(hydratedCalc.node.code.join('\n')).toContain('return value * 2');
         });
     });
 
@@ -1100,9 +1104,9 @@ describe('Frontier Architect MCP Server (S-510)', () => {
                 });
                 expect(notified.sort()).toEqual(['dec', 'inc']);
 
-                const incNode = JSON.parse(await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'inc.json'), 'utf8'));
+                const incNode = (await readNodeFromDisk(tmpDir, 'inc', 'python')).node;
                 expect(incNode.code).toEqual(['def inc(x: int) -> int:', '    return x + 1']);
-                expect(incNode.verification.state).toBe('passed');
+                expect(incNode.verification?.state).toBe('passed');
 
                 // #84: every forge attempt lands in the per-project ledger and slate_usage summarizes it.
                 const usageRes = await server.callTool('slate_usage', { recentLimit: 1, nodeLimit: 5 });
@@ -1221,8 +1225,9 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             expect(nodeDisk.extension).toBe('.ts');
 
             // Simulate forged implementation on disk, then ensure slate_define_stub refuses overwrite
-            nodeDisk.code = ['export function scaleScore(v: number): number {', '    return v * 2;', '}'];
-            await fs.writeFile(path.join(tmpDir, 'slate', 'nodes', 'scaleScore.json'), JSON.stringify(nodeDisk, null, 2), 'utf8');
+            const hydratedScale = (await readNodeFromDisk(tmpDir, 'scaleScore', 'typescript')).node;
+            hydratedScale.code = ['export function scaleScore(v: number): number {', '    return v * 2;', '}'];
+            await writePairedNodeToDisk(tmpDir, 'scaleScore', hydratedScale, 'typescript');
 
             const overwriteReject = await server.callTool('slate_define_stub', {
                 name: 'scaleScore',
@@ -1770,7 +1775,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
             });
             expect(res.isError).toBe(true);
             expect(res.content[0].text).toContain('cannot be overwritten with a stub');
-            const disk = JSON.parse(await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'native_add.json'), 'utf8'));
+            const disk = (await readNodeFromDisk(tmpDir, 'native_add', 'cpp')).node;
             expect(disk.language).toBe('cpp');
             expect(disk.code[1]).toBe('    return a + b;');
         });

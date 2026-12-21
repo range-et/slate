@@ -10,8 +10,14 @@ import { inferLanguageFromPath, tryNormalizeLanguage, type CanonicalLanguage } f
 import { assertPathInsideRealDir, isPathInsideBase } from './path_safety';
 import { parseModule } from './python_adapter';
 import {
+    hydratePairedNode,
+    nodeIdForSourcePath,
+    pairedCodeRelPath,
+    serializePairedNode,
+} from './node_storage';
+import {
     assertSafeNodeId, CONFIG_PATH, emptyLayout, indexNode, LAYOUT_PATH, NODES_DIR, nodeIdForPath, parseConfig, parseLayout, parseNode, pathForNodeId,
-    serializeLayout, serializeNode, SlateConfig, SlateLayout, SlateNode,
+    serializeLayout, SlateConfig, SlateLayout, SlateNode,
 } from './slate_folder';
 
 export interface FolderIndex {
@@ -75,13 +81,19 @@ export class SlateFolderHost {
         return path.relative(this.root.fsPath, uri.fsPath).replace(/\\/g, '/');
     }
 
-    /** Node id for a node file URI, or null. */
+    /** Node id for a node JSON or paired source file URI, or null. */
     nodeId(uri: vscode.Uri): string | null {
-        return nodeIdForPath(this.relative(uri));
+        const rel = this.relative(uri);
+        return nodeIdForPath(rel) ?? nodeIdForSourcePath(rel);
     }
 
     nodePattern(): vscode.RelativePattern {
         return new vscode.RelativePattern(this.root, `${NODES_DIR}/**/*.json`);
+    }
+
+    /** File watcher pattern covering both node JSON and paired source files (.py/.ts/.js/.cs/.cpp/.ino/.md). */
+    nodeWatchPattern(): vscode.RelativePattern {
+        return new vscode.RelativePattern(this.root, `${NODES_DIR}/**/*`);
     }
 
     flowPattern(): vscode.RelativePattern {
@@ -299,10 +311,53 @@ export class SlateFolderHost {
         for (const uri of uris) {
             const relativePath = this.relative(uri);
             const nodeId = nodeIdForPath(relativePath) ?? relativePath;
-            const file = await this.read(relativePath);
+            let file = await this.read(relativePath);
             if (!file) continue;
-            const dirty = this.isDirty(relativePath);
-            const contentHash = computeContentHash(file.text);
+            let dirty = this.isDirty(relativePath);
+            let pairedCodeText: string | undefined;
+
+            // Forced boot migration: convert clean legacy inline-code JSON nodes into 1:1 paired files
+            // only when the workspace is trusted and the resolved targets are non-symlinked paths inside root.
+            try {
+                const rawObj = JSON.parse(file.text) as Record<string, unknown>;
+                const hasInlineCode = Object.prototype.hasOwnProperty.call(rawObj, 'code');
+                const hasPairedMeta = typeof rawObj.codeFile === 'string' && typeof rawObj.codeHash === 'string';
+                if (!dirty && hasInlineCode && !hasPairedMeta && vscode.workspace.isTrusted) {
+                    const legacyNode = parseNode(file.text);
+                    const paired = serializePairedNode(legacyNode, nodeId, config.language);
+                    const codeUri = this.uri(paired.codeRelPath);
+                    let safeToWrite = true;
+                    if (this.root.scheme === 'file') {
+                        const rootReal = await fs.promises.realpath(this.root.fsPath).catch(() => path.resolve(this.root.fsPath));
+                        await assertPathInsideRealDir(rootReal, codeUri.fsPath, false);
+                        await assertPathInsideRealDir(rootReal, uri.fsPath, false);
+                        for (const targetFs of [codeUri.fsPath, uri.fsPath]) {
+                            try {
+                                const st = await fs.promises.lstat(targetFs);
+                                if (st.isSymbolicLink()) safeToWrite = false;
+                            } catch (lstatErr) {
+                                if ((lstatErr as NodeJS.ErrnoException)?.code !== 'ENOENT') safeToWrite = false;
+                            }
+                        }
+                    }
+                    if (safeToWrite) {
+                        await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(codeUri, '..'));
+                        await vscode.workspace.fs.writeFile(codeUri, new TextEncoder().encode(paired.codeText));
+                        await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(paired.jsonText));
+                        file = { text: paired.jsonText, version: file.version };
+                        pairedCodeText = paired.codeText;
+                    }
+                } else if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                    const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
+                    const codeFile = await this.read(codeRel);
+                    if (this.isDirty(codeRel)) dirty = true;
+                    pairedCodeText = codeFile?.text;
+                }
+            } catch {
+                // Invalid JSON is handled below by indexNode
+            }
+
+            const contentHash = computeContentHash(`${file.text}\0${pairedCodeText ?? ''}`);
             const adapterVersion = `${SLATE_CACHE_LOGIC_VERSION}:index:${config.language}`;
             const lookup = this.indexCache.getNodeRecord({
                 nodeId,
@@ -319,7 +374,10 @@ export class SlateFolderHost {
                 code = lookup.entry.code;
             } else {
                 changedIds.push(nodeId);
-                const indexed = indexNode(relativePath, file.text, config.language, file.version, { checkJpl60: true });
+                const indexed = indexNode(relativePath, file.text, config.language, file.version, {
+                    checkJpl60: true,
+                    pairedCodeText,
+                });
                 document = indexed.document;
                 code = indexed.code;
                 const cacheKey = lookup.hit ? lookup.entry.key : lookup.key;
@@ -410,9 +468,17 @@ export class SlateFolderHost {
         const errors: string[] = [];
         for (const uri of await vscode.workspace.findFiles(this.nodePattern())) {
             const relativePath = this.relative(uri);
+            const nodeId = nodeIdForPath(relativePath)!;
             const file = await this.read(relativePath);
             try {
-                if (file) nodes.set(nodeIdForPath(relativePath)!, parseNode(file.text));
+                if (!file) continue;
+                const parsed = parseNode(file.text);
+                if (parsed.codeFile) {
+                    const codeFile = await this.read(pairedCodeRelPath(nodeId, parsed.codeFile));
+                    nodes.set(nodeId, hydratePairedNode(parsed, codeFile?.text, config.language).node);
+                } else {
+                    nodes.set(nodeId, parsed);
+                }
             } catch (error) {
                 errors.push(`${relativePath}: ${(error as Error).message}`);
             }
@@ -506,23 +572,59 @@ export class SlateFolderHost {
         await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(text));
     }
 
-    /** Current node from its (possibly dirty) document. */
+    /** Current node from its (possibly dirty) JSON and paired source documents. */
     async readNode(nodeId: string): Promise<SlateNode> {
         const file = await this.read(pathForNodeId(nodeId));
         if (!file) throw new Error(`Node ${nodeId} does not exist.`);
-        return parseNode(file.text);
+        const parsed = parseNode(file.text);
+        if (!parsed.codeFile) return parsed;
+        const configFile = await this.read(CONFIG_PATH);
+        const defaultLanguage = configFile ? parseConfig(configFile.text).language : 'python';
+        const codeFile = await this.read(pairedCodeRelPath(nodeId, parsed.codeFile));
+        return hydratePairedNode(parsed, codeFile?.text, defaultLanguage).node;
     }
 
-    /** Rewrite and save one undoable edit; return its version before Save can admit later edits. */
+    /** Rewrite and save paired `<id>.<ext>` + `<id>.json` in one undoable edit; return JSON doc version. */
     async writeNode(nodeId: string, node: SlateNode): Promise<number> {
-        const document = await vscode.workspace.openTextDocument(this.uri(pathForNodeId(nodeId)));
-        const replacement = serializeNode(node);
-        if (replacement === document.getText()) return document.version;
+        const configFile = await this.read(CONFIG_PATH);
+        const defaultLanguage = configFile ? parseConfig(configFile.text).language : 'python';
+        const paired = serializePairedNode(node, nodeId, defaultLanguage);
+        const jsonUri = this.uri(paired.jsonRelPath);
+        const codeUri = this.uri(paired.codeRelPath);
+
+        const jsonDoc = await vscode.workspace.openTextDocument(jsonUri);
         const edit = new vscode.WorkspaceEdit();
-        edit.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), replacement);
+        let changed = false;
+
+        let codeDoc: vscode.TextDocument | null = null;
+        try {
+            await vscode.workspace.fs.stat(codeUri);
+            codeDoc = await vscode.workspace.openTextDocument(codeUri);
+            if (codeDoc.getText() !== paired.codeText) {
+                edit.replace(codeDoc.uri, new vscode.Range(codeDoc.positionAt(0), codeDoc.positionAt(codeDoc.getText().length)), paired.codeText);
+                changed = true;
+            }
+        } catch {
+            edit.createFile(codeUri, { ignoreIfExists: true });
+            edit.insert(codeUri, new vscode.Position(0, 0), paired.codeText);
+            changed = true;
+        }
+
+        if (paired.jsonText !== jsonDoc.getText()) {
+            edit.replace(jsonDoc.uri, new vscode.Range(jsonDoc.positionAt(0), jsonDoc.positionAt(jsonDoc.getText().length)), paired.jsonText);
+            changed = true;
+        }
+
+        if (!changed) return jsonDoc.version;
         if (!await vscode.workspace.applyEdit(edit)) throw new Error('VS Code rejected the node edit.');
-        const appliedVersion = document.version;
-        if (!await document.save()) throw new Error('VS Code could not save the node. The edited buffer is still available.');
+        const appliedVersion = jsonDoc.version;
+        if (jsonDoc.isDirty && !await jsonDoc.save()) {
+            throw new Error('VS Code could not save the node. The edited buffer is still available.');
+        }
+        const savedCodeDoc = codeDoc ?? await vscode.workspace.openTextDocument(codeUri);
+        if (savedCodeDoc.isDirty && !await savedCodeDoc.save()) {
+            throw new Error(`VS Code could not save ${paired.codeRelPath}.`);
+        }
         return appliedVersion;
     }
 
@@ -531,7 +633,12 @@ export class SlateFolderHost {
             throw new Error(`Invalid node name "${node.name}": must be a valid identifier.`);
         }
         const nodeId = assertSafeNodeId(node.name);
-        const uri = this.uri(pathForNodeId(nodeId));
+        const configFile = await this.read(CONFIG_PATH);
+        const defaultLanguage = configFile ? parseConfig(configFile.text).language : 'python';
+        const freshNode: SlateNode = { ...node, codeFile: undefined, codeHash: undefined };
+        const paired = serializePairedNode(freshNode, nodeId, defaultLanguage);
+        const uri = this.uri(paired.jsonRelPath);
+        const codeUri = this.uri(paired.codeRelPath);
         try {
             await vscode.workspace.fs.stat(uri);
             throw new Error(`Node ${nodeId} already exists.`);
@@ -539,9 +646,12 @@ export class SlateFolderHost {
             if (error instanceof Error && error.message.startsWith('Node ')) throw error;
         }
         const edit = new vscode.WorkspaceEdit();
+        edit.createFile(codeUri, { ignoreIfExists: false });
+        edit.insert(codeUri, new vscode.Position(0, 0), paired.codeText);
         edit.createFile(uri, { ignoreIfExists: false });
-        edit.insert(uri, new vscode.Position(0, 0), serializeNode(node));
+        edit.insert(uri, new vscode.Position(0, 0), paired.jsonText);
         if (!await vscode.workspace.applyEdit(edit)) throw new Error('VS Code rejected the new node.');
+        await (await vscode.workspace.openTextDocument(codeUri)).save();
         await (await vscode.workspace.openTextDocument(uri)).save();
         await this.syncDirtyLayout();
         this.layout.positions[nodeId] = position;
@@ -549,9 +659,10 @@ export class SlateFolderHost {
         return nodeId;
     }
 
-    /** Line of the `"code"` key, for revealing a node file. */
+    /** Line of the `"codeFile"` or `"code"` key, for revealing a node file. */
     static codeLine(text: string): number {
-        const index = text.split('\n').findIndex(line => line.trimStart().startsWith('"code"'));
+        const lines = text.split('\n');
+        const index = lines.findIndex(line => line.trimStart().startsWith('"codeFile"') || line.trimStart().startsWith('"code"'));
         return Math.max(0, index);
     }
 }

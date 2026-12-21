@@ -7,7 +7,8 @@ const path = require('path');
 
 const out = path.join(__dirname, '..', 'vscode-extension', 'out');
 const { compilePython } = require(path.join(out, 'compile', 'python.js'));
-const { parseConfig, parseNode } = require(path.join(out, 'slate_folder.js'));
+const { parseConfig } = require(path.join(out, 'slate_folder.js'));
+const { readNodeFromDiskSync } = require(path.join(out, 'node_storage.js'));
 const { parseFlow, unitSignature } = require(path.join(out, 'flow.js'));
 const { parseModule } = require(path.join(out, 'python_adapter.js'));
 
@@ -22,7 +23,10 @@ const walk = dir => fs.existsSync(path.join(root, dir))
     : [];
 
 const config = parseConfig(read('slate/slate.json'));
-const nodes = new Map(walk('slate/nodes').map(name => [name.slice(0, -5), parseNode(read(`slate/nodes/${name}`))]));
+const nodes = new Map(walk('slate/nodes').map(name => {
+    const id = name.slice(0, -5);
+    return [id, readNodeFromDiskSync(root, id, config.language).node];
+}));
 const flows = new Map(walk('slate/flows').map(name => [name.slice(0, -5), parseFlow(read(`slate/flows/${name}`))]));
 const library = new Map();
 for (const file of config.library ?? []) {

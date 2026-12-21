@@ -401,14 +401,20 @@ export async function runBenchmarkOffload(options = {}) {
             flowVerifyResult = await callMcp('slate_verify_flow', {});
         }
 
-        // 5. Measure forged node LOC on disk
+        // 5. Measure forged node LOC on disk (supports paired <id>.<ext> + <id>.json)
         let tier2ForgedCodeLoc = 0;
         let tier2ForgedCheckLoc = 0;
         for (const stub of stubsPayload) {
             const nodePath = path.join(slateDir, 'nodes', `${stub.name}.json`);
             try {
                 const parsed = parseNode(await fsp.readFile(nodePath, 'utf8'));
-                tier2ForgedCodeLoc += parsed.code.length;
+                if (parsed.codeFile) {
+                    const codeRaw = await fsp.readFile(path.join(path.dirname(nodePath), parsed.codeFile), 'utf8');
+                    const lines = codeRaw.replace(/\r\n?/g, '\n').split('\n').filter((_, idx, arr) => idx < arr.length - 1 || arr[idx].trim() !== '');
+                    tier2ForgedCodeLoc += lines.length;
+                } else {
+                    tier2ForgedCodeLoc += parsed.code.length;
+                }
                 tier2ForgedCheckLoc += (parsed.check ?? []).length;
             } catch {
                 // ignore unreadable node

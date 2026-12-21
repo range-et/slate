@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { computeSingleNodeMergeFingerprint } from '../vscode-extension/src/batch_forge';
 import { ForgeJobManager, resolveSafeStagingDir } from '../vscode-extension/src/forge_jobs';
+import { readNodeFromDiskSync } from '../vscode-extension/src/node_storage';
 import { parseNode, serializeNode } from '../vscode-extension/src/slate_folder';
 import { sourceHash } from '../vscode-extension/src/python_adapter';
 import { startFakeLlamaServer, type FakeLlamaServer } from './support/fake_llama_server';
@@ -73,8 +74,8 @@ describe('ForgeJobManager async staging overlay & auto-merge (#81)', () => {
         const digest = manager.results(submitted.jobId);
         expect(digest).toMatchObject({ ok: true, done: true, ready: true, forgedCount: 2, jobId: submitted.jobId });
 
-        // Real files merged cleanly; staging nodes/ cleaned up; .gitignore written.
-        expect(parseNode(fs.readFileSync(path.join(tmpDir, 'slate', 'nodes', 'add_a.json'), 'utf8')).code).toContain('    return x + 1');
+        // Real files merged cleanly as paired files; staging nodes/ cleaned up; .gitignore written.
+        expect(readNodeFromDiskSync(tmpDir, 'add_a', 'python').node.code).toContain('    return x + 1');
         expect(fs.existsSync(path.join(tmpDir, '.slate', 'staging', submitted.jobId, 'nodes'))).toBe(false);
         expect(fs.readFileSync(path.join(tmpDir, '.slate', 'staging', '.gitignore'), 'utf8')).toBe('*\n');
 

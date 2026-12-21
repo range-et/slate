@@ -205,7 +205,7 @@ describe('flow codegen', () => {
         expect(result.files.get('demo.py')).toMatch(/^from typing import List\nfrom math import add, double, stats\n\n/m);
     });
 
-    it('returns a tuple for several outputs and unpacks it where the flow is used, across modules', () => {
+    it('returns a NamedTuple for several outputs and unpacks it where the flow is used, across modules', () => {
         const result = compile([
             ['math/pair', flow({
                 name: 'pair', inputs: [{ name: 'n', annotation: 'int' }],
@@ -221,9 +221,72 @@ describe('flow codegen', () => {
             })],
         ]);
         expect(result.diagnostics).toEqual([{ severity: 'warning', message: 'flows/use: input n is unused.' }, { severity: 'warning', message: 'flows/use: input unused is unused.' }]);
-        expect(result.files.get('math.py')).toContain('def pair(n: int):\n    v_d = double(x=n)\n    return (n, v_d)');
+        expect(result.files.get('math.py')).toContain('from typing import Any, NamedTuple');
+        expect(result.files.get('math.py')).toContain([
+            'class PairResult(NamedTuple):',
+            '    once: int',
+            '    twice: Any',
+            '',
+            '',
+            'def pair(n: int) -> PairResult:',
+            '    v_d = double(x=n)',
+            '    return PairResult(once=n, twice=v_d)',
+        ].join('\n'));
         expect(result.files.get('demo.py')).toContain('from math import pair\n');
         expect(result.files.get('demo.py')).toContain('def use(n: int, unused) -> int:\n    v_k = 3\n    v_x_once, v_x_twice = pair(n=v_k)\n    return v_x_twice');
+    });
+
+    it('avoids NamedTuple class collisions and falls back to bare tuple for underscore-prefixed output names', () => {
+        const nodesWithClass = new Map([
+            ['math/double', node('double', ['def double(x: int) -> int:', '    return x * 2'])],
+            ['math/PairResult', { ...node('PairResult', ['class PairResult:', '    pass']), kind: 'class' as const }],
+        ]);
+        const result = compilePython(nodesWithClass, { slate: 3, name: 'demo', language: 'python' }, new Map([
+            ['math/pair', flow({
+                name: 'pair', inputs: [{ name: 'n', annotation: 'int' }],
+                outputs: [{ name: 'once', annotation: 'int' }, { name: 'twice', annotation: 'int' }],
+                instances: [{ id: 'd', node: 'math/double' }],
+                wires: [{ from: 'input:n', to: 'output:once' }, { from: 'input:n', to: 'd.in:x' }, { from: 'd.out', to: 'output:twice' }],
+            })],
+            ['math/raw_pair', flow({
+                name: 'raw_pair', inputs: [{ name: 'n', annotation: 'int' }],
+                outputs: [{ name: '_private', annotation: 'int' }, { name: 'twice', annotation: 'int' }],
+                instances: [{ id: 'd', node: 'math/double' }],
+                wires: [{ from: 'input:n', to: 'output:_private' }, { from: 'input:n', to: 'd.in:x' }, { from: 'd.out', to: 'output:twice' }],
+            })],
+        ]));
+        expect(result.diagnostics).toEqual([]);
+        expect(result.files.get('math.py')).toContain('class PairResult2(NamedTuple):');
+        expect(result.files.get('math.py')).toContain('def pair(n: int) -> PairResult2:\n    v_d = double(x=n)\n    return PairResult2(once=n, twice=v_d)');
+        expect(result.files.get('math.py')).toContain('def raw_pair(n: int) -> tuple[int, int]:\n    v_d = double(x=n)\n    return (n, v_d)');
+    });
+
+    it('reserves flow input names and actual emitted NamedTuple class names across sibling flows', () => {
+        const nodesMap = new Map([
+            ['math/double', node('double', ['def double(x: int) -> int:', '    return x * 2'])],
+        ]);
+        const result = compilePython(nodesMap, { slate: 3, name: 'demo', language: 'python' }, new Map([
+            ['math/pair', flow({
+                name: 'pair',
+                inputs: [{ name: 'PairResult', annotation: 'int' }],
+                outputs: [{ name: 'once', annotation: 'int' }, { name: 'twice', annotation: 'int' }],
+                instances: [{ id: 'd', node: 'math/double' }],
+                wires: [{ from: 'input:PairResult', to: 'output:once' }, { from: 'input:PairResult', to: 'd.in:x' }, { from: 'd.out', to: 'output:twice' }],
+            })],
+            ['math/pair_', flow({
+                name: 'pair_',
+                inputs: [{ name: 'n', annotation: 'int' }],
+                outputs: [{ name: 'once', annotation: 'int' }, { name: 'twice', annotation: 'int' }],
+                instances: [{ id: 'd', node: 'math/double' }],
+                wires: [{ from: 'input:n', to: 'output:once' }, { from: 'input:n', to: 'd.in:x' }, { from: 'd.out', to: 'output:twice' }],
+            })],
+        ]));
+        expect(result.diagnostics).toEqual([]);
+        const py = result.files.get('math.py') ?? '';
+        expect(py).toContain('class PairResult2(NamedTuple):');
+        expect(py).toContain('def pair(PairResult: int) -> PairResult2:');
+        expect(py).toContain('class PairResult(NamedTuple):');
+        expect(py).toContain('def pair_(n: int) -> PairResult:');
     });
 
     it('calls library units through an import of their module', () => {

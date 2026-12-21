@@ -29,6 +29,7 @@ const HELP_TEXT = [
     '  --allow-library-in-out-dir       Skip declared slate.json library files inside compile.outDir during drift checks (burn-down mode)',
     '  --no-allow-library-in-out-dir      Enforce strict drift checks even for library files in compile.outDir',
     '  --strict-no-overrides            Fail CI if any node contains an active scratchpad override',
+    '  --trust-workspace                Trust workspace to execute configured external formatters (e.g. compile.formatter="ruff")',
     '  --write-baseline <path>   Write fingerprinted CI baseline snapshot JSON to <path>',
     '  --baseline <path>         Compare current CI & architecture metrics against baseline snapshot JSON',
     '  --markdown-summary <path> Write deterministic PR architectural delta Markdown to <path>',
@@ -58,6 +59,9 @@ export function runSlateVerifyCiCli(
             io.stdout(HELP_TEXT);
             return 0;
         }
+        if (arg === '--ci') {
+            continue;
+        }
         if (arg === '--json') {
             jsonMode = true;
             continue;
@@ -80,6 +84,10 @@ export function runSlateVerifyCiCli(
         }
         if (arg === '--strict-no-overrides') {
             options.strictNoOverrides = true;
+            continue;
+        }
+        if (arg === '--trust-workspace') {
+            options.isTrusted = true;
             continue;
         }
         if (arg === '--write-baseline' && argv[i + 1]) {

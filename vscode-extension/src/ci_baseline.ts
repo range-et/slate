@@ -6,6 +6,7 @@ import type { CiVerificationReport } from './ci_verifier';
 import { flowIdForPath, parseFlow } from './flow';
 import { analyzeProjectGraph, computeClassCohesion } from './graph_analytics';
 import type { HarnessDocument, HarnessFlow, VisibilityTier } from './harness_protocol';
+import { pairedCodeRelPath } from './node_storage';
 import { CONFIG_PATH, DEFAULT_NODE_LANGUAGE, indexNode, parseConfig } from './slate_folder';
 
 export const CI_BASELINE_VERSION = 1;
@@ -164,9 +165,21 @@ export function buildCiBaselineSnapshot(
     const documents: HarnessDocument[] = [];
     for (const rel of listJsonRelative(path.join(projectDir, 'slate', 'nodes'))) {
         const nodeRel = `slate/nodes/${rel}`;
+        const nodeId = rel.slice(0, -'.json'.length);
         try {
             const raw = fs.readFileSync(path.join(projectDir, 'slate', 'nodes', rel), 'utf8');
-            const indexed = indexNode(nodeRel, raw, defaultLanguage, null, { checkJpl60: true });
+            let pairedCodeText: string | undefined;
+            try {
+                const rawObj = JSON.parse(raw) as { codeFile?: unknown };
+                if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                    const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
+                    const absCode = path.join(projectDir, ...codeRel.split('/'));
+                    if (fs.existsSync(absCode)) pairedCodeText = fs.readFileSync(absCode, 'utf8');
+                }
+            } catch {
+                // Handled by indexNode
+            }
+            const indexed = indexNode(nodeRel, raw, defaultLanguage, null, { checkJpl60: true, pairedCodeText });
             documents.push(indexed.document);
         } catch {
             // Ignore unreadable node files (already captured by Pillar 1/2 errors)

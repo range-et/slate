@@ -4,8 +4,6 @@
   "intent": "Format a percentage for display",
   "contract": "Format numeric percentage value as string ending with %",
   "locked": false,
-  "code": [
-    "def label(value: int) -> str:",
-    "    return f\"{value}%\""
-  ]
+  "codeFile": "label.py",
+  "codeHash": "sha256:da8089c87b54d8a97b3a3d0ded94def9a5a09cc876633a9bdd358dd77dafbcbe"
 }

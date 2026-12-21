@@ -12,6 +12,7 @@ import {
     type BatchForgeResult,
 } from '../vscode-extension/src/batch_forge';
 import { credentialPairingKey } from '../vscode-extension/src/llama_transport';
+import { readNodeFromDisk } from '../vscode-extension/src/node_storage';
 import { parseNode, serializeNode, type SlateNode } from '../vscode-extension/src/slate_folder';
 import { startFakeLlamaServer } from './support/fake_llama_server';
 
@@ -189,7 +190,7 @@ describe('Stateless batched Tier 2 forge (batch_forge.ts)', () => {
         expect(seenPrompts).toHaveLength(3);
         expect(forgedIds.sort()).toEqual(['alpha', 'gamma', 'sub/beta']);
 
-        const alphaDisk = parseNode(await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'alpha.json'), 'utf8'));
+        const alphaDisk = (await readNodeFromDisk(tmpDir, 'alpha', 'python')).node;
         expect(alphaDisk.code).toEqual(['def alpha(x: int) -> int:', '    return x + 1']);
         expect(alphaDisk.check).toEqual(['def test_alpha():', '    assert alpha(2) == 3']);
         expect(alphaDisk.verification?.state).toBe('passed');
@@ -243,7 +244,7 @@ describe('Stateless batched Tier 2 forge (batch_forge.ts)', () => {
         expect(prompts[2]).not.toContain('=====');
         expect(prompts[2]).toContain('assert triple');
 
-        const tripleDisk = parseNode(await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'triple.json'), 'utf8'));
+        const tripleDisk = (await readNodeFromDisk(tmpDir, 'triple', 'python')).node;
         expect(tripleDisk.code).toEqual(['def triple(x: int) -> int:', '    return x * 3']);
         expect(tripleDisk.verification?.retryCount).toBe(2);
     }, 20_000);
@@ -306,7 +307,7 @@ describe('Stateless batched Tier 2 forge (batch_forge.ts)', () => {
         });
         expect(overwritten.ok).toBe(true);
         expect(overwritten.results[0].written).toBe(true);
-        const doneAfter = parseNode(await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'done_b.json'), 'utf8'));
+        const doneAfter = (await readNodeFromDisk(tmpDir, 'done_b', 'python')).node;
         expect(doneAfter.code[1]).toBe('    return x + 2');
     });
 
@@ -647,7 +648,7 @@ describe('Stateless batched Tier 2 forge (batch_forge.ts)', () => {
         expect(writeRes.waves).toBe(2);
         expect(writeRes.forgedCount).toBe(3);
 
-        const sqrtDisk = parseNode(await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'scientific', 'square_root.json'), 'utf8'));
+        const sqrtDisk = (await readNodeFromDisk(tmpDir, 'scientific/square_root', 'python')).node;
         expect(sqrtDisk.imports).toContain('import math');
         expect(sqrtDisk.code[0]).toBe('def square_root(x: float) -> float:');
     }, 30_000);

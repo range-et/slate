@@ -2,8 +2,9 @@ import Ajv, { type ValidateFunction } from 'ajv';
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { formatCompiledFiles } from './compile_formatter';
 import { EMBEDDED_FLOW_SCHEMA, EMBEDDED_NODE_SCHEMA } from './contract_schemas';
-import { parseFlow, unitSignature, type CallableSignature } from './flow';
+import { canEmitFlowNamedTuple, flowResultClassName, parseFlow, unitSignature, type CallableSignature } from './flow';
 import { isScratchpadOverride } from './generated/scratchpad_core';
 import type { ParsedUnit, SlateFlow } from './harness_protocol';
 import { compileProjectForLanguage, getLanguageAdapter, tryGetLanguageAdapter, type LanguageAdapter } from './language_adapter';
@@ -13,6 +14,13 @@ import {
     IncrementalWorkspaceCache,
     SLATE_CACHE_LOGIC_VERSION,
 } from './incremental_cache';
+import {
+    computeCodeHash,
+    findOrphanNodeSourceFilesSync,
+    hydratePairedNode,
+    pairedCodeRelPath,
+    readNodeFromDiskSync,
+} from './node_storage';
 import { DEFAULT_NODE_LANGUAGE, parseConfig, parseNode, type SlateCiConfig, type SlateConfig, type SlateNode } from './slate_folder';
 
 export interface ResolvedCiConfig {
@@ -28,6 +36,7 @@ export interface CiVerifyOptions {
     requireTests?: boolean;
     allowLibraryInOutDir?: boolean;
     strictNoOverrides?: boolean;
+    isTrusted?: boolean;
     cache?: IncrementalWorkspaceCache;
     dirtyBuffers?: ReadonlyMap<string, string>;
 }
@@ -371,7 +380,7 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
     for (const file of listJsonFiles(nodesDir)) {
         try {
             const nodeId = file.slice(0, -'.json'.length);
-            const node = parseNode(fs.readFileSync(path.join(nodesDir, file), 'utf8'));
+            const node = readNodeFromDiskSync(projectDir, nodeId, config.language).node;
             parsedNodes.set(nodeId, node);
             if (!node.classOwner) {
                 documentedUnits.add(node.name);
@@ -394,11 +403,69 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
         }
     }
 
+    const reservedFlowResultNames = new Map<string, Set<string>>();
+    const addReserved = (folder: string, name: string) => {
+        let set = reservedFlowResultNames.get(folder);
+        if (!set) {
+            set = new Set<string>();
+            reservedFlowResultNames.set(folder, set);
+        }
+        set.add(name);
+    };
+    const extractImportBindings = (impLine: string): string[] => {
+        const trimmed = impLine.trim();
+        const fromMatch = trimmed.match(/^from\s+\S+\s+import\s+(.+)$/);
+        if (fromMatch && fromMatch[1].trim() !== '*') {
+            return fromMatch[1].split(',').map(part => {
+                const asMatch = part.trim().match(/^(?:[A-Za-z_][A-Za-z0-9_]*)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+                return asMatch ? asMatch[1] : part.trim();
+            }).filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+        }
+        const impMatch = trimmed.match(/^import\s+(.+)$/);
+        if (impMatch) {
+            return impMatch[1].split(',').map(part => {
+                const asMatch = part.trim().match(/^\S+\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+                return asMatch ? asMatch[1] : part.trim().split('.')[0];
+            }).filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+        }
+        return [];
+    };
+    for (const [nodeId, node] of parsedNodes) {
+        const folder = nodeId.includes('/') ? nodeId.slice(0, nodeId.lastIndexOf('/')) : '';
+        if (node.kind === 'prelude') {
+            for (const line of node.code) {
+                for (const b of extractImportBindings(line)) addReserved(folder, b);
+                const m = line.match(/^(?:(?:async\s+)?def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b|^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=/);
+                const binding = m?.[1] ?? m?.[2];
+                if (binding) addReserved(folder, binding);
+            }
+        } else if (!node.classOwner) {
+            addReserved(folder, node.name);
+        }
+    }
     for (const file of listJsonFiles(flowsDir)) {
         try {
             const flow = parseFlow(fs.readFileSync(path.join(flowsDir, file), 'utf8'));
+            const flowId = file.slice(0, -'.json'.length);
             documentedUnits.add(flow.name);
-            documentedUnits.add(file.slice(0, -'.json'.length));
+            documentedUnits.add(flowId);
+            if (canEmitFlowNamedTuple(flow)) {
+                const folder = flowId.includes('/') ? flowId.slice(0, flowId.lastIndexOf('/')) : '';
+                const folderSet = new Set<string>(reservedFlowResultNames.get(folder) ?? []);
+                folderSet.add(flow.name);
+                for (const input of flow.inputs) folderSet.add(input.name);
+                for (const inst of flow.instances) {
+                    if (!inst.node) continue;
+                    const targetNode = parsedNodes.get(inst.node);
+                    for (const imp of targetNode?.imports ?? []) {
+                        for (const b of extractImportBindings(imp)) folderSet.add(b);
+                    }
+                }
+                const resultClass = flowResultClassName(flow.name, folderSet);
+                addReserved(folder, resultClass);
+                addReserved(folder, flow.name);
+                documentedUnits.add(resultClass);
+            }
         } catch {
             // Flow parse errors reported by schema pillar
         }
@@ -494,7 +561,7 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
 }
 
 /** Verify compiled output matches committed disk output in `compile.outDir` (default `src`). */
-export function checkProjectDrift(projectDir: string, options?: { allowLibraryInOutDir?: boolean }): DriftCheckResult {
+export function checkProjectDrift(projectDir: string, options?: { allowLibraryInOutDir?: boolean; isTrusted?: boolean }): DriftCheckResult {
     const errors: string[] = [];
     const warnings: string[] = [];
     const filesChecked: string[] = [];
@@ -521,7 +588,7 @@ export function checkProjectDrift(projectDir: string, options?: { allowLibraryIn
     const nodes = new Map<string, SlateNode>();
     for (const file of listJsonFiles(path.join(projectDir, 'slate', 'nodes'))) {
         const nodeId = file.slice(0, -'.json'.length);
-        nodes.set(nodeId, parseNode(fs.readFileSync(path.join(projectDir, 'slate', 'nodes', file), 'utf8')));
+        nodes.set(nodeId, readNodeFromDiskSync(projectDir, nodeId, config.language).node);
     }
 
     const flows = new Map<string, SlateFlow>();
@@ -539,7 +606,14 @@ export function checkProjectDrift(projectDir: string, options?: { allowLibraryIn
         }
     }
 
-    const result = compileProjectForLanguage(nodes, config, flows, library);
+    const rawResult = compileProjectForLanguage(nodes, config, flows, library);
+    const formatted = formatCompiledFiles(rawResult.files, config.compile?.formatter, projectDir, {
+        isTrusted: options?.isTrusted ?? false,
+    });
+    const result = {
+        files: formatted.files,
+        diagnostics: [...rawResult.diagnostics, ...formatted.diagnostics],
+    };
 
     for (const diag of result.diagnostics) {
         if (diag.severity === 'error') {
@@ -665,7 +739,7 @@ export function checkProjectTests(
     for (const file of listJsonFiles(path.join(projectDir, 'slate', 'nodes'))) {
         try {
             const nodeId = file.slice(0, -'.json'.length);
-            const node = parseNode(fs.readFileSync(path.join(projectDir, 'slate', 'nodes', file), 'utf8'));
+            const node = readNodeFromDiskSync(projectDir, nodeId, config.language).node;
             nodesById.set(nodeId, node);
             if (node.kind === 'class') {
                 classNames.add(node.name);
@@ -837,6 +911,12 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
         cache.loadFromDisk(resolvedProjectDir, { cacheDirOverride: userCacheDir });
     }
     const dirtyBuffers = options?.dirtyBuffers;
+    for (const orphan of findOrphanNodeSourceFilesSync(resolvedProjectDir)) {
+        schemaErrors.push(
+            `[ORPHAN_NODE_SOURCE] Orphan source file "${orphan}" has no paired .json metadata file under slate/nodes/.`,
+        );
+    }
+
     const rawByNodeId = new Map<string, { file: string; raw: string; isDirty: boolean; contentHash: string }>();
     for (const file of nodeFiles) {
         nodesCount++;
@@ -864,8 +944,50 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
             schemaErrors.push(`${file}: not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
             continue;
         }
+
+        let pairedCodeRaw = '';
+        if (typeof data.codeFile === 'string' && data.codeFile.trim()) {
+            try {
+                const codeRel = pairedCodeRelPath(nodeId, data.codeFile);
+                const dirtyCode = dirtyBuffers?.get(codeRel) ?? dirtyBuffers?.get(data.codeFile);
+                let rawCodeText: string | undefined;
+                if (dirtyCode !== undefined) {
+                    rawCodeText = dirtyCode;
+                    isDirty = true;
+                } else {
+                    const absCode = path.join(resolvedProjectDir, ...codeRel.split('/'));
+                    if (fs.existsSync(absCode)) {
+                        rawCodeText = fs.readFileSync(absCode, 'utf8');
+                    }
+                }
+                if (rawCodeText === undefined) {
+                    schemaErrors.push(`[MISSING_CODE_FILE] ${file}: missing paired source file "${codeRel}".`);
+                } else {
+                    pairedCodeRaw = rawCodeText;
+                    const actualHash = computeCodeHash(rawCodeText);
+                    if (typeof data.codeHash !== 'string' || data.codeHash !== actualHash) {
+                        schemaErrors.push(
+                            `[CODE_HASH_MISMATCH] ${file}: paired file "${codeRel}" hash mismatch (expected ${String(data.codeHash ?? 'none')}, got ${actualHash}). Re-verify or run "slate sync-hashes".`,
+                        );
+                    }
+                    try {
+                        const hydrated = hydratePairedNode(parseNode(raw), rawCodeText, config.language);
+                        data = {
+                            ...data,
+                            code: hydrated.node.code,
+                            imports: hydrated.node.imports,
+                        };
+                    } catch {
+                        // Schema validation below will report malformed fields
+                    }
+                }
+            } catch (err) {
+                schemaErrors.push(`${file}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+        }
+
         parsedNodeRecords.set(nodeId, data);
-        rawByNodeId.set(nodeId, { file, raw, isDirty, contentHash: computeContentHash(raw) });
+        rawByNodeId.set(nodeId, { file, raw, isDirty, contentHash: computeContentHash(`${raw}\0${pairedCodeRaw}`) });
     }
 
     const signatureHashes = new Map<string, string>();
@@ -979,7 +1101,10 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
     }
 
     const parityRes = checkProjectParity(resolvedProjectDir, { srcRoots: resolvedCi.srcRoots });
-    const driftRes = checkProjectDrift(resolvedProjectDir, { allowLibraryInOutDir: resolvedCi.allowLibraryInOutDir });
+    const driftRes = checkProjectDrift(resolvedProjectDir, {
+        allowLibraryInOutDir: resolvedCi.allowLibraryInOutDir,
+        isTrusted: options?.isTrusted,
+    });
     const codeErrors = [...parityRes.errors, ...driftRes.errors];
 
     const testRes = checkProjectTests(resolvedProjectDir, {

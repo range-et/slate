@@ -152,20 +152,24 @@ suite('Slate Frontier Architect MCP Suite', () => {
             assert.equal(data.ok, true);
             assert.deepEqual(data.created, [stubName]);
 
-            // Verify file written to disk
+            // Verify paired files written to disk
             const fileRaw = await vscode.workspace.fs.readFile(stubFileUri);
             const node = JSON.parse(new TextDecoder().decode(fileRaw));
             assert.equal(node.name, stubName);
             assert.equal(node.intent, 'Compute something via forged body later');
             assert.equal(node.contract, 'x > 0 and y > 0');
             assert.equal(node.cases.length, 1);
-            assert.deepEqual(node.code, [
+            assert.equal(node.codeFile, `${stubName}.py`);
+            const stubPyUri = vscode.Uri.joinPath(folder, 'nodes', `${stubName}.py`);
+            const pyRaw = new TextDecoder().decode(await vscode.workspace.fs.readFile(stubPyUri));
+            assert.deepEqual(pyRaw.replace(/\r\n?/g, '\n').trimEnd().split('\n'), [
                 `def ${stubName}(x: int, y: int) -> int:`,
                 '    raise NotImplementedError',
             ]);
         } finally {
             try {
                 await vscode.workspace.fs.delete(stubFileUri);
+                await vscode.workspace.fs.delete(vscode.Uri.joinPath(folder, 'nodes', `${stubName}.py`)).then(undefined, () => {});
                 const layoutUri = vscode.Uri.joinPath(folder, 'layout.json');
                 const raw = await vscode.workspace.fs.readFile(layoutUri);
                 const layout = JSON.parse(new TextDecoder().decode(raw));

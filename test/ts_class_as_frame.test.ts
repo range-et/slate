@@ -17,6 +17,7 @@ import { buildForgePacket, validateForgeCandidate } from '../vscode-extension/sr
 import { callables } from '../src/harness/graph';
 import { credentialPairingKey } from '../vscode-extension/src/llama_transport';
 import { SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
+import { readNodeFromDisk } from '../vscode-extension/src/node_storage';
 import { portTsProject } from '../vscode-extension/src/port/ts_importer';
 import {
     checkNodeCode,
@@ -1035,21 +1036,11 @@ describe('TypeScript Class-as-Frame, Type Nodes, Declaration Merging & ESM Verif
                 await expect(fs.stat(path.join(root, 'src', 'scene', 'SceneDrawer.ts'))).rejects.toThrow();
 
                 // 5. Run strict tsc + Node verification on forged render method
-                const renderNode = JSON.parse(
-                    await fs.readFile(path.join(root, 'slate', 'nodes', 'scene', 'SceneDrawer', 'render.json'), 'utf8'),
-                ) as SlateNode;
-                const ctorNode = JSON.parse(
-                    await fs.readFile(path.join(root, 'slate', 'nodes', 'scene', 'SceneDrawer', 'constructor.json'), 'utf8'),
-                ) as SlateNode;
-                const prefixNode = JSON.parse(
-                    await fs.readFile(path.join(root, 'slate', 'nodes', 'scene', 'SceneDrawer', 'prefixTitle.json'), 'utf8'),
-                ) as SlateNode;
-                const drawerNode = JSON.parse(
-                    await fs.readFile(path.join(root, 'slate', 'nodes', 'scene', 'SceneDrawer.json'), 'utf8'),
-                ) as SlateNode;
-                const cfgNode = JSON.parse(
-                    await fs.readFile(path.join(root, 'slate', 'nodes', 'scene', 'SceneConfig.json'), 'utf8'),
-                ) as SlateNode;
+                const renderNode = (await readNodeFromDisk(root, 'scene/SceneDrawer/render', 'typescript')).node;
+                const ctorNode = (await readNodeFromDisk(root, 'scene/SceneDrawer/constructor', 'typescript')).node;
+                const prefixNode = (await readNodeFromDisk(root, 'scene/SceneDrawer/prefixTitle', 'typescript')).node;
+                const drawerNode = (await readNodeFromDisk(root, 'scene/SceneDrawer', 'typescript')).node;
+                const cfgNode = (await readNodeFromDisk(root, 'scene/SceneConfig', 'typescript')).node;
                 const expandedRender = collectExpandedDependencies(
                     'scene/SceneDrawer/render',
                     renderNode,

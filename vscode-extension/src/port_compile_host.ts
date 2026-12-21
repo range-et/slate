@@ -12,9 +12,11 @@ import {
     tryNormalizeLanguage,
 } from './language_adapter';
 import { normalizeCompileOutputPath } from './language_types';
+import { formatCompiledFiles } from './compile_formatter';
+import { serializePairedNode } from './node_storage';
 import { assertPathInsideRealDir, assertSafeCompileOutDir, caseCollisionKey } from './path_safety';
 import { formatPortReport } from './port/python_importer';
-import { CONFIG_PATH, emptyLayout, LAYOUT_PATH, NODES_DIR, pathForNodeId, serializeLayout, serializeNode } from './slate_folder';
+import { CONFIG_PATH, emptyLayout, LAYOUT_PATH, NODES_DIR, serializeLayout } from './slate_folder';
 import { SlateFolderHost } from './slate_folder_host';
 
 // VS Code side of Port Project… and Compile. Both write with plain fs
@@ -149,7 +151,9 @@ export async function portProjectFolder(
     const layout = vscode.Uri.joinPath(root, ...LAYOUT_PATH.split('/'));
     if (!await exists(layout)) await writeText(layout, serializeLayout(emptyLayout()));
     for (const [nodeId, node] of nodes) {
-        await writeText(vscode.Uri.joinPath(root, ...pathForNodeId(nodeId).split('/')), serializeNode(node));
+        const paired = serializePairedNode(node, nodeId, ported.config?.language ?? 'python');
+        await writeText(vscode.Uri.joinPath(root, ...paired.codeRelPath.split('/')), paired.codeText);
+        await writeText(vscode.Uri.joinPath(root, ...paired.jsonRelPath.split('/')), paired.jsonText);
     }
     if (ported.flows) {
         for (const [flowId, flow] of ported.flows) {
@@ -214,7 +218,14 @@ export async function compileSlateFolder(root: vscode.Uri): Promise<{ files: str
     const library = tryNormalizeLanguage(config.language) === 'prose'
         ? new Map()
         : SlateFolderHost.librarySignatures(await host.readLibrary(config));
-    const result = compileProjectForLanguage(nodes, config, flows, library, existingFiles);
+    const rawResult = compileProjectForLanguage(nodes, config, flows, library, existingFiles);
+    const formatted = formatCompiledFiles(rawResult.files, config.compile?.formatter, root.fsPath, {
+        isTrusted: vscode.workspace.isTrusted,
+    });
+    const result = {
+        files: formatted.files,
+        diagnostics: [...rawResult.diagnostics, ...formatted.diagnostics],
+    };
     diagnostics.push(...result.diagnostics);
 
     const normalizedFiles = new Map<string, string>();

@@ -5,8 +5,17 @@ import * as readline from 'readline';
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
 
+import { withFileLock, writeFileAtomic } from '../atomic_fs';
 import { batchForgeWorkspace, compactBatchForgeResult } from '../batch_forge';
+import { formatCompiledFiles } from '../compile_formatter';
 import { exportContractTests, forgeBlindTests } from '../contract_tests';
+import {
+    migrateWorkspaceNodesToPaired,
+    pairedCodeRelPath,
+    readNodeFromDisk,
+    syncWorkspaceCodeHashes,
+    writePairedNodeToDisk,
+} from '../node_storage';
 import { ForgeJobManager } from '../forge_jobs';
 import { UsageLedger } from '../usage_ledger';
 import { verifyProjectCi, validateNodeAst } from '../ci_verifier';
@@ -921,6 +930,10 @@ const RAW_MCP_TOOLS = [
                     type: 'boolean',
                     description: 'If true, compile in memory and return planned files and diagnostics without writing disk files.',
                 },
+                check: {
+                    type: 'boolean',
+                    description: 'If true, verify compiled output matches files on disk without writing; returns ok: false with staleFiles if any compiled file is missing or out of date.',
+                },
                 modules: {
                     type: 'array',
                     items: { type: 'string' },
@@ -1068,6 +1081,10 @@ const RAW_MCP_TOOLS = [
                 dryRun: {
                     type: 'boolean',
                     description: 'When true, plan test files without writing to disk.',
+                },
+                withConftest: {
+                    type: 'boolean',
+                    description: 'When true, also generate a Slate-managed conftest.py pytest hook that auto-compiles dirty slate/ nodes before tests run.',
                 },
             },
         },
@@ -1231,6 +1248,37 @@ const RAW_MCP_TOOLS = [
             },
         },
     },
+    {
+        name: 'slate_migrate_nodes',
+        description: 'Migrate any legacy inline-code node JSON files in slate/nodes/ to canonical 1:1 paired <id>.<ext> + <id>.json files with sealed codeHash handshakes.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                dryRun: {
+                    type: 'boolean',
+                    description: 'When true, report which nodes would be migrated without writing to disk.',
+                },
+            },
+        },
+    },
+    {
+        name: 'slate_sync_hashes',
+        description: 'Re-seal codeHash contract handshakes in slate/nodes/**/*.json after intentional out-of-band edits to paired source files (marks verification stale until re-verified).',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                nodeIds: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Optional subset of node IDs to re-seal (defaults to all paired nodes).',
+                },
+                dryRun: {
+                    type: 'boolean',
+                    description: 'When true, report which nodes have hash mismatches without writing.',
+                },
+            },
+        },
+    },
 ];
 
 export const MCP_TOOLS = RAW_MCP_TOOLS.map(tool => ({
@@ -1251,6 +1299,24 @@ export class SlateMcpServer {
     private readonly delegatedServers = new Map<string, SlateMcpServer>();
     private mutationQueue: Promise<unknown> = Promise.resolve();
     private streamQueue: Promise<void> = Promise.resolve();
+
+    private async defaultProjectLanguage(): Promise<string> {
+        const configText = await this.readTextIfExists(CONFIG_PATH);
+        if (!configText) return DEFAULT_NODE_LANGUAGE;
+        try {
+            return parseConfig(configText).language;
+        } catch {
+            return DEFAULT_NODE_LANGUAGE;
+        }
+    }
+
+    /** Forced boot/load migration: convert any legacy inline nodes in a trusted writable workspace to paired files. */
+    private async ensurePairedMigration(): Promise<void> {
+        if (!this.isWorkspaceTrusted()) return;
+        const configText = await this.readTextIfExists(CONFIG_PATH);
+        if (!configText) return;
+        await migrateWorkspaceNodesToPaired(this.workspaceRoot).catch(() => {});
+    }
 
     constructor(
         public readonly workspaceRoot: string,
@@ -1323,11 +1389,16 @@ export class SlateMcpServer {
         }
     }
 
-    /** Read + parse an existing node; null if missing, error (never silent overwrite) if unreadable/invalid. */
+    /** Read + parse + hydrate an existing node (paired or legacy inline); null if missing. */
     private async readExistingNode(rel: string): Promise<SlateNode | null> {
         const raw = await this.readTextIfExists(rel);
         if (raw === null) return null;
         try {
+            const nodeId = nodeIdForPath(rel);
+            if (nodeId) {
+                const defaultLang = await this.defaultProjectLanguage();
+                return (await readNodeFromDisk(this.workspaceRoot, nodeId, defaultLang)).node;
+            }
             return parseNode(raw);
         } catch (error) {
             throw new Error(`Existing node file "${rel}" is invalid and was not modified: ${(error as Error).message}`);
@@ -1336,8 +1407,12 @@ export class SlateMcpServer {
 
     private async writeJsonFile(rel: string, content: string): Promise<void> {
         const full = this.absPath(rel);
-        await fs.mkdir(path.dirname(full), { recursive: true });
-        await fs.writeFile(full, content, 'utf8');
+        await writeFileAtomic(full, content);
+    }
+
+    private async writeNodePaired(nodeId: string, node: SlateNode): Promise<void> {
+        const defaultLang = await this.defaultProjectLanguage();
+        await writePairedNodeToDisk(this.workspaceRoot, nodeId, node, defaultLang);
     }
 
     private async readLayout(): Promise<SlateLayout> {
@@ -1350,8 +1425,63 @@ export class SlateMcpServer {
         }
     }
 
-    private async writeLayout(layout: SlateLayout): Promise<void> {
-        await this.writeJsonFile(LAYOUT_PATH, serializeLayout(layout));
+    private async writeLayout(layout: SlateLayout, baseLayout?: SlateLayout): Promise<void> {
+        const lockPath = this.absPath('.slate/.layout.lock');
+        await withFileLock(lockPath, async () => {
+            if (!baseLayout) {
+                await this.writeJsonFile(LAYOUT_PATH, serializeLayout(layout));
+                return;
+            }
+            const latest = await this.readLayout();
+            const applyPointDelta = (
+                latestMap: Record<string, { x: number; y: number }>,
+                baseMap: Record<string, { x: number; y: number }>,
+                nextMap: Record<string, { x: number; y: number }>,
+            ): Record<string, { x: number; y: number }> => {
+                const merged: Record<string, { x: number; y: number }> = { ...latestMap };
+                for (const key of Object.keys(baseMap)) {
+                    if (!(key in nextMap)) delete merged[key];
+                }
+                for (const [key, pt] of Object.entries(nextMap)) {
+                    const prev = baseMap[key];
+                    if (!prev || prev.x !== pt.x || prev.y !== pt.y) {
+                        merged[key] = pt;
+                    }
+                }
+                return merged;
+            };
+            const mergedFlowPositions: SlateLayout['flowPositions'] = { ...latest.flowPositions };
+            for (const flowKey of Object.keys(baseLayout.flowPositions)) {
+                if (!(flowKey in layout.flowPositions)) delete mergedFlowPositions[flowKey];
+            }
+            for (const [flowKey, nextEntries] of Object.entries(layout.flowPositions)) {
+                mergedFlowPositions[flowKey] = applyPointDelta(
+                    latest.flowPositions[flowKey] ?? {},
+                    baseLayout.flowPositions[flowKey] ?? {},
+                    nextEntries,
+                );
+            }
+            const merged: SlateLayout = {
+                ...latest,
+                notes: layout.notes,
+                refs: layout.refs,
+                placeholders: layout.placeholders,
+                positions: applyPointDelta(latest.positions, baseLayout.positions, layout.positions),
+                mapPositions: applyPointDelta(latest.mapPositions, baseLayout.mapPositions, layout.mapPositions),
+                flowPositions: mergedFlowPositions,
+            };
+            await this.writeJsonFile(LAYOUT_PATH, serializeLayout(merged));
+        });
+    }
+
+    private async updateLayout(mutator: (layout: SlateLayout) => void): Promise<SlateLayout> {
+        const lockPath = this.absPath('.slate/.layout.lock');
+        return withFileLock(lockPath, async () => {
+            const latest = await this.readLayout();
+            mutator(latest);
+            await this.writeJsonFile(LAYOUT_PATH, serializeLayout(latest));
+            return latest;
+        });
     }
 
     /** Find all node files under slate/nodes/ recursively */
@@ -1435,7 +1565,17 @@ export class SlateMcpServer {
                 if (scope !== 'all' && scope !== 'nodes' && !id.startsWith(scope)) continue;
                 try {
                     const text = await fs.readFile(this.absPath(file), 'utf8');
-                    const indexed = indexNode(file, text, defaultLanguage, null);
+                    let pairedCodeText: string | undefined;
+                    try {
+                        const rawObj = JSON.parse(text) as { codeFile?: unknown };
+                        if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                            const codeRel = pairedCodeRelPath(id, rawObj.codeFile);
+                            pairedCodeText = await this.readTextIfExists(codeRel) ?? undefined;
+                        }
+                    } catch {
+                        // Invalid JSON handled by indexNode
+                    }
+                    const indexed = indexNode(file, text, defaultLanguage, null, { pairedCodeText });
                     const node = indexed.node ?? parseNode(text);
                     const code = node.code.join('\n');
                     const parsedUnit = indexed.document.units.find(u => u.id === id) ?? indexed.document.units[0];
@@ -1620,6 +1760,7 @@ export class SlateMcpServer {
         }>;
     }): Promise<Record<string, unknown>> {
         const layout = await this.readLayout();
+        const baseLayout: SlateLayout = structuredClone(layout);
         const incoming = args.notes && args.notes.length > 0
             ? args.notes
             : (args.title ? [{
@@ -1658,7 +1799,7 @@ export class SlateMcpServer {
             }
         }
 
-        await this.writeLayout(layout);
+        await this.writeLayout(layout, baseLayout);
         if (this.bridge?.onNotesPlaced) await this.bridge.onNotesPlaced();
 
         return {
@@ -1887,6 +2028,7 @@ export class SlateMcpServer {
         }
 
         const layout = await this.readLayout();
+        const baseLayout: SlateLayout = structuredClone(layout);
         const configText = await this.readTextIfExists(CONFIG_PATH);
         const rawProjectLang = configText ? parseConfig(configText).language : DEFAULT_NODE_LANGUAGE;
         const projectAdapter = (rawProjectLang ? tryGetLanguageAdapter(rawProjectLang) : null) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
@@ -2024,7 +2166,7 @@ export class SlateMcpServer {
                 extra,
             };
 
-            await this.writeJsonFile(nodeRelPath, serializeNode(node));
+            await this.writeNodePaired(nodeId, node);
 
             if (item.position && Number.isFinite(item.position.x) && Number.isFinite(item.position.y)) {
                 layout.positions[nodeId] = { x: item.position.x, y: item.position.y };
@@ -2040,16 +2182,17 @@ export class SlateMcpServer {
             const originalPath = pathForNodeId(safeSplitFrom);
             this.assertSafePath(originalPath, NODES_DIR);
             try {
-                const origText = await fs.readFile(this.absPath(originalPath), 'utf8');
-                const origNode = parseNode(origText);
-                origNode.context = [...new Set([...origNode.context, ...createdIds])];
-                await this.writeJsonFile(originalPath, serializeNode(origNode));
+                const origNode = await this.readExistingNode(originalPath);
+                if (origNode) {
+                    origNode.context = [...new Set([...origNode.context, ...createdIds])];
+                    await this.writeNodePaired(safeSplitFrom, origNode);
+                }
             } catch {
                 // Ignore if original file not found
             }
         }
 
-        await this.writeLayout(layout);
+        await this.writeLayout(layout, baseLayout);
 
         return {
             ok: true,
@@ -2149,12 +2292,13 @@ export class SlateMcpServer {
             extra: { ...(existingNode?.extra ?? {}), ...(frame.extra ?? {}) },
         };
 
-        await this.writeJsonFile(nodeRelPath, serializeNode(node));
+        await this.writeNodePaired(nodeId, node);
 
         if (args.position && Number.isFinite(args.position.x) && Number.isFinite(args.position.y)) {
-            const layout = await this.readLayout();
-            layout.positions[nodeId] = { x: args.position.x, y: args.position.y };
-            await this.writeLayout(layout);
+            const pos = { x: args.position.x, y: args.position.y };
+            await this.updateLayout(layout => {
+                layout.positions[nodeId] = pos;
+            });
         }
         if (this.bridge?.onStubDefined) await this.bridge.onStubDefined(nodeId);
 
@@ -2232,6 +2376,7 @@ export class SlateMcpServer {
         }
 
         const layout = await this.readLayout();
+        const baseLayout: SlateLayout = structuredClone(layout);
         let layoutChanged = false;
 
         // 1. Remove instances if requested
@@ -2403,7 +2548,7 @@ export class SlateMcpServer {
         await this.assertNoFlowCycle(flowId, validatedFlow);
         await this.writeJsonFile(flowRelPath, serializedFlow);
         if (layoutChanged) {
-            await this.writeLayout(layout);
+            await this.writeLayout(layout, baseLayout);
         }
 
         if (this.bridge?.onFlowWired) await this.bridge.onFlowWired(flowId);
@@ -3014,7 +3159,16 @@ export class SlateMcpServer {
             if (!id) continue;
             try {
                 const text = await fs.readFile(this.absPath(file), 'utf8');
-                const indexed = indexNode(file, text, defaultLanguage, null);
+                let pairedCodeText: string | undefined;
+                try {
+                    const rawObj = JSON.parse(text) as { codeFile?: unknown };
+                    if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                        pairedCodeText = await this.readTextIfExists(pairedCodeRelPath(id, rawObj.codeFile)) ?? undefined;
+                    }
+                } catch {
+                    // Handled by indexNode
+                }
+                const indexed = indexNode(file, text, defaultLanguage, null, { pairedCodeText });
                 documents.push(indexed.document);
                 docById.set(id, indexed.document);
                 if (indexed.node) {
@@ -3223,7 +3377,7 @@ export class SlateMcpServer {
     }
 
     /** Tool: slate_compile */
-    async toolCompile(args: { outDir?: string; dryRun?: boolean; modules?: string[]; nodeIds?: string[] }): Promise<Record<string, unknown>> {
+    async toolCompile(args: { outDir?: string; dryRun?: boolean; check?: boolean; modules?: string[]; nodeIds?: string[] }): Promise<Record<string, unknown>> {
         const configText = await this.readTextIfExists(CONFIG_PATH);
         if (!configText) {
             throw new Error(`Missing "${CONFIG_PATH}"; initialize or configure a Slate project first.`);
@@ -3239,8 +3393,14 @@ export class SlateMcpServer {
             const id = nodeIdForPath(file);
             if (!id) continue;
             try {
-                const text = await fs.readFile(this.absPath(file), 'utf8');
-                nodes.set(id, parseNode(text));
+                const hydrated = await readNodeFromDisk(this.workspaceRoot, id, config.language);
+                if (!hydrated.handshakeValid && hydrated.handshakeError) {
+                    diagnostics.push({
+                        severity: 'error',
+                        message: `[CODE_HASH_MISMATCH] ${file}: ${hydrated.handshakeError}`,
+                    });
+                }
+                nodes.set(id, hydrated.node);
             } catch (error) {
                 diagnostics.push({
                     severity: 'error',
@@ -3265,7 +3425,14 @@ export class SlateMcpServer {
         }
 
         const existingFiles = await this.readExistingDirectoryFiles(resolvedOut);
-        const compiled = compileProjectForLanguage(nodes, config, flows, new Map(), existingFiles);
+        const rawCompiled = compileProjectForLanguage(nodes, config, flows, new Map(), existingFiles);
+        const formatted = formatCompiledFiles(rawCompiled.files, config.compile?.formatter, this.workspaceRoot, {
+            isTrusted: this.isWorkspaceTrusted(),
+        });
+        const compiled = {
+            files: formatted.files,
+            diagnostics: [...rawCompiled.diagnostics, ...formatted.diagnostics],
+        };
         diagnostics.push(...compiled.diagnostics);
 
         const normalizedFiles = new Map<string, string>();
@@ -3340,8 +3507,9 @@ export class SlateMcpServer {
             normalizedFiles.set(normRel, content);
         }
 
-        const dryRun = args.dryRun === true;
-        const hasErrors = diagnostics.some(d => d.severity === 'error');
+        const checkMode = args.check === true;
+        const dryRun = args.dryRun === true || checkMode;
+        let hasErrors = diagnostics.some(d => d.severity === 'error');
         const allGeneratedPaths = Array.from(normalizedFiles.keys()).sort();
 
         const moduleFilters = Array.isArray(args.modules)
@@ -3413,8 +3581,36 @@ export class SlateMcpServer {
         const writtenFiles: string[] = [];
         const skippedUnchangedFiles: string[] = [];
         const removedFiles: string[] = [];
+        const staleFiles: string[] = [];
+        const upToDateFiles: string[] = [];
 
-        if (!dryRun && !hasErrors) {
+        if (checkMode) {
+            for (const relFile of generatedPaths) {
+                const nextContent = normalizedFiles.get(relFile)!.replace(/\r\n/g, '\n');
+                const prevContent = existingFiles.get(relFile)?.replace(/\r\n/g, '\n');
+                if (prevContent === undefined || prevContent !== nextContent) {
+                    staleFiles.push(relFile);
+                    diagnostics.push({
+                        severity: 'error',
+                        message: `[COMPILE_STALE] ${normalizedOutDir}/${relFile} is ${prevContent === undefined ? 'missing' : 'out of date'}; run "slate compile".`,
+                    });
+                } else {
+                    upToDateFiles.push(relFile);
+                }
+            }
+            if (!isScoped) {
+                for (const [prevRel, prevContent] of existingFiles.entries()) {
+                    if (!seenCaseKeys.has(caseCollisionKey(prevRel)) && isSlateGeneratedContent(prevContent)) {
+                        staleFiles.push(prevRel);
+                        diagnostics.push({
+                            severity: 'error',
+                            message: `[COMPILE_STALE] ${normalizedOutDir}/${prevRel} is a stale generated file; run "slate compile".`,
+                        });
+                    }
+                }
+            }
+            if (staleFiles.length > 0) hasErrors = true;
+        } else if (!dryRun && !hasErrors) {
             await fs.mkdir(resolvedOut, { recursive: true });
             const resolvedRealOut = await fs.realpath(resolvedOut);
             if (!isScoped) {
@@ -3450,6 +3646,7 @@ export class SlateMcpServer {
             language: config.language,
             outDir: normalizedOutDir,
             dryRun,
+            ...(checkMode ? { check: true, upToDate: staleFiles.length === 0 && !hasErrors, staleFiles: staleFiles.sort(), upToDateFiles: upToDateFiles.sort() } : {}),
             ...(isScoped ? { scoped: true } : {}),
             fileCount: generatedPaths.length,
             files: generatedPaths,
@@ -3537,6 +3734,7 @@ export class SlateMcpServer {
         const baselineSrc = await resolveWorkspaceSafePath(args.baselinePath, 'baselinePath', false);
 
         const report = verifyProjectCi(this.workspaceRoot, {
+            isTrusted: this.isWorkspaceTrusted(),
             ...(srcRoots ? { srcRoots } : {}),
             ...(testRoots ? { testRoots } : {}),
             ...(requireTests !== undefined ? { requireTests } : {}),
@@ -3602,12 +3800,12 @@ export class SlateMcpServer {
         const dryRun = args.dryRun === true;
 
         const nodes = new Map<string, SlateNode>();
+        const defaultLang = await this.defaultProjectLanguage();
         for (const file of await this.findNodeFiles()) {
             const id = nodeIdForPath(file);
             if (!id) continue;
             try {
-                const raw = await fs.readFile(this.absPath(file), 'utf8');
-                nodes.set(id, parseNode(raw));
+                nodes.set(id, (await readNodeFromDisk(this.workspaceRoot, id, defaultLang)).node);
             } catch {
                 // Skip unreadable nodes
             }
@@ -3705,6 +3903,7 @@ export class SlateMcpServer {
         );
 
         const layout = await this.readLayout();
+        const baseLayout: SlateLayout = structuredClone(layout);
         let positionedCount = 0;
         let preservedCount = 0;
         const groupsSummary: Array<{ folder: string; nodeCount: number; x: number; y: number; width: number; height: number }> = [];
@@ -3748,7 +3947,7 @@ export class SlateMcpServer {
         }
 
         if (!dryRun) {
-            await this.writeLayout(layout);
+            await this.writeLayout(layout, baseLayout);
         }
 
         return {
@@ -3770,6 +3969,7 @@ export class SlateMcpServer {
         modules?: string[];
         nodeIds?: string[];
         dryRun?: boolean;
+        withConftest?: boolean;
     }): Promise<Record<string, unknown>> {
         const result = await exportContractTests({
             workspaceRoot: this.workspaceRoot,
@@ -3777,6 +3977,7 @@ export class SlateMcpServer {
             modules: Array.isArray(args.modules) ? args.modules.filter((m): m is string => typeof m === 'string') : undefined,
             nodeIds: Array.isArray(args.nodeIds) ? args.nodeIds.filter((id): id is string => typeof id === 'string') : undefined,
             dryRun: args.dryRun === true,
+            withConftest: args.withConftest === true,
         });
         return result as unknown as Record<string, unknown>;
     }
@@ -3993,9 +4194,7 @@ export class SlateMcpServer {
             nextNode.verification = verRes;
         }
 
-        const serialized = serializeNode(nextNode);
-        parseNode(serialized);
-        await this.writeJsonFile(nodeRelPath, serialized);
+        await this.writeNodePaired(nodeId, nextNode);
 
         return {
             ok: true,
@@ -4100,7 +4299,16 @@ export class SlateMcpServer {
         if (rawTargetText === null) {
             throw new Error(`Node "${nodeId}" does not exist under "${NODES_DIR}".`);
         }
-        const indexedTarget = indexNode(nodeRelPath, rawTargetText, defaultLang, null);
+        let targetPairedCode: string | undefined;
+        try {
+            const rawObj = JSON.parse(rawTargetText) as { codeFile?: unknown };
+            if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                targetPairedCode = await this.readTextIfExists(pairedCodeRelPath(nodeId, rawObj.codeFile)) ?? undefined;
+            }
+        } catch {
+            // Handled by indexNode
+        }
+        const indexedTarget = indexNode(nodeRelPath, rawTargetText, defaultLang, null, { pairedCodeText: targetPairedCode });
         const targetUnits = indexedTarget.document.units;
         const targetUnit = targetUnits.find(u => u.name === node.name) ?? targetUnits[0];
         if (!targetUnit) {
@@ -4128,7 +4336,16 @@ export class SlateMcpServer {
                 remainingCallers.push(`node:${id}`);
             }
             if (n.kind === 'prelude' || n.kind === 'epilogue' || n.kind === 'type') continue;
-            const idx = indexNode(rel, rawDep, defaultLang, null);
+            let depPairedCode: string | undefined;
+            try {
+                const rawObj = JSON.parse(rawDep) as { codeFile?: unknown };
+                if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                    depPairedCode = await this.readTextIfExists(pairedCodeRelPath(id, rawObj.codeFile)) ?? undefined;
+                }
+            } catch {
+                // Handled by indexNode
+            }
+            const idx = indexNode(rel, rawDep, defaultLang, null, { pairedCodeText: depPairedCode });
             const depUnits = idx.document.units;
             const u = depUnits.find(item => item.name === n.name) ?? depUnits[0];
             if (u) {
@@ -4202,7 +4419,19 @@ export class SlateMcpServer {
             await this.writeJsonFile(flowRelPath, lifted.serialized);
 
             if (args.removeNode === true) {
+                const rawRemoved = await this.readTextIfExists(nodeRelPath);
                 await fs.unlink(this.absPath(nodeRelPath));
+                if (rawRemoved) {
+                    try {
+                        const rawObj = JSON.parse(rawRemoved) as { codeFile?: unknown };
+                        if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                            const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
+                            await fs.unlink(this.absPath(codeRel)).catch(() => {});
+                        }
+                    } catch {
+                        // Ignore malformed JSON during cleanup
+                    }
+                }
             }
 
             if (this.bridge?.onFlowWired) await this.bridge.onFlowWired(flowId);
@@ -4362,6 +4591,14 @@ export class SlateMcpServer {
             if (server !== this) {
                 return await server.callTool(name, args);
             }
+            const isReadOnlyOrExplicitMigration =
+                name === 'slate_check_updates'
+                || name === 'slate_llm_status'
+                || name === 'slate_migrate_nodes'
+                || (name === 'slate_compile' && ((args as { dryRun?: unknown; check?: unknown }).dryRun === true || (args as { check?: unknown }).check === true));
+            if (!isReadOnlyOrExplicitMigration) {
+                await this.ensurePairedMigration();
+            }
             let result: Record<string, unknown>;
             switch (name) {
                 case 'slate_find':
@@ -4447,6 +4684,19 @@ export class SlateMcpServer {
                     break;
                 case 'slate_check_updates':
                     result = await this.toolCheckUpdates(args as any);
+                    break;
+                case 'slate_migrate_nodes':
+                    result = await this.runSerialized(() => migrateWorkspaceNodesToPaired(this.workspaceRoot, {
+                        dryRun: (args as { dryRun?: unknown }).dryRun === true,
+                    }) as unknown as Promise<Record<string, unknown>>);
+                    break;
+                case 'slate_sync_hashes':
+                    result = await this.runSerialized(() => syncWorkspaceCodeHashes(this.workspaceRoot, {
+                        nodeIds: Array.isArray((args as { nodeIds?: unknown }).nodeIds)
+                            ? ((args as { nodeIds: unknown[] }).nodeIds).filter((x): x is string => typeof x === 'string')
+                            : undefined,
+                        dryRun: (args as { dryRun?: unknown }).dryRun === true,
+                    }) as unknown as Promise<Record<string, unknown>>);
                     break;
                 default:
                     return {
@@ -4877,6 +5127,14 @@ export async function runSlateMcpCli(
                 return 1;
             }
             io.stdout(`${text}\n`);
+            if (callToolName === 'slate_compile' && parsedArgs.check === true) {
+                try {
+                    const parsed = JSON.parse(text) as { ok?: unknown };
+                    if (parsed.ok === false) return 1;
+                } catch {
+                    // ignore non-JSON output
+                }
+            }
             return 0;
         } finally {
             server.close();

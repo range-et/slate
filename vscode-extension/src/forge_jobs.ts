@@ -22,6 +22,7 @@ import {
 } from './batch_forge';
 import { ForgeWorkerPool, resolveWorkerPool } from './forge_worker_pool';
 import { computeJobStatus } from './generated/forge_pool_core';
+import { pairedCodeRelPath } from './node_storage';
 import { isPathInsideBase } from './path_safety';
 import {
     assertSafeNodeId,
@@ -202,7 +203,17 @@ async function discoverCandidateStubIds(
                 if (!nodeId) continue;
                 try {
                     const text = await fs.promises.readFile(full, 'utf8');
-                    const indexed = indexNode(rel, text, defaultLanguage, null);
+                    let pairedCodeText: string | undefined;
+                    try {
+                        const rawObj = JSON.parse(text) as { codeFile?: unknown };
+                        if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                            const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
+                            pairedCodeText = await fs.promises.readFile(path.join(workspaceRoot, ...codeRel.split('/')), 'utf8').catch(() => undefined);
+                        }
+                    } catch {
+                        // Handled by indexNode
+                    }
+                    const indexed = indexNode(rel, text, defaultLanguage, null, { pairedCodeText });
                     if (!indexed.node) continue;
                     if (!isAutoForgeCandidate(indexed.node, indexed.document, nodeId, defaultLanguage, overwrite)) {
                         continue;

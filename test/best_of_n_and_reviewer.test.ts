@@ -14,6 +14,7 @@ import {
     validateDecisionAnswers,
 } from '../vscode-extension/src/decision_reviewer';
 import { ForgeJobManager } from '../vscode-extension/src/forge_jobs';
+import { readNodeFromDiskSync } from '../vscode-extension/src/node_storage';
 import {
     findTopTiedIds,
     formatReviewerFeedback,
@@ -445,7 +446,7 @@ describe('Best-of-N & Jev reviewer batchForgeWorkspace integration (#82, #83)', 
         expect(selectedCard?.complexity).toBe(1);
         expect(selectedCard?.loc).toBe(2);
 
-        const merged = parseNode(fs.readFileSync(path.join(tmpDir, 'slate', 'nodes', 'add_one.json'), 'utf8'));
+        const merged = readNodeFromDiskSync(tmpDir, 'add_one', 'python').node;
         expect(merged.code).toEqual(['def add_one(x: int) -> int:', '    return x + 1']);
     }, 30000);
 

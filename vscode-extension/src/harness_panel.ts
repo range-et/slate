@@ -38,6 +38,7 @@ import {
     addRegion, assertSafeFlowId, connect, deleteFlowPort, disconnect, emptyFlow, extractFlow, flowIdForPath, flowSignature, groupIntoRegion, inputPorts, MAIN_FLOW, outputPorts, parseEndpoint, parseFlow, parseValueLiteral, pathForFlowId,
     regionPorts, removeInstances, removeNodeReferences, removeRegion, renameFlowPort, repairCallerWiresOnPortDelete, repairCallerWiresOnPortRename, repairRegionCallerPorts, repeatStatePortNames, serializeFlow, uniqueName, unitSignature, validateFlowValueForPython, type CallableSignature, type GroupRegionSpec, type Port,
 } from './flow';
+import { pairedCodeRelPath } from './node_storage';
 import { checkNodeCode, codeLines, codeText, CONFIG_PATH, LAYOUT_PATH, nodeFromSignature, nodeIdForPath, parseConfig, pathForNodeId, serializeNode, type SlateConfig, type SlateNode } from './slate_folder';
 import { SlateFolderHost } from './slate_folder_host';
 import { collectExpandedDependencies, runNodeVerification, runRevisionLoop, isVerificationStale, resolvePythonPath } from './verification_runner';
@@ -121,6 +122,7 @@ export class HarnessPanel implements vscode.Disposable {
     private pendingProposals = new Map<string, PendingProposal>();
     private lastAcceptedUnitId: string | undefined;
     private lastAcceptedVersion: number | undefined;
+    private lastAcceptedCodeVersion: number | undefined;
     private readonly testMessages: unknown[] | undefined;
     private bridgeServer: http.Server | undefined;
     private bridgePort: number | undefined;
@@ -268,7 +270,7 @@ export class HarnessPanel implements vscode.Disposable {
         panel.onDidDispose(() => this.dispose(), null, this.disposables);
         panel.webview.onDidReceiveMessage(message => this.handleMessage(message), null, this.disposables);
 
-        for (const pattern of [folder.nodePattern(), folder.flowPattern()]) {
+        for (const pattern of [folder.nodeWatchPattern(), folder.flowPattern()]) {
             const watcher = vscode.workspace.createFileSystemWatcher(pattern);
             watcher.onDidCreate(() => { this.scheduleRefresh(); this.triggerLiveRerun('file created'); }, null, this.disposables);
             watcher.onDidChange(() => { this.scheduleRefresh(); this.triggerLiveRerun('file changed'); }, null, this.disposables);
@@ -1188,6 +1190,17 @@ export class HarnessPanel implements vscode.Disposable {
         const appliedVersion = await folder.writeNode(nodeId, node);
         this.lastAcceptedUnitId = pending.packet.targetId;
         this.lastAcceptedVersion = appliedVersion;
+        this.lastAcceptedCodeVersion = undefined;
+        try {
+            const jsonDoc = await vscode.workspace.openTextDocument(folder.uri(pathForNodeId(nodeId)));
+            const rawObj = JSON.parse(jsonDoc.getText()) as { codeFile?: unknown };
+            if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                const codeDoc = await vscode.workspace.openTextDocument(folder.uri(pairedCodeRelPath(nodeId, rawObj.codeFile)));
+                this.lastAcceptedCodeVersion = codeDoc.version;
+            }
+        } catch {
+            // Paired code version tracking is best-effort
+        }
         this.pendingProposals.delete(pending.id);
         await this.postMessage({ type: 'proposalAccepted', unitId: this.lastAcceptedUnitId });
         this.postCommandResult(true, `Wrote the candidate into ${pending.path}. Use Undo to revert it.`);
@@ -2203,7 +2216,17 @@ export class HarnessPanel implements vscode.Disposable {
 
                     const deletes: vscode.Uri[] = [];
                     for (const targetNodeId of nodeIdsToDelete) {
-                        deletes.push(folder.uri(pathForNodeId(targetNodeId)));
+                        const jsonUri = folder.uri(pathForNodeId(targetNodeId));
+                        deletes.push(jsonUri);
+                        try {
+                            const rawText = new TextDecoder().decode(await vscode.workspace.fs.readFile(jsonUri));
+                            const rawObj = JSON.parse(rawText) as { codeFile?: unknown };
+                            if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                                deletes.push(folder.uri(pairedCodeRelPath(targetNodeId, rawObj.codeFile)));
+                            }
+                        } catch {
+                            // Ignore unreadable JSON when collecting paired code file to delete
+                        }
                         delete layout.positions[targetNodeId];
                     }
 
@@ -2881,6 +2904,11 @@ export class HarnessPanel implements vscode.Disposable {
             }
             if (action.kind === 'saveWorkspace') {
                 await vscode.commands.executeCommand('workbench.action.files.saveAll');
+                for (const doc of vscode.workspace.textDocuments) {
+                    if (doc.isDirty) {
+                        await doc.save();
+                    }
+                }
                 this.postCommandResult(true, 'Saved.');
                 return;
             }
@@ -3124,15 +3152,39 @@ export class HarnessPanel implements vscode.Disposable {
             this.postCommandResult(false, 'There is no accepted Slate proposal to undo.');
             return;
         }
-        const document = await vscode.workspace.openTextDocument(this.folder.uri(pathForNodeId(this.lastAcceptedUnitId)));
+        const nodeId = this.lastAcceptedUnitId;
+        const document = await vscode.workspace.openTextDocument(this.folder.uri(pathForNodeId(nodeId)));
         if (document.version !== this.lastAcceptedVersion) {
             this.postCommandResult(false, 'The node changed since the accepted edit. Use native Undo in its editor to review subsequent edits first.');
             return;
         }
-        await this.revealUnit(this.lastAcceptedUnitId, true);
+        let pairedCodeDoc: vscode.TextDocument | null = null;
+        try {
+            const rawObj = JSON.parse(document.getText()) as { codeFile?: unknown };
+            if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                pairedCodeDoc = await vscode.workspace.openTextDocument(this.folder.uri(pairedCodeRelPath(nodeId, rawObj.codeFile)));
+                if (this.lastAcceptedCodeVersion !== undefined && pairedCodeDoc.version !== this.lastAcceptedCodeVersion) {
+                    this.postCommandResult(false, 'The paired source file changed since the accepted edit. Use native Undo in its editor to review subsequent edits first.');
+                    return;
+                }
+            }
+        } catch {
+            // Ignore malformed JSON
+        }
+        const codeVersionBeforeUndo = pairedCodeDoc?.version;
+        await this.revealUnit(nodeId, true);
         await vscode.commands.executeCommand('undo');
+        if (pairedCodeDoc && codeVersionBeforeUndo !== undefined && pairedCodeDoc.version === codeVersionBeforeUndo) {
+            try {
+                await vscode.window.showTextDocument(pairedCodeDoc, { preserveFocus: false });
+                await vscode.commands.executeCommand('undo');
+            } catch {
+                // Paired code file may not have an undo stack if unchanged
+            }
+        }
         this.lastAcceptedUnitId = undefined;
         this.lastAcceptedVersion = undefined;
+        this.lastAcceptedCodeVersion = undefined;
         this.postCommandResult(true, 'UNDO: reverted the last accepted WorkspaceEdit');
         this.scheduleRefresh(0);
         this.triggerLiveRerun('undo');
