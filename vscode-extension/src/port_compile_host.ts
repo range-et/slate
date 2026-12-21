@@ -12,6 +12,7 @@ import {
     tryNormalizeLanguage,
 } from './language_adapter';
 import { normalizeCompileOutputPath } from './language_types';
+import { formatCompiledFiles } from './compile_formatter';
 import { serializePairedNode } from './node_storage';
 import { assertPathInsideRealDir, assertSafeCompileOutDir, caseCollisionKey } from './path_safety';
 import { formatPortReport } from './port/python_importer';
@@ -217,7 +218,14 @@ export async function compileSlateFolder(root: vscode.Uri): Promise<{ files: str
     const library = tryNormalizeLanguage(config.language) === 'prose'
         ? new Map()
         : SlateFolderHost.librarySignatures(await host.readLibrary(config));
-    const result = compileProjectForLanguage(nodes, config, flows, library, existingFiles);
+    const rawResult = compileProjectForLanguage(nodes, config, flows, library, existingFiles);
+    const formatted = formatCompiledFiles(rawResult.files, config.compile?.formatter, root.fsPath, {
+        isTrusted: vscode.workspace.isTrusted,
+    });
+    const result = {
+        files: formatted.files,
+        diagnostics: [...rawResult.diagnostics, ...formatted.diagnostics],
+    };
     diagnostics.push(...result.diagnostics);
 
     const normalizedFiles = new Map<string, string>();

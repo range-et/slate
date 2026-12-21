@@ -1321,7 +1321,23 @@ export function flowToNode(
         }
     }
     const useNamedTuple = canEmitFlowNamedTuple(flow);
-    const resultClassName = useNamedTuple ? flowResultClassName(flow.name, options?.reservedNames) : null;
+    const regionTargetsPre = (flow.regions ?? []).flatMap(r => {
+        if (r.kind === 'branch') return r.elseFlow ? [r.thenFlow, r.elseFlow] : [r.thenFlow];
+        return [r.bodyFlow];
+    }).map(t => t.startsWith('flow:') ? t.slice('flow:'.length) : t);
+    const instanceTargetsPre = flow.instances.filter(instance => instance.node).map(instance => instance.node!);
+    const targetsPre = [...new Set([...instanceTargetsPre, ...regionTargetsPre])];
+    const effectiveReserved = new Set<string>(options?.reservedNames ?? []);
+    effectiveReserved.add(flow.name);
+    for (const input of flow.inputs) effectiveReserved.add(input.name);
+    for (const target of targetsPre) {
+        for (const impLine of resolveAny(target)?.imports ?? []) {
+            for (const item of splitImport(impLine)) {
+                if (item.binding) effectiveReserved.add(item.binding);
+            }
+        }
+    }
+    const resultClassName = useNamedTuple ? flowResultClassName(flow.name, effectiveReserved) : null;
     if (results.length === 1) body.push(`    return ${results[0]}`);
     else if (results.length > 1) {
         if (resultClassName) {

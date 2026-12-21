@@ -47,21 +47,40 @@ function defaultRuffRunner(relPath: string, content: string, cwd: string): {
     return { ok: true, output: (res.stdout ?? '').replace(/\r\n/g, '\n') };
 }
 
+export interface FormatCompiledOptions {
+    isTrusted?: boolean;
+    runner?: FormatterRunner;
+}
+
 /**
  * Optionally format compiled output files deterministically (e.g. `compile.formatter: "ruff"`).
- * Used identically by `slate_compile` and `slate_verify_ci` so running `ruff format src/`
- * produces zero drift.
+ * Used identically by `slate_compile`, `compileSlateFolder`, and `slate_verify_ci` so running
+ * `ruff format src/` produces zero drift. External formatter execution is trust-gated.
  */
 export function formatCompiledFiles(
     files: ReadonlyMap<string, string>,
     formatter: CompileFormatter | undefined,
     cwd: string,
-    runner: FormatterRunner = defaultRuffRunner,
+    runnerOrOptions: FormatterRunner | FormatCompiledOptions = defaultRuffRunner,
 ): FormatCompiledResult {
+    const runner = typeof runnerOrOptions === 'function'
+        ? runnerOrOptions
+        : (runnerOrOptions.runner ?? defaultRuffRunner);
+    const isTrusted = typeof runnerOrOptions === 'function'
+        ? true
+        : (runnerOrOptions.isTrusted ?? false);
     const out = new Map<string, string>();
     const diagnostics: FormatDiagnostic[] = [];
     if (!formatter) {
         for (const [k, v] of files) out.set(k, v);
+        return { files: out, diagnostics };
+    }
+    if (!isTrusted) {
+        for (const [k, v] of files) out.set(k, v);
+        diagnostics.push({
+            severity: 'error',
+            message: `compile.formatter="${formatter}" requires a trusted workspace (pass --trust-workspace or trust the VS Code workspace).`,
+        });
         return { files: out, diagnostics };
     }
     for (const [relPath, content] of files) {

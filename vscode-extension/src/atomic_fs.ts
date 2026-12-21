@@ -79,6 +79,7 @@ export async function withFileLock<T>(
 
     await fsp.mkdir(path.dirname(lockFilePath), { recursive: true });
     let handle: fsp.FileHandle | null = null;
+    let consecutiveMissingPermissionErrors = 0;
     while (!handle) {
         try {
             handle = await fsp.open(lockFilePath, 'wx');
@@ -86,15 +87,24 @@ export async function withFileLock<T>(
         } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code;
             if (code !== 'EEXIST' && !RETRYABLE_RENAME_CODES.has(code ?? '')) throw err;
-            // Reclaim stale lock if older than staleLockMs
+            let lockMissing = false;
             try {
                 const stat = await fsp.stat(lockFilePath);
+                consecutiveMissingPermissionErrors = 0;
                 if (Date.now() - stat.mtimeMs > staleLockMs) {
                     await fsp.unlink(lockFilePath).catch(() => {});
-                    continue;
                 }
-            } catch {
-                continue;
+            } catch (statErr) {
+                const statCode = (statErr as NodeJS.ErrnoException)?.code;
+                if (statCode === 'ENOENT') {
+                    lockMissing = true;
+                }
+            }
+            if (lockMissing && code && code !== 'EEXIST') {
+                consecutiveMissingPermissionErrors += 1;
+                if (consecutiveMissingPermissionErrors >= 4) {
+                    throw err;
+                }
             }
             if (Date.now() >= deadline) {
                 throw new Error(`Timed out waiting for workspace lock "${path.basename(lockFilePath)}" after ${timeoutMs}ms.`);

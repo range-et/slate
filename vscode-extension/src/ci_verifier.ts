@@ -36,6 +36,7 @@ export interface CiVerifyOptions {
     requireTests?: boolean;
     allowLibraryInOutDir?: boolean;
     strictNoOverrides?: boolean;
+    isTrusted?: boolean;
     cache?: IncrementalWorkspaceCache;
     dirtyBuffers?: ReadonlyMap<string, string>;
 }
@@ -403,14 +404,25 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
     }
 
     const reservedFlowResultNames = new Map<string, Set<string>>();
-    for (const [nodeId, node] of parsedNodes) {
-        const folder = nodeId.includes('/') ? nodeId.slice(0, nodeId.lastIndexOf('/')) : '';
+    const addReserved = (folder: string, name: string) => {
         let set = reservedFlowResultNames.get(folder);
         if (!set) {
             set = new Set<string>();
             reservedFlowResultNames.set(folder, set);
         }
-        if (!node.classOwner) set.add(node.name);
+        set.add(name);
+    };
+    for (const [nodeId, node] of parsedNodes) {
+        const folder = nodeId.includes('/') ? nodeId.slice(0, nodeId.lastIndexOf('/')) : '';
+        if (node.kind === 'prelude') {
+            for (const line of node.code) {
+                const m = line.match(/^(?:(?:async\s+)?def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b|^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=/);
+                const binding = m?.[1] ?? m?.[2];
+                if (binding) addReserved(folder, binding);
+            }
+        } else if (!node.classOwner) {
+            addReserved(folder, node.name);
+        }
     }
     for (const file of listJsonFiles(flowsDir)) {
         try {
@@ -420,13 +432,12 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
             documentedUnits.add(flowId);
             if (canEmitFlowNamedTuple(flow)) {
                 const folder = flowId.includes('/') ? flowId.slice(0, flowId.lastIndexOf('/')) : '';
-                let set = reservedFlowResultNames.get(folder);
-                if (!set) {
-                    set = new Set<string>();
-                    reservedFlowResultNames.set(folder, set);
-                }
-                const resultClass = flowResultClassName(flow.name, set);
-                set.add(resultClass);
+                const folderSet = new Set<string>(reservedFlowResultNames.get(folder) ?? []);
+                folderSet.add(flow.name);
+                for (const input of flow.inputs) folderSet.add(input.name);
+                const resultClass = flowResultClassName(flow.name, folderSet);
+                addReserved(folder, resultClass);
+                addReserved(folder, flow.name);
                 documentedUnits.add(resultClass);
             }
         } catch {
@@ -524,7 +535,7 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
 }
 
 /** Verify compiled output matches committed disk output in `compile.outDir` (default `src`). */
-export function checkProjectDrift(projectDir: string, options?: { allowLibraryInOutDir?: boolean }): DriftCheckResult {
+export function checkProjectDrift(projectDir: string, options?: { allowLibraryInOutDir?: boolean; isTrusted?: boolean }): DriftCheckResult {
     const errors: string[] = [];
     const warnings: string[] = [];
     const filesChecked: string[] = [];
@@ -570,7 +581,9 @@ export function checkProjectDrift(projectDir: string, options?: { allowLibraryIn
     }
 
     const rawResult = compileProjectForLanguage(nodes, config, flows, library);
-    const formatted = formatCompiledFiles(rawResult.files, config.compile?.formatter, projectDir);
+    const formatted = formatCompiledFiles(rawResult.files, config.compile?.formatter, projectDir, {
+        isTrusted: options?.isTrusted ?? true,
+    });
     const result = {
         files: formatted.files,
         diagnostics: [...rawResult.diagnostics, ...formatted.diagnostics],
@@ -1062,7 +1075,10 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
     }
 
     const parityRes = checkProjectParity(resolvedProjectDir, { srcRoots: resolvedCi.srcRoots });
-    const driftRes = checkProjectDrift(resolvedProjectDir, { allowLibraryInOutDir: resolvedCi.allowLibraryInOutDir });
+    const driftRes = checkProjectDrift(resolvedProjectDir, {
+        allowLibraryInOutDir: resolvedCi.allowLibraryInOutDir,
+        isTrusted: options?.isTrusted,
+    });
     const codeErrors = [...parityRes.errors, ...driftRes.errors];
 
     const testRes = checkProjectTests(resolvedProjectDir, {

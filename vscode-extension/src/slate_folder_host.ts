@@ -316,20 +316,37 @@ export class SlateFolderHost {
             let dirty = this.isDirty(relativePath);
             let pairedCodeText: string | undefined;
 
-            // Forced boot migration: convert clean legacy inline-code JSON nodes into 1:1 paired files.
+            // Forced boot migration: convert clean legacy inline-code JSON nodes into 1:1 paired files
+            // only when the workspace is trusted and the resolved targets are non-symlinked paths inside root.
             try {
                 const rawObj = JSON.parse(file.text) as Record<string, unknown>;
                 const hasInlineCode = Object.prototype.hasOwnProperty.call(rawObj, 'code');
                 const hasPairedMeta = typeof rawObj.codeFile === 'string' && typeof rawObj.codeHash === 'string';
-                if (!dirty && hasInlineCode && !hasPairedMeta) {
+                if (!dirty && hasInlineCode && !hasPairedMeta && vscode.workspace.isTrusted) {
                     const legacyNode = parseNode(file.text);
                     const paired = serializePairedNode(legacyNode, nodeId, config.language);
                     const codeUri = this.uri(paired.codeRelPath);
-                    await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(codeUri, '..'));
-                    await vscode.workspace.fs.writeFile(codeUri, new TextEncoder().encode(paired.codeText));
-                    await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(paired.jsonText));
-                    file = { text: paired.jsonText, version: file.version };
-                    pairedCodeText = paired.codeText;
+                    let safeToWrite = true;
+                    if (this.root.scheme === 'file') {
+                        const rootReal = await fs.promises.realpath(this.root.fsPath).catch(() => path.resolve(this.root.fsPath));
+                        await assertPathInsideRealDir(rootReal, codeUri.fsPath, false);
+                        await assertPathInsideRealDir(rootReal, uri.fsPath, false);
+                        for (const targetFs of [codeUri.fsPath, uri.fsPath]) {
+                            try {
+                                const st = await fs.promises.lstat(targetFs);
+                                if (st.isSymbolicLink()) safeToWrite = false;
+                            } catch (lstatErr) {
+                                if ((lstatErr as NodeJS.ErrnoException)?.code !== 'ENOENT') safeToWrite = false;
+                            }
+                        }
+                    }
+                    if (safeToWrite) {
+                        await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(codeUri, '..'));
+                        await vscode.workspace.fs.writeFile(codeUri, new TextEncoder().encode(paired.codeText));
+                        await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(paired.jsonText));
+                        file = { text: paired.jsonText, version: file.version };
+                        pairedCodeText = paired.codeText;
+                    }
                 } else if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
                     const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
                     const codeFile = await this.read(codeRel);

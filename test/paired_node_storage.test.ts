@@ -204,8 +204,8 @@ describe('Paired Atom Storage, codeHash Handshake & All-Language Support', () =>
             'utf8',
         );
 
-        // Boot SlateMcpServer and run a normal tool call -> forces migration automatically
-        const server = new SlateMcpServer(dir);
+        // Boot SlateMcpServer in trusted workspace -> forces migration automatically
+        const server = new SlateMcpServer(dir, undefined, { isTrusted: true });
         try {
             const res = await server.callTool('slate_find', {});
             expect(res.isError).toBe(false);
@@ -287,5 +287,64 @@ describe('Paired Atom Storage, codeHash Handshake & All-Language Support', () =>
         expect(layout.positions['mod_b/beta']).toEqual({ x: 400, y: 200 });
         expect(fs.existsSync(path.join(dir, 'slate', 'nodes', 'mod_a', 'alpha.py'))).toBe(true);
         expect(fs.existsSync(path.join(dir, 'slate', 'nodes', 'mod_b', 'beta.py'))).toBe(true);
+    });
+
+    it('preserves multiline imports, repairs missing codeHash without erasing source, and rejects untrusted ruff', async () => {
+        // Multiline parenthesized Python import is left untouched rather than split mid-statement
+        const multi = extractTopLevelImportsFromCode(
+            'from typing import (\n    Any,\n    List,\n)\n\ndef f(x: List[Any]) -> int:\n    return len(x)\n',
+            'python',
+        );
+        expect(multi.imports).toEqual([]);
+        expect(multi.bodyLines[0]).toBe('from typing import (');
+
+        // Paired node missing codeHash repairs metadata from existing paired source without erasing it
+        const dir = makeTempDir('slate-repair-');
+        fs.mkdirSync(path.join(dir, 'slate', 'nodes', 'math'), { recursive: true });
+        fs.writeFileSync(
+            path.join(dir, 'slate', 'slate.json'),
+            serializeConfig({ slate: 3, name: 'repair', language: 'python' }),
+            'utf8',
+        );
+        const pyText = 'def add(a: int, b: int) -> int:\n    return a + b\n';
+        fs.writeFileSync(path.join(dir, 'slate', 'nodes', 'math', 'add.py'), pyText, 'utf8');
+        fs.writeFileSync(
+            path.join(dir, 'slate', 'nodes', 'math', 'add.json'),
+            JSON.stringify({
+                slate: 3,
+                name: 'add',
+                intent: 'Add ints',
+                contract: 'Returns a + b',
+                locked: false,
+                codeFile: 'add.py',
+            }, null, 2),
+            'utf8',
+        );
+        const mig = await migrateWorkspaceNodesToPaired(dir);
+        expect(mig.ok).toBe(true);
+        expect(mig.migrated).toEqual(['math/add']);
+        expect(fs.readFileSync(path.join(dir, 'slate', 'nodes', 'math', 'add.py'), 'utf8')).toBe(pyText);
+        const repairedJson = JSON.parse(fs.readFileSync(path.join(dir, 'slate', 'nodes', 'math', 'add.json'), 'utf8'));
+        expect(repairedJson.codeHash).toBe(computeCodeHash(pyText));
+
+        // Untrusted MCP workspace does NOT auto-migrate on read-only slate_find
+        const untrustedDir = makeTempDir('slate-untrusted-');
+        fs.mkdirSync(path.join(untrustedDir, 'slate', 'nodes'), { recursive: true });
+        fs.writeFileSync(
+            path.join(untrustedDir, 'slate', 'slate.json'),
+            serializeConfig({ slate: 3, name: 'u', language: 'python', compile: { outDir: 'src', formatter: 'ruff' } }),
+            'utf8',
+        );
+        fs.writeFileSync(path.join(untrustedDir, 'slate', 'nodes', 'add.json'), serializeNode(sampleNode()), 'utf8');
+        const untrustedServer = new SlateMcpServer(untrustedDir, undefined, { isTrusted: false });
+        try {
+            await untrustedServer.callTool('slate_find', {});
+            expect(fs.existsSync(path.join(untrustedDir, 'slate', 'nodes', 'add.py'))).toBe(false);
+            const comp = await untrustedServer.toolCompile({ dryRun: true });
+            expect(comp.ok).toBe(false);
+            expect((comp.diagnostics as Array<{ message: string }>).some(d => d.message.includes('requires a trusted workspace'))).toBe(true);
+        } finally {
+            untrustedServer.close();
+        }
     });
 });

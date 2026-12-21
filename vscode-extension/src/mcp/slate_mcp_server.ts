@@ -1310,8 +1310,9 @@ export class SlateMcpServer {
         }
     }
 
-    /** Forced boot/load migration: convert any legacy inline nodes in a writable workspace to paired files. */
+    /** Forced boot/load migration: convert any legacy inline nodes in a trusted writable workspace to paired files. */
     private async ensurePairedMigration(): Promise<void> {
+        if (!this.isWorkspaceTrusted()) return;
         const configText = await this.readTextIfExists(CONFIG_PATH);
         if (!configText) return;
         await migrateWorkspaceNodesToPaired(this.workspaceRoot).catch(() => {});
@@ -1424,17 +1425,62 @@ export class SlateMcpServer {
         }
     }
 
-    private async writeLayout(layout: SlateLayout): Promise<void> {
+    private async writeLayout(layout: SlateLayout, baseLayout?: SlateLayout): Promise<void> {
         const lockPath = this.absPath('.slate/.layout.lock');
         await withFileLock(lockPath, async () => {
+            if (!baseLayout) {
+                await this.writeJsonFile(LAYOUT_PATH, serializeLayout(layout));
+                return;
+            }
             const latest = await this.readLayout();
+            const applyPointDelta = (
+                latestMap: Record<string, { x: number; y: number }>,
+                baseMap: Record<string, { x: number; y: number }>,
+                nextMap: Record<string, { x: number; y: number }>,
+            ): Record<string, { x: number; y: number }> => {
+                const merged: Record<string, { x: number; y: number }> = { ...latestMap };
+                for (const key of Object.keys(baseMap)) {
+                    if (!(key in nextMap)) delete merged[key];
+                }
+                for (const [key, pt] of Object.entries(nextMap)) {
+                    const prev = baseMap[key];
+                    if (!prev || prev.x !== pt.x || prev.y !== pt.y) {
+                        merged[key] = pt;
+                    }
+                }
+                return merged;
+            };
+            const mergedFlowPositions: SlateLayout['flowPositions'] = { ...latest.flowPositions };
+            for (const flowKey of Object.keys(baseLayout.flowPositions)) {
+                if (!(flowKey in layout.flowPositions)) delete mergedFlowPositions[flowKey];
+            }
+            for (const [flowKey, nextEntries] of Object.entries(layout.flowPositions)) {
+                mergedFlowPositions[flowKey] = applyPointDelta(
+                    latest.flowPositions[flowKey] ?? {},
+                    baseLayout.flowPositions[flowKey] ?? {},
+                    nextEntries,
+                );
+            }
             const merged: SlateLayout = {
-                ...layout,
-                positions: { ...latest.positions, ...layout.positions },
-                mapPositions: { ...latest.mapPositions, ...layout.mapPositions },
-                flowPositions: { ...latest.flowPositions, ...layout.flowPositions },
+                ...latest,
+                notes: layout.notes,
+                refs: layout.refs,
+                placeholders: layout.placeholders,
+                positions: applyPointDelta(latest.positions, baseLayout.positions, layout.positions),
+                mapPositions: applyPointDelta(latest.mapPositions, baseLayout.mapPositions, layout.mapPositions),
+                flowPositions: mergedFlowPositions,
             };
             await this.writeJsonFile(LAYOUT_PATH, serializeLayout(merged));
+        });
+    }
+
+    private async updateLayout(mutator: (layout: SlateLayout) => void): Promise<SlateLayout> {
+        const lockPath = this.absPath('.slate/.layout.lock');
+        return withFileLock(lockPath, async () => {
+            const latest = await this.readLayout();
+            mutator(latest);
+            await this.writeJsonFile(LAYOUT_PATH, serializeLayout(latest));
+            return latest;
         });
     }
 
@@ -1714,6 +1760,7 @@ export class SlateMcpServer {
         }>;
     }): Promise<Record<string, unknown>> {
         const layout = await this.readLayout();
+        const baseLayout: SlateLayout = structuredClone(layout);
         const incoming = args.notes && args.notes.length > 0
             ? args.notes
             : (args.title ? [{
@@ -1752,7 +1799,7 @@ export class SlateMcpServer {
             }
         }
 
-        await this.writeLayout(layout);
+        await this.writeLayout(layout, baseLayout);
         if (this.bridge?.onNotesPlaced) await this.bridge.onNotesPlaced();
 
         return {
@@ -1981,6 +2028,7 @@ export class SlateMcpServer {
         }
 
         const layout = await this.readLayout();
+        const baseLayout: SlateLayout = structuredClone(layout);
         const configText = await this.readTextIfExists(CONFIG_PATH);
         const rawProjectLang = configText ? parseConfig(configText).language : DEFAULT_NODE_LANGUAGE;
         const projectAdapter = (rawProjectLang ? tryGetLanguageAdapter(rawProjectLang) : null) ?? getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
@@ -2144,7 +2192,7 @@ export class SlateMcpServer {
             }
         }
 
-        await this.writeLayout(layout);
+        await this.writeLayout(layout, baseLayout);
 
         return {
             ok: true,
@@ -2244,12 +2292,13 @@ export class SlateMcpServer {
             extra: { ...(existingNode?.extra ?? {}), ...(frame.extra ?? {}) },
         };
 
-        await this.writeJsonFile(nodeRelPath, serializeNode(node));
+        await this.writeNodePaired(nodeId, node);
 
         if (args.position && Number.isFinite(args.position.x) && Number.isFinite(args.position.y)) {
-            const layout = await this.readLayout();
-            layout.positions[nodeId] = { x: args.position.x, y: args.position.y };
-            await this.writeLayout(layout);
+            const pos = { x: args.position.x, y: args.position.y };
+            await this.updateLayout(layout => {
+                layout.positions[nodeId] = pos;
+            });
         }
         if (this.bridge?.onStubDefined) await this.bridge.onStubDefined(nodeId);
 
@@ -2327,6 +2376,7 @@ export class SlateMcpServer {
         }
 
         const layout = await this.readLayout();
+        const baseLayout: SlateLayout = structuredClone(layout);
         let layoutChanged = false;
 
         // 1. Remove instances if requested
@@ -2498,7 +2548,7 @@ export class SlateMcpServer {
         await this.assertNoFlowCycle(flowId, validatedFlow);
         await this.writeJsonFile(flowRelPath, serializedFlow);
         if (layoutChanged) {
-            await this.writeLayout(layout);
+            await this.writeLayout(layout, baseLayout);
         }
 
         if (this.bridge?.onFlowWired) await this.bridge.onFlowWired(flowId);
@@ -3376,7 +3426,9 @@ export class SlateMcpServer {
 
         const existingFiles = await this.readExistingDirectoryFiles(resolvedOut);
         const rawCompiled = compileProjectForLanguage(nodes, config, flows, new Map(), existingFiles);
-        const formatted = formatCompiledFiles(rawCompiled.files, config.compile?.formatter, this.workspaceRoot);
+        const formatted = formatCompiledFiles(rawCompiled.files, config.compile?.formatter, this.workspaceRoot, {
+            isTrusted: this.isWorkspaceTrusted(),
+        });
         const compiled = {
             files: formatted.files,
             diagnostics: [...rawCompiled.diagnostics, ...formatted.diagnostics],
@@ -3682,6 +3734,7 @@ export class SlateMcpServer {
         const baselineSrc = await resolveWorkspaceSafePath(args.baselinePath, 'baselinePath', false);
 
         const report = verifyProjectCi(this.workspaceRoot, {
+            isTrusted: this.isWorkspaceTrusted(),
             ...(srcRoots ? { srcRoots } : {}),
             ...(testRoots ? { testRoots } : {}),
             ...(requireTests !== undefined ? { requireTests } : {}),
@@ -3850,6 +3903,7 @@ export class SlateMcpServer {
         );
 
         const layout = await this.readLayout();
+        const baseLayout: SlateLayout = structuredClone(layout);
         let positionedCount = 0;
         let preservedCount = 0;
         const groupsSummary: Array<{ folder: string; nodeCount: number; x: number; y: number; width: number; height: number }> = [];
@@ -3893,7 +3947,7 @@ export class SlateMcpServer {
         }
 
         if (!dryRun) {
-            await this.writeLayout(layout);
+            await this.writeLayout(layout, baseLayout);
         }
 
         return {
@@ -4365,7 +4419,19 @@ export class SlateMcpServer {
             await this.writeJsonFile(flowRelPath, lifted.serialized);
 
             if (args.removeNode === true) {
+                const rawRemoved = await this.readTextIfExists(nodeRelPath);
                 await fs.unlink(this.absPath(nodeRelPath));
+                if (rawRemoved) {
+                    try {
+                        const rawObj = JSON.parse(rawRemoved) as { codeFile?: unknown };
+                        if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                            const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
+                            await fs.unlink(this.absPath(codeRel)).catch(() => {});
+                        }
+                    } catch {
+                        // Ignore malformed JSON during cleanup
+                    }
+                }
             }
 
             if (this.bridge?.onFlowWired) await this.bridge.onFlowWired(flowId);

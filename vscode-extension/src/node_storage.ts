@@ -18,6 +18,7 @@ import {
     tryNormalizeLanguage,
     type CanonicalLanguage,
 } from './language_types';
+import { assertPathInsideRealDir } from './path_safety';
 import {
     assertSafeNodeId,
     CONFIG_PATH,
@@ -127,9 +128,12 @@ export function extractTopLevelImportsFromCode(
 
     const isImportLine = (trimmed: string): boolean => {
         if (language === 'python') {
+            // Leave multiline parenthesized or backslash-continued imports untouched so they never split mid-statement.
+            if (trimmed.endsWith('\\') || (trimmed.includes('(') && !trimmed.includes(')'))) return false;
             return /^(?:import\s+\S+|from\s+\S+\s+import\s+.+)$/.test(trimmed);
         }
         if (language === 'typescript' || language === 'javascript') {
+            if (trimmed.includes('{') && !trimmed.includes('}')) return false;
             return /^import\s+(?:type\s+)?(?:[\s\S]+?\s+from\s+['"][^'"]+['"]|['"][^'"]+['"]);?$/.test(trimmed);
         }
         if (language === 'csharp') {
@@ -282,7 +286,19 @@ export function serializePairedNode(
     };
 }
 
-/** Write a node as canonical paired `<id>.<ext>` + `<id>.json` atomically to disk. */
+async function assertSafePairedWriteTarget(realRoot: string, targetPath: string): Promise<void> {
+    await assertPathInsideRealDir(realRoot, targetPath, false);
+    try {
+        const stat = await fsp.lstat(targetPath);
+        if (stat.isSymbolicLink()) {
+            throw new Error(`Refusing to write through symlinked node file "${path.relative(realRoot, targetPath)}".`);
+        }
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+}
+
+/** Write a node as canonical paired `<id>.<ext>` + `<id>.json` safely inside the real workspace root. */
 export async function writePairedNodeToDisk(
     workspaceRoot: string,
     nodeId: string,
@@ -290,9 +306,14 @@ export async function writePairedNodeToDisk(
     defaultLanguage: string = DEFAULT_NODE_LANGUAGE,
 ): Promise<SerializedPairedNode> {
     const serialized = serializePairedNode(node, nodeId, defaultLanguage);
-    const absCode = path.join(workspaceRoot, ...serialized.codeRelPath.split('/'));
-    const absJson = path.join(workspaceRoot, ...serialized.jsonRelPath.split('/'));
+    const realRoot = await fsp.realpath(path.resolve(workspaceRoot));
+    const absCode = path.join(realRoot, ...serialized.codeRelPath.split('/'));
+    const absJson = path.join(realRoot, ...serialized.jsonRelPath.split('/'));
+    await assertSafePairedWriteTarget(realRoot, absCode);
+    await assertSafePairedWriteTarget(realRoot, absJson);
     await fsp.mkdir(path.dirname(absJson), { recursive: true });
+    await assertSafePairedWriteTarget(realRoot, absCode);
+    await assertSafePairedWriteTarget(realRoot, absJson);
     await fsp.writeFile(absCode, serialized.codeText, 'utf8');
     await fsp.writeFile(absJson, serialized.jsonText, 'utf8');
     return serialized;
@@ -429,6 +450,40 @@ export async function migrateWorkspaceNodesToPaired(
             if (parsed.codeFile && parsed.codeHash && !hasInlineCode) {
                 alreadyPaired.push(nodeId);
                 continue;
+            }
+            if (parsed.codeFile && !hasInlineCode) {
+                // Paired node missing codeHash: load existing paired source instead of overwriting with [].
+                const hydrated = await readNodeFromDisk(workspaceRoot, nodeId, defaultLanguage);
+                if (hydrated.handshakeError?.startsWith('Missing paired source file')) {
+                    errors.push(`${fullRel}: ${hydrated.handshakeError}`);
+                    continue;
+                }
+                if (!dryRun) {
+                    const realRoot = await fsp.realpath(path.resolve(workspaceRoot));
+                    await assertSafePairedWriteTarget(realRoot, absJson);
+                    const repaired: SlateNode = {
+                        ...parsed,
+                        codeHash: hydrated.actualCodeHash,
+                        ...(parsed.verification ? { verification: { ...parsed.verification, state: 'stale' } } : {}),
+                    };
+                    await fsp.writeFile(absJson, serializeNode(repaired, { paired: true }), 'utf8');
+                }
+                migrated.push(nodeId);
+                continue;
+            }
+            const planned = serializePairedNode(parsed, nodeId, defaultLanguage);
+            const absPlannedCode = path.join(workspaceRoot, ...planned.codeRelPath.split('/'));
+            if (fs.existsSync(absPlannedCode)) {
+                const stat = await fsp.lstat(absPlannedCode);
+                if (stat.isSymbolicLink()) {
+                    errors.push(`${fullRel}: refusing to migrate into symlinked file "${planned.codeRelPath}".`);
+                    continue;
+                }
+                const existingCode = await fsp.readFile(absPlannedCode, 'utf8');
+                if (computeCodeHash(existingCode) !== planned.codeHash) {
+                    errors.push(`${fullRel}: conflicting existing source file "${planned.codeRelPath}" differs from inline code; resolve manually before migrating.`);
+                    continue;
+                }
             }
             if (!dryRun) {
                 await writePairedNodeToDisk(workspaceRoot, nodeId, parsed, defaultLanguage);
