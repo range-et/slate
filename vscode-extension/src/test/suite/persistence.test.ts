@@ -2271,10 +2271,28 @@ suite('Slate native persistence and proposal QA', () => {
         const idleMsgs = await messages();
         assert.equal(idleMsgs.some(m => m.type === 'executionStatus'), false, 'external layout change must not trigger live rerun');
 
+        // Atomic rename replacement (as performed by MCP/CLI writeFileAtomic) must also sync without triggering live rerun
+        const atomicLayoutTmp = path.join(root.fsPath, 'slate', `.layout.json.${process.pid}.tmp`);
+        const atomicLayoutDst = path.join(root.fsPath, 'slate', 'layout.json');
+        await fs.promises.writeFile(atomicLayoutTmp, encode({
+            positions: { clamp: { x: 25, y: 35 } },
+            notes: [
+                { id: 'ext-note', title: 'External', body: 'Written from disk', attachedTo: null },
+                { id: 'ext-note-atomic', title: 'Atomic', body: 'Replaced via rename', attachedTo: null },
+            ],
+        }));
+        await fs.promises.rename(atomicLayoutTmp, atomicLayoutDst);
+        await eventually(async () => ((await snapshot()).notes ?? []).some(n => n.id === 'ext-note-atomic'), 'atomic rename layout note reflected in snapshot');
+        await new Promise(resolve => setTimeout(resolve, 450));
+        const atomicIdleMsgs = await messages();
+        assert.equal(atomicIdleMsgs.some(m => m.type === 'executionStatus'), false, 'atomic layout rename must not trigger live rerun');
+
         await post({ type: 'layout', positions: { clamp: { x: 420, y: 210 } } });
         await eventually(async () => {
             const diskLayout = await read('slate', 'layout.json');
-            return diskLayout.positions?.clamp?.x === 420 && diskLayout.notes?.some((n: any) => n.id === 'ext-note');
+            return diskLayout.positions?.clamp?.x === 420
+                && diskLayout.notes?.some((n: any) => n.id === 'ext-note')
+                && diskLayout.notes?.some((n: any) => n.id === 'ext-note-atomic');
         }, 'canvas layout write preserved external note alongside new position');
 
         await post({ type: 'setLiveMode', enabled: false });

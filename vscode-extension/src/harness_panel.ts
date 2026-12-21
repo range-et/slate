@@ -289,6 +289,30 @@ export class HarnessPanel implements vscode.Disposable {
         layoutWatcher.onDidDelete(() => { void this.refreshOnExternalLayoutChange(); }, null, this.disposables);
         this.disposables.push(layoutWatcher);
 
+        // On Linux, VS Code's single-file RelativePattern watcher can miss writes in newly created
+        // folders or after atomic rename (inode replacement from MCP/CLI tools). Watch the parent
+        // slate/ directory synchronously with Node's fs.watch as a reliable complement.
+        if (folder.root.scheme === 'file') {
+            const layoutDir = path.dirname(path.join(folder.root.fsPath, LAYOUT_PATH));
+            const layoutBase = path.basename(LAYOUT_PATH);
+            try {
+                const layoutDirWatcher = fs.watch(layoutDir, { persistent: false }, (_eventType, filename) => {
+                    if (this.disposed) return;
+                    if (!filename || path.basename(filename.toString()) === layoutBase) {
+                        void this.refreshOnExternalLayoutChange();
+                    }
+                });
+                layoutDirWatcher.on('error', () => { /* ignore watcher errors on removed directories */ });
+                this.disposables.push({
+                    dispose: () => {
+                        try { layoutDirWatcher.close(); } catch { /* ignore */ }
+                    },
+                });
+            } catch {
+                // Fall back to VS Code's FileSystemWatcher if the directory does not exist yet
+            }
+        }
+
         this.disposables.push(
             vscode.workspace.onDidChangeTextDocument(event => {
                 const relative = this.folder.relative(event.document.uri);
