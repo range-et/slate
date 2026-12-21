@@ -2904,7 +2904,11 @@ export class HarnessPanel implements vscode.Disposable {
             }
             if (action.kind === 'saveWorkspace') {
                 await vscode.commands.executeCommand('workbench.action.files.saveAll');
-                await vscode.workspace.saveAll(false);
+                for (const doc of vscode.workspace.textDocuments) {
+                    if (doc.isDirty) {
+                        await doc.save();
+                    }
+                }
                 this.postCommandResult(true, 'Saved.');
                 return;
             }
