@@ -40,6 +40,12 @@ import {
 } from './llama_transport';
 import { getLanguageAdapter, sourceHash, tryGetLanguageAdapter } from './language_adapter';
 import { computeClassCohesion } from './graph_analytics';
+import {
+    pairedCodeRelPath,
+    readNodeFromDisk,
+    serializePairedNode,
+    writePairedNodeToDisk,
+} from './node_storage';
 import { DEFAULT_NODE_LANGUAGE } from './slate_model';
 import {
     assertSafeNodeId as assertSafeRelativeNodeId,
@@ -1199,8 +1205,7 @@ async function forgeSingleTarget(
                 }
                 let diskNode: SlateNode;
                 try {
-                    const currentText = await fs.promises.readFile(target.fullPath, 'utf8');
-                    diskNode = parseNode(currentText);
+                    diskNode = (await readNodeFromDisk(options.workspaceRoot, target.nodeId, config.language)).node;
                 } catch (error) {
                     return {
                         nodeId: target.nodeId,
@@ -1271,7 +1276,7 @@ async function forgeSingleTarget(
                         const waveBaseline = waveContext.waveStartNodes.get(depId);
                         depNode = (waveOwnedText !== undefined && waveOwnedText === depText && waveBaseline)
                             ? waveBaseline
-                            : parseNode(depText);
+                            : (await readNodeFromDisk(options.workspaceRoot, depId, config.language)).node;
                     } catch {
                         currentMissing.add(depId);
                         diskVisited.add(depId);
@@ -1366,7 +1371,10 @@ async function forgeSingleTarget(
                         ...(attemptsRun > 1 ? { retryCount: attemptsRun - 1 } : {}),
                     };
                 }
-                const serialized = serializeNode(diskNode);
+                const pairedOut = serializePairedNode(diskNode, target.nodeId, config.language);
+                diskNode.codeFile = pairedOut.codeFile;
+                diskNode.codeHash = pairedOut.codeHash;
+                const serialized = pairedOut.jsonText;
                 if (options.writeNode) {
                     const hostOutcome = await options.writeNode(target.nodeId, diskNode, target.initialNodeFingerprint);
                     if (hostOutcome !== 'merged') {
@@ -1396,7 +1404,7 @@ async function forgeSingleTarget(
                         };
                     }
                 } else {
-                    await fs.promises.writeFile(target.fullPath, serialized, 'utf8');
+                    await writePairedNodeToDisk(options.workspaceRoot, target.nodeId, diskNode, config.language);
                 }
                 waveContext.waveWrittenText.set(target.nodeId, serialized);
                 return null;
@@ -1521,7 +1529,17 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
         if (!nodeId) continue;
         const fullPath = path.join(options.workspaceRoot, ...relPath.split('/'));
         const text = await fs.promises.readFile(fullPath, 'utf8');
-        const indexed = indexNode(relPath, text, config.language, null);
+        let pairedCodeText: string | undefined;
+        try {
+            const rawObj = JSON.parse(text) as { codeFile?: unknown };
+            if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
+                pairedCodeText = await fs.promises.readFile(path.join(options.workspaceRoot, ...codeRel.split('/')), 'utf8').catch(() => undefined);
+            }
+        } catch {
+            // Invalid JSON reported by indexNode
+        }
+        const indexed = indexNode(relPath, text, config.language, null, { pairedCodeText });
         documents.push(indexed.document);
         sources.set(relPath, indexed.code);
         docById.set(nodeId, indexed.document);
@@ -1793,9 +1811,15 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
 
                 const resolvedAutoMerge = (options.autoMerge ?? config.forge?.policy?.autoMerge ?? true) !== false;
                 let nextText: string | null = null;
+                let nextPairedCode: string | undefined;
                 if (options.write !== false && resolvedAutoMerge && res.written) {
                     try {
                         nextText = await fs.promises.readFile(item.target.fullPath, 'utf8');
+                        const rawObj = JSON.parse(nextText) as { codeFile?: unknown };
+                        if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                            const codeRel = pairedCodeRelPath(item.target.nodeId, rawObj.codeFile);
+                            nextPairedCode = await fs.promises.readFile(path.join(options.workspaceRoot, ...codeRel.split('/')), 'utf8').catch(() => undefined);
+                        }
                     } catch {
                         nextText = null;
                     }
@@ -1816,7 +1840,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                 }
                 if (!nextText) continue;
 
-                const indexed = indexNode(item.target.relPath, nextText, config.language, null);
+                const indexed = indexNode(item.target.relPath, nextText, config.language, null, { pairedCodeText: nextPairedCode });
                 if (indexed.node) {
                     nodesById.set(item.target.nodeId, indexed.node);
                 }

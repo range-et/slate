@@ -43,6 +43,10 @@ keep outstanding tasks on GitHub.
 | Running code / live values on wires (S-601, Issue #9) | ✅ shipped |
 | Cases as guardrails (S-602, Issue #10) | ✅ shipped |
 | Live mode (S-603, Issue #11) | ✅ shipped |
+| 1:1 Paired Atom Files (`<id>.<ext>` + `<id>.json`), `codeHash` SHA-256 handshake & forced boot migration (py/ts/js/cs/cpp/ino/md) | ✅ shipped |
+| `NamedTuple` multi-output Python flows (`compile/python.ts`, `flow.ts`, `ci_verifier.ts`) | ✅ shipped |
+| `slate compile --check`, optional `compile.formatter: "ruff"`, `slate export-tests --with-conftest`, `slate verify --ci` | ✅ shipped |
+| Concurrent multi-agent / 3-tier swarm atomic workspace locks (`atomic_fs.ts`, `layout.json` merge) | ✅ shipped |
 | Occurrence-aware micro packets (S-700, Issue #12) | ✅ shipped |
 | Verified candidates & revision loop (S-701, Issue #13) | ✅ shipped |
 | Retire legacy notebook & product landing page (S-001, Issue #2) | ✅ shipped |

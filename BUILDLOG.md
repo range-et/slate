@@ -6,6 +6,17 @@ Chronological engineering log of Slate milestones, architecture shifts, field-ru
 
 ---
 
+## 2026-12-20 — Forced 1:1 Paired Atom Files, `codeHash` Handshake, `NamedTuple` Flows, `ruff` Formatter, `compile --check`, Pytest Hook & Swarm Concurrency
+
+- **What shipped:**
+  - **1:1 Paired Atom Files & `codeHash` Handshake (`node_storage.ts`, `slate_model.ts`, `slate_folder.ts`, `slate_folder_host.ts`, `slate_mcp_server.ts`, `batch_forge.ts`, `ci_verifier.ts`, `port_compile_host.ts`):** Canonical node storage across all 7 languages (`python -> .py`, `typescript -> .ts`, `javascript -> .js`, `csharp -> .cs`, `cpp -> .cpp`, `arduino -> .ino`, `prose -> .md`) splits raw source code into `<id>.<ext>` paired with `<id>.json` metadata (`codeFile` + `codeHash: "sha256:..."`). Leading top-level imports in paired code files are automatically extracted/merged, out-of-band edits break the `codeHash` handshake and immediately force `verification.state = 'stale'` (rejected by strict CI until re-verified / `slate sync-hashes`), orphan source files under `slate/nodes/` are rejected by CI (`[ORPHAN_NODE_SOURCE]`), and legacy inline-code repos auto-migrate on boot (plus `slate migrate-nodes` and `slate sync-hashes` CLI/MCP commands).
+  - **`NamedTuple` Multi-Output Python Flows (`flow.ts`, `compile/python.ts`, `ci_verifier.ts`):** Multi-output flows emit collision-safe `class <FlowName>Result(NamedTuple):` return types supporting both positional unpacking (`a, b = flow(...)`) and named attribute access (`res.field`), registered in Pillar 3 parity checks.
+  - **Authoring & CI Ergonomics (`compile_formatter.ts`, `contract_tests.ts`, `slate_verify_ci.ts`, `scripts/slate-cli.mjs`):** Added `slate compile --check` (fast exit-`1` staleness gate), optional `compile.formatter: "ruff"` in `slate.json` shared by `slate_compile` and `slate_verify_ci` for zero-drift `ruff format src/`, `slate export-tests --with-conftest` pytest auto-compile hook, and `slate verify --ci` flag parity.
+  - **3-Tier Swarm Concurrency & Graduation Workflow (`atomic_fs.ts`, `slate_mcp_server.ts`, `slate_instructions.ts`):** Added atomic temp-file-and-rename writes + exclusive lockfile retry (`withFileLock`) with position merging on `slate/layout.json` so parallel Tier-1 sub-architects (e.g. Neon → Helium → `ForgeWorkerPool` on Qwen3-Coder-Next / DeepSeek) never clobber shared workspace state, and codified the `scripts/` → `slate/` Graduation Workflow in the Frontier Architect instructions.
+- **Verification:** `test/ergonomics_slice1_2.test.ts`, `test/paired_node_storage.test.ts`, updated `test/flow.test.ts`, full `npm run verify:launch`.
+
+---
+
 ## 2026-12-17 — v0.2.0 Field Feedback (`F-011..F-015`) & Live-Forged `telemetry_pipeline` Showcase
 
 - **PR / Issues:** [#105](https://github.com/range-et/slate/pull/105) (`fc87d42`), Closes [#104](https://github.com/range-et/slate/issues/104)

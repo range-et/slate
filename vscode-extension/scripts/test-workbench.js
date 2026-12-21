@@ -114,17 +114,26 @@ async function main() {
         // End-to-end: real webview buttons -> Extension Host -> fake HTTP model ->
         // WorkspaceEdit/save -> native Undo -> Save. No injected host messages.
         const readJson = file => {
-            try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+            try {
+                const obj = JSON.parse(fs.readFileSync(file, 'utf8'));
+                if (obj && typeof obj.codeFile === 'string') {
+                    const codeRaw = fs.readFileSync(path.join(path.dirname(file), obj.codeFile), 'utf8');
+                    const lines = codeRaw.replace(/\r\n?/g, '\n').split('\n');
+                    while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+                    obj.code = lines;
+                }
+                return obj;
+            }
             catch { return null; }
         };
         const normalizeFile = path.join(project, 'slate', 'nodes', 'normalize.json');
-        const normalizeBefore = JSON.parse(fs.readFileSync(normalizeFile, 'utf8'));
+        const normalizeBefore = readJson(normalizeFile);
         await command('normalize');
         const generate = harnessFrame.getByRole('button', { name: 'Generate with llama.cpp', exact: true });
         await expect(generate).toBeEnabled();
         await generate.click();
         await expect(harnessFrame.getByRole('button', { name: 'Accept WorkspaceEdit', exact: true })).toBeEnabled();
-        expect(JSON.parse(fs.readFileSync(normalizeFile, 'utf8'))).toEqual(normalizeBefore);
+        expect(readJson(normalizeFile)).toEqual(normalizeBefore);
         await harnessFrame.getByRole('button', { name: 'Accept WorkspaceEdit', exact: true }).click();
         await expect.poll(() => readJson(normalizeFile)?.code).toEqual(candidate.split('\n'));
         expect(requests).toHaveLength(1);
@@ -158,8 +167,9 @@ async function main() {
         await prompt.fill('Return the supplied value');
         await prompt.press('Enter');
         await expect(harnessFrame.locator('.react-flow__node[data-id="qa_native"]')).toBeVisible();
-        expect(JSON.parse(fs.readFileSync(nodeFile, 'utf8'))).toMatchObject({
+        expect(readJson(nodeFile)).toMatchObject({
             name: 'qa_native', intent: 'Return the supplied value',
+            codeFile: 'qa_native.py',
             code: ['def qa_native(value: int) -> int:', '    raise NotImplementedError'],
         });
 

@@ -108,9 +108,15 @@ suite('Slate native project commands', () => {
     test('port refuses sources without Python and preserves an occupied destination', async () => {
         let error = '';
         replace(vscode.window, 'showErrorMessage', async (message: string) => { error = message; });
-        const source = vscode.Uri.joinPath(root, 'folder_project', 'slate', 'nodes');
-        assert.equal(await vscode.commands.executeCommand('slate.portProject', source), 0);
-        assert.equal(error, 'No Python files found to port.');
+        const source = vscode.Uri.joinPath(root, `no-py-src-${Date.now()}`);
+        await vscode.workspace.fs.createDirectory(source);
+        await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(source, 'notes.txt'), new TextEncoder().encode('no python here\n'));
+        try {
+            assert.equal(await vscode.commands.executeCommand('slate.portProject', source), 0);
+            assert.equal(error, 'No Python files found to port.');
+        } finally {
+            await vscode.workspace.fs.delete(source, { recursive: true, useTrash: false }).then(undefined, () => {});
+        }
         await assert.rejects(Promise.resolve(vscode.workspace.fs.stat(uri())));
         await vscode.workspace.fs.createDirectory(uri('nodes'));
         await vscode.workspace.fs.writeFile(uri('nodes', 'keep.json'), new TextEncoder().encode('keep this file'));
@@ -389,7 +395,7 @@ suite('Slate native project commands', () => {
             const stub = { name: 'abstract', signature: 'operator abstract(topic: passage) -> section', intent: 'Summarize the topic' };
             assert.equal((await mcp.callTool('slate_define_stub', { ...stub, body: 'Arbitrary text' })).isError, true);
             assert.equal((await mcp.callTool('slate_define_stub', stub)).isError, false);
-            assert.deepEqual(JSON.parse(await read('nodes', 'abstract.json')).code, ['operator abstract(topic: passage) -> section:']);
+            assert.deepEqual((await read('nodes', 'abstract.md')).replace(/\r\n?/g, '\n').trimEnd().split('\n'), ['operator abstract(topic: passage) -> section:']);
             await vscode.commands.executeCommand('slate.test.postMessage', { type: 'verifyNode', nodeId: 'aim_passage' });
             assert.equal(JSON.parse(await read('nodes', 'aim_passage.json')).verification.state, 'failed',
                 'Unbound citation fails node verification until it is supplied by the flow');

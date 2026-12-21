@@ -16,6 +16,7 @@ import {
     validateForgeCandidate,
 } from '../vscode-extension/src/generation';
 import { resolveLlmConfig } from '../vscode-extension/src/llama_transport';
+import { readNodeFromDisk } from '../vscode-extension/src/node_storage';
 import {
     mapNormalizedOffset,
     normalizeTrailingDotFloats,
@@ -678,9 +679,7 @@ describe('Issues #64/#65/#66: batch forge orchestration, budgets, and guardrails
         expect(res.results).toHaveLength(1);
         expect(res.results[0].written).toBe(true);
 
-        const writtenNode = parseNode(
-            await fs.readFile(path.join(tmpDir, 'slate', 'nodes', 'app', 'double_scaled.json'), 'utf8'),
-        );
+        const writtenNode = (await readNodeFromDisk(tmpDir, 'app/double_scaled', 'python')).node;
         expect(writtenNode.code.join('\n')).toContain('return x * SCALE');
     });
 

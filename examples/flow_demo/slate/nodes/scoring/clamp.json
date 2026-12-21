@@ -4,8 +4,6 @@
   "intent": "Clamp a value to inclusive bounds",
   "contract": "Clamp value between lower and upper inclusive",
   "locked": false,
-  "code": [
-    "def clamp(value: int, lower: int = 0, upper: int = 100) -> int:",
-    "    return max(lower, min(value, upper))"
-  ]
+  "codeFile": "clamp.py",
+  "codeHash": "sha256:a44e85fa1ef4532e6d1afc926e987444ae492ae8ad74891f106973fcef25ba77"
 }

@@ -12,9 +12,10 @@ import {
     tryNormalizeLanguage,
 } from './language_adapter';
 import { normalizeCompileOutputPath } from './language_types';
+import { serializePairedNode } from './node_storage';
 import { assertPathInsideRealDir, assertSafeCompileOutDir, caseCollisionKey } from './path_safety';
 import { formatPortReport } from './port/python_importer';
-import { CONFIG_PATH, emptyLayout, LAYOUT_PATH, NODES_DIR, pathForNodeId, serializeLayout, serializeNode } from './slate_folder';
+import { CONFIG_PATH, emptyLayout, LAYOUT_PATH, NODES_DIR, serializeLayout } from './slate_folder';
 import { SlateFolderHost } from './slate_folder_host';
 
 // VS Code side of Port Project… and Compile. Both write with plain fs
@@ -149,7 +150,9 @@ export async function portProjectFolder(
     const layout = vscode.Uri.joinPath(root, ...LAYOUT_PATH.split('/'));
     if (!await exists(layout)) await writeText(layout, serializeLayout(emptyLayout()));
     for (const [nodeId, node] of nodes) {
-        await writeText(vscode.Uri.joinPath(root, ...pathForNodeId(nodeId).split('/')), serializeNode(node));
+        const paired = serializePairedNode(node, nodeId, ported.config?.language ?? 'python');
+        await writeText(vscode.Uri.joinPath(root, ...paired.codeRelPath.split('/')), paired.codeText);
+        await writeText(vscode.Uri.joinPath(root, ...paired.jsonRelPath.split('/')), paired.jsonText);
     }
     if (ported.flows) {
         for (const [flowId, flow] of ported.flows) {

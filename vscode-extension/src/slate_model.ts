@@ -62,7 +62,7 @@ export interface SlateConfig {
     language: string;
     /** Pinned Slate tool SemVer (e.g. "0.2.0") this project was compiled/verified against. */
     slateToolVersion?: string;
-    compile?: { outDir: string; emitInitPy?: boolean };
+    compile?: { outDir: string; emitInitPy?: boolean; formatter?: 'ruff' };
     /** Read-only library files (relative to the project root), callable from flows and refs. */
     library?: string[];
     /** Optional Python interpreter path (e.g. ".venv/bin/python" or ".venv/Scripts/python.exe"). */
@@ -148,11 +148,17 @@ export interface SlateNode {
     /** Node ids this node references; compile turns cross-module ones into imports. */
     uses: string[];
     code: string[];
+    /** Paired sibling source filename (basename only, e.g. "add.py", "layout_core.ts", "intro.md"). */
+    codeFile?: string;
+    /** Cryptographic SHA-256 handshake over normalized LF contents of `codeFile` (`sha256:<64-hex>`). */
+    codeHash?: string;
     /** Unknown keys, preserved on write. */
     extra: Record<string, unknown>;
 }
 
-const NODE_KEYS = ['slate', 'name', 'language', 'kind', 'classOwner', 'intent', 'contract', 'context', 'cases', 'check', 'verification', 'examples', 'describedBy', 'locked', 'order', 'imports', 'uses', 'code'];
+const NODE_KEYS = ['slate', 'name', 'language', 'kind', 'classOwner', 'intent', 'contract', 'context', 'cases', 'check', 'verification', 'examples', 'describedBy', 'locked', 'order', 'imports', 'uses', 'code', 'codeFile', 'codeHash'];
+const CODE_FILE_BASENAME = /^[A-Za-z0-9_.-]+\.[A-Za-z0-9]+$/;
+const CODE_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -527,13 +533,17 @@ export function parseConfig(text: string): SlateConfig {
         if (!isRecord(value.compile) || typeof value.compile.outDir !== 'string') {
             throw new SlateFormatError('slate.json compile.outDir must be a string');
         }
-        config.compile = {
-            outDir: value.compile.outDir,
-            ...(value.compile.emitInitPy === true ? { emitInitPy: true } : {}),
-        };
         if (value.compile.emitInitPy !== undefined && typeof value.compile.emitInitPy !== 'boolean') {
             throw new SlateFormatError('slate.json compile.emitInitPy must be true or false');
         }
+        if (value.compile.formatter !== undefined && value.compile.formatter !== 'ruff') {
+            throw new SlateFormatError('slate.json compile.formatter must be "ruff"');
+        }
+        config.compile = {
+            outDir: value.compile.outDir,
+            ...(value.compile.emitInitPy === true ? { emitInitPy: true } : {}),
+            ...(value.compile.formatter === 'ruff' ? { formatter: 'ruff' as const } : {}),
+        };
     }
     if (value.library !== undefined) config.library = stringList(value.library, 'slate.json library');
     if (value.pythonPath !== undefined) config.pythonPath = parsePythonPath(value.pythonPath);
@@ -555,6 +565,7 @@ export function serializeConfig(config: SlateConfig): string {
         value.compile = {
             outDir: config.compile.outDir,
             ...(config.compile.emitInitPy === true ? { emitInitPy: true } : {}),
+            ...(config.compile.formatter === 'ruff' ? { formatter: 'ruff' } : {}),
         };
     }
     if (config.library !== undefined) value.library = config.library;
@@ -642,6 +653,20 @@ export function parseNode(text: string): SlateNode {
         }
     }
     if (value.order !== undefined && !Number.isInteger(value.order)) throw new SlateFormatError('order must be an integer');
+    let codeFile: string | undefined;
+    if (value.codeFile !== undefined) {
+        if (typeof value.codeFile !== 'string' || !CODE_FILE_BASENAME.test(value.codeFile) || value.codeFile.includes('..')) {
+            throw new SlateFormatError(`codeFile must be a safe basename with extension (got "${String(value.codeFile)}")`);
+        }
+        codeFile = value.codeFile;
+    }
+    let codeHash: string | undefined;
+    if (value.codeHash !== undefined) {
+        if (typeof value.codeHash !== 'string' || !CODE_HASH_PATTERN.test(value.codeHash)) {
+            throw new SlateFormatError('codeHash must be a sha256:<64-hex> digest');
+        }
+        codeHash = value.codeHash;
+    }
     const extra: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value)) if (!NODE_KEYS.includes(key)) extra[key] = item;
     return {
@@ -661,12 +686,14 @@ export function parseNode(text: string): SlateNode {
         order: value.order as number | undefined,
         imports: stringList(value.imports, 'imports'),
         uses: stringList(value.uses, 'uses'),
-        code: stringList(value.code, 'code'),
+        code: value.code !== undefined ? stringList(value.code, 'code') : [],
+        ...(codeFile ? { codeFile } : {}),
+        ...(codeHash ? { codeHash } : {}),
         extra,
     };
 }
 
-export function serializeNode(node: SlateNode): string {
+export function serializeNode(node: SlateNode, options?: { paired?: boolean }): string {
     const value: Record<string, unknown> = { slate: FORMAT_VERSION, name: node.name };
     if (node.language) value.language = node.language;
     if (node.kind) value.kind = node.kind;
@@ -684,7 +711,12 @@ export function serializeNode(node: SlateNode): string {
     if (node.imports.length) value.imports = node.imports;
     if (node.uses.length) value.uses = node.uses;
     Object.assign(value, node.extra);
-    value.code = node.code;
+    if (options?.paired === true && node.codeFile && node.codeHash) {
+        value.codeFile = node.codeFile;
+        value.codeHash = node.codeHash;
+    } else {
+        value.code = node.code;
+    }
     return `${JSON.stringify(value, null, 2)}\n`;
 }
 

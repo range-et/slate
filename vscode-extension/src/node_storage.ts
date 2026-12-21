@@ -1,0 +1,529 @@
+/**
+ * Unified 1:1 Paired Atom File Storage & Cryptographic `codeHash` Handshake.
+ *
+ * Every Slate atomic node is stored as a paired set of files under `slate/nodes/`:
+ *   - `slate/nodes/<id>.<ext>`  (raw, unescaped source code for py/ts/js/cs/cpp/ino/md)
+ *   - `slate/nodes/<id>.json`   (spec/graph metadata + `codeFile` + `codeHash` SHA-256 handshake)
+ *
+ * Pure Node module (no `vscode` dependency).
+ */
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as fsp from 'fs/promises';
+import * as path from 'path';
+
+import {
+    codeLines,
+    codeText,
+    tryNormalizeLanguage,
+    type CanonicalLanguage,
+} from './language_types';
+import {
+    assertSafeNodeId,
+    CONFIG_PATH,
+    DEFAULT_NODE_LANGUAGE,
+    NODES_DIR,
+    nodeIdForPath,
+    parseConfig,
+    parseNode,
+    pathForNodeId,
+    serializeNode,
+    type SlateNode,
+} from './slate_model';
+
+export const LANGUAGE_SOURCE_EXTENSIONS: Readonly<Record<CanonicalLanguage, string>> = Object.freeze({
+    python: '.py',
+    typescript: '.ts',
+    javascript: '.js',
+    csharp: '.cs',
+    cpp: '.cpp',
+    arduino: '.ino',
+    prose: '.md',
+});
+
+export const PAIRED_SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([
+    '.py', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
+    '.cs', '.cpp', '.cc', '.cxx', '.hpp', '.h', '.ino', '.md',
+]);
+
+const SAFE_CODE_FILE_RE = /^[A-Za-z0-9_.-]+\.[A-Za-z0-9]+$/;
+
+/** Resolve the canonical paired source file extension for any supported Slate language. */
+export function extensionForLanguage(language?: string, defaultLanguage: string = DEFAULT_NODE_LANGUAGE): string {
+    const normalized = tryNormalizeLanguage(language ?? defaultLanguage) ?? 'python';
+    return LANGUAGE_SOURCE_EXTENSIONS[normalized] ?? '.py';
+}
+
+/** Validate a paired `codeFile` basename (rejects traversal, path separators, or missing extension). */
+export function assertSafeCodeFileName(codeFile: string): string {
+    if (
+        typeof codeFile !== 'string'
+        || !SAFE_CODE_FILE_RE.test(codeFile)
+        || codeFile.includes('..')
+        || codeFile.includes('/')
+        || codeFile.includes('\\')
+    ) {
+        throw new Error(`Unsafe paired codeFile "${String(codeFile)}": must be a plain basename with extension.`);
+    }
+    return codeFile;
+}
+
+/** Canonical sibling filename for a node ID (e.g. `math/add` + `python` -> `add.py`). */
+export function pairedCodeFileName(
+    nodeId: string,
+    language?: string,
+    defaultLanguage: string = DEFAULT_NODE_LANGUAGE,
+): string {
+    const safeId = assertSafeNodeId(nodeId);
+    const leaf = safeId.includes('/') ? safeId.slice(safeId.lastIndexOf('/') + 1) : safeId;
+    return assertSafeCodeFileName(`${leaf}${extensionForLanguage(language, defaultLanguage)}`);
+}
+
+/** Workspace-relative path for a node's paired code file (`slate/nodes/<dir>/<codeFile>`). */
+export function pairedCodeRelPath(nodeId: string, codeFile: string): string {
+    const safeId = assertSafeNodeId(nodeId);
+    const safeFile = assertSafeCodeFileName(codeFile);
+    const folder = safeId.includes('/') ? safeId.slice(0, safeId.lastIndexOf('/')) : '';
+    return folder ? `${NODES_DIR}/${folder}/${safeFile}` : `${NODES_DIR}/${safeFile}`;
+}
+
+/** Resolve the node ID corresponding to a paired source file path under `slate/nodes/`, or null. */
+export function nodeIdForSourcePath(relativePath: string): string | null {
+    const normalized = relativePath.replace(/\\/g, '/');
+    if (!normalized.startsWith(`${NODES_DIR}/`) || normalized.endsWith('.json')) return null;
+    const rel = normalized.slice(NODES_DIR.length + 1);
+    const ext = path.posix.extname(rel).toLowerCase();
+    if (!PAIRED_SOURCE_EXTENSIONS.has(ext)) return null;
+    const stem = rel.slice(0, -ext.length);
+    if (!stem || stem !== stem.trim()) return null;
+    try {
+        return assertSafeNodeId(stem);
+    } catch {
+        return null;
+    }
+}
+
+/** Compute canonical SHA-256 contract handshake digest over normalized LF code text. */
+export function computeCodeHash(code: string | readonly string[]): string {
+    const lines = typeof code === 'string' ? codeLines(code) : [...code];
+    const normalized = lines.length > 0 ? `${lines.join('\n')}\n` : '';
+    return `sha256:${crypto.createHash('sha256').update(normalized, 'utf8').digest('hex')}`;
+}
+
+/**
+ * Extract leading top-level import/using/include directives from a paired source file
+ * so developers can add imports directly in `<id>.<ext>` without manually editing `<id>.json`.
+ * Prose (`.md`), `prelude`, and `epilogue` nodes are returned untouched.
+ */
+export function extractTopLevelImportsFromCode(
+    rawCode: string,
+    language: CanonicalLanguage,
+    nodeKind?: SlateNode['kind'],
+): { imports: string[]; bodyLines: string[] } {
+    const lines = codeLines(rawCode);
+    if (language === 'prose' || nodeKind === 'prelude' || nodeKind === 'epilogue') {
+        return { imports: [], bodyLines: lines };
+    }
+
+    const isImportLine = (trimmed: string): boolean => {
+        if (language === 'python') {
+            return /^(?:import\s+\S+|from\s+\S+\s+import\s+.+)$/.test(trimmed);
+        }
+        if (language === 'typescript' || language === 'javascript') {
+            return /^import\s+(?:type\s+)?(?:[\s\S]+?\s+from\s+['"][^'"]+['"]|['"][^'"]+['"]);?$/.test(trimmed);
+        }
+        if (language === 'csharp') {
+            return /^using\s+[A-Za-z_][A-Za-z0-9_.]*\s*;$/.test(trimmed);
+        }
+        if (language === 'cpp' || language === 'arduino') {
+            return /^#\s*include\s+[<"][^>"]+[>"]$/.test(trimmed);
+        }
+        return false;
+    };
+
+    const imports: string[] = [];
+    let idx = 0;
+    while (idx < lines.length) {
+        const line = lines[idx];
+        const trimmed = line.trim();
+        if (trimmed === '') {
+            idx += 1;
+            continue;
+        }
+        if (line === line.trimStart() && isImportLine(trimmed)) {
+            imports.push(trimmed);
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    if (imports.length === 0) {
+        return { imports: [], bodyLines: lines };
+    }
+    while (idx < lines.length && lines[idx].trim() === '') idx += 1;
+    return { imports, bodyLines: lines.slice(idx) };
+}
+
+export interface HydratedNodeResult {
+    node: SlateNode;
+    isPaired: boolean;
+    codeFile?: string;
+    expectedCodeHash?: string;
+    actualCodeHash: string;
+    handshakeValid: boolean;
+    handshakeError?: string;
+}
+
+/**
+ * Hydrate a parsed `SlateNode` JSON with its paired `<id>.<ext>` source text,
+ * verify the cryptographic `codeHash` handshake, merge top-level imports, and
+ * automatically mark `verification.state = 'stale'` on handshake mismatch.
+ */
+export function hydratePairedNode(
+    parsed: SlateNode,
+    rawCodeText: string | undefined,
+    defaultLanguage: string = DEFAULT_NODE_LANGUAGE,
+): HydratedNodeResult {
+    if (!parsed.codeFile) {
+        const actualCodeHash = computeCodeHash(parsed.code);
+        return {
+            node: parsed,
+            isPaired: false,
+            actualCodeHash,
+            handshakeValid: true,
+        };
+    }
+    if (rawCodeText === undefined) {
+        return {
+            node: parsed,
+            isPaired: true,
+            codeFile: parsed.codeFile,
+            expectedCodeHash: parsed.codeHash,
+            actualCodeHash: computeCodeHash([]),
+            handshakeValid: false,
+            handshakeError: `Missing paired source file "${parsed.codeFile}" for node "${parsed.name}".`,
+        };
+    }
+
+    const actualCodeHash = computeCodeHash(rawCodeText);
+    const expectedCodeHash = parsed.codeHash;
+    const handshakeValid = Boolean(expectedCodeHash && expectedCodeHash === actualCodeHash);
+    const handshakeError = handshakeValid
+        ? undefined
+        : expectedCodeHash
+            ? `Code hash handshake mismatch for "${parsed.codeFile}" (expected ${expectedCodeHash}, got ${actualCodeHash}). File was edited outside Slate; re-verify or run "slate sync-hashes".`
+            : `Missing "codeHash" contract handshake in node JSON for paired file "${parsed.codeFile}".`;
+
+    const lang = tryNormalizeLanguage(parsed.language ?? defaultLanguage) ?? 'python';
+    const { imports: extractedImports, bodyLines } = extractTopLevelImportsFromCode(rawCodeText, lang, parsed.kind);
+    const mergedImports = [...parsed.imports];
+    for (const imp of extractedImports) {
+        if (!mergedImports.includes(imp)) mergedImports.push(imp);
+    }
+
+    const verification = parsed.verification
+        ? (!handshakeValid
+            ? { ...parsed.verification, state: 'stale' as const }
+            : parsed.verification)
+        : undefined;
+
+    return {
+        node: {
+            ...parsed,
+            imports: mergedImports,
+            code: bodyLines,
+            ...(verification ? { verification } : {}),
+        },
+        isPaired: true,
+        codeFile: parsed.codeFile,
+        expectedCodeHash,
+        actualCodeHash,
+        handshakeValid,
+        handshakeError,
+    };
+}
+
+export interface SerializedPairedNode {
+    codeFile: string;
+    codeHash: string;
+    codeRelPath: string;
+    jsonRelPath: string;
+    codeText: string;
+    jsonText: string;
+}
+
+/**
+ * Serialize a `SlateNode` into canonical 1:1 paired files (`<id>.<ext>` + `<id>.json`)
+ * with a freshly sealed `codeHash` SHA-256 handshake.
+ */
+export function serializePairedNode(
+    node: SlateNode,
+    nodeId: string,
+    defaultLanguage: string = DEFAULT_NODE_LANGUAGE,
+): SerializedPairedNode {
+    const safeId = assertSafeNodeId(nodeId);
+    const codeFile = node.codeFile
+        ? assertSafeCodeFileName(node.codeFile)
+        : pairedCodeFileName(safeId, node.language, defaultLanguage);
+    const normalizedCode = codeText(node);
+    const codeHash = computeCodeHash(normalizedCode);
+    const sealedNode: SlateNode = {
+        ...node,
+        codeFile,
+        codeHash,
+    };
+    return {
+        codeFile,
+        codeHash,
+        codeRelPath: pairedCodeRelPath(safeId, codeFile),
+        jsonRelPath: pathForNodeId(safeId),
+        codeText: normalizedCode,
+        jsonText: serializeNode(sealedNode, { paired: true }),
+    };
+}
+
+/** Write a node as canonical paired `<id>.<ext>` + `<id>.json` atomically to disk. */
+export async function writePairedNodeToDisk(
+    workspaceRoot: string,
+    nodeId: string,
+    node: SlateNode,
+    defaultLanguage: string = DEFAULT_NODE_LANGUAGE,
+): Promise<SerializedPairedNode> {
+    const serialized = serializePairedNode(node, nodeId, defaultLanguage);
+    const absCode = path.join(workspaceRoot, ...serialized.codeRelPath.split('/'));
+    const absJson = path.join(workspaceRoot, ...serialized.jsonRelPath.split('/'));
+    await fsp.mkdir(path.dirname(absJson), { recursive: true });
+    await fsp.writeFile(absCode, serialized.codeText, 'utf8');
+    await fsp.writeFile(absJson, serialized.jsonText, 'utf8');
+    return serialized;
+}
+
+/** Synchronously load & hydrate a node (paired or legacy inline) from disk. */
+export function readNodeFromDiskSync(
+    workspaceRoot: string,
+    nodeId: string,
+    defaultLanguage: string = DEFAULT_NODE_LANGUAGE,
+): HydratedNodeResult {
+    const jsonRel = pathForNodeId(nodeId);
+    const absJson = path.join(workspaceRoot, ...jsonRel.split('/'));
+    const parsed = parseNode(fs.readFileSync(absJson, 'utf8'));
+    if (!parsed.codeFile) {
+        return hydratePairedNode(parsed, undefined, defaultLanguage);
+    }
+    const codeRel = pairedCodeRelPath(nodeId, parsed.codeFile);
+    const absCode = path.join(workspaceRoot, ...codeRel.split('/'));
+    const rawCode = fs.existsSync(absCode) ? fs.readFileSync(absCode, 'utf8') : undefined;
+    return hydratePairedNode(parsed, rawCode, defaultLanguage);
+}
+
+/** Asynchronously load & hydrate a node (paired or legacy inline) from disk. */
+export async function readNodeFromDisk(
+    workspaceRoot: string,
+    nodeId: string,
+    defaultLanguage: string = DEFAULT_NODE_LANGUAGE,
+): Promise<HydratedNodeResult> {
+    const jsonRel = pathForNodeId(nodeId);
+    const absJson = path.join(workspaceRoot, ...jsonRel.split('/'));
+    const parsed = parseNode(await fsp.readFile(absJson, 'utf8'));
+    if (!parsed.codeFile) {
+        return hydratePairedNode(parsed, undefined, defaultLanguage);
+    }
+    const codeRel = pairedCodeRelPath(nodeId, parsed.codeFile);
+    const absCode = path.join(workspaceRoot, ...codeRel.split('/'));
+    let rawCode: string | undefined;
+    try {
+        rawCode = await fsp.readFile(absCode, 'utf8');
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    return hydratePairedNode(parsed, rawCode, defaultLanguage);
+}
+
+function walkFilesSync(dir: string, prefix = ''): string[] {
+    if (!fs.existsSync(dir)) return [];
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) out.push(...walkFilesSync(path.join(dir, entry.name), rel));
+        else if (entry.isFile()) out.push(rel);
+    }
+    return out.sort();
+}
+
+/** Find any source files under `slate/nodes/` that lack a corresponding paired `.json` file. */
+export function findOrphanNodeSourceFilesSync(workspaceRoot: string): string[] {
+    const nodesDir = path.join(workspaceRoot, ...NODES_DIR.split('/'));
+    const allFiles = walkFilesSync(nodesDir);
+    const jsonRelSet = new Set(allFiles.filter(f => f.endsWith('.json')));
+    const claimedCodeFiles = new Set<string>();
+
+    for (const jsonRel of jsonRelSet) {
+        const nodeId = jsonRel.slice(0, -'.json'.length);
+        try {
+            const parsed = parseNode(fs.readFileSync(path.join(nodesDir, jsonRel), 'utf8'));
+            if (parsed.codeFile) {
+                const folder = nodeId.includes('/') ? nodeId.slice(0, nodeId.lastIndexOf('/')) : '';
+                claimedCodeFiles.add(folder ? `${folder}/${parsed.codeFile}` : parsed.codeFile);
+            }
+        } catch {
+            // Schema errors are reported separately
+        }
+    }
+
+    const orphans: string[] = [];
+    for (const rel of allFiles) {
+        if (rel.endsWith('.json')) continue;
+        const ext = path.posix.extname(rel).toLowerCase();
+        if (!PAIRED_SOURCE_EXTENSIONS.has(ext)) continue;
+        if (!claimedCodeFiles.has(rel)) {
+            orphans.push(`${NODES_DIR}/${rel}`);
+        }
+    }
+    return orphans.sort();
+}
+
+export interface NodeMigrationResult {
+    ok: boolean;
+    dryRun: boolean;
+    migrated: string[];
+    alreadyPaired: string[];
+    errors: string[];
+}
+
+/**
+ * Forced migration: convert every legacy inline `"code": [...]` node in `slate/nodes/`
+ * to canonical 1:1 paired `<id>.<ext>` + `<id>.json` with a sealed `codeHash` handshake.
+ */
+export async function migrateWorkspaceNodesToPaired(
+    workspaceRoot: string,
+    options?: { dryRun?: boolean },
+): Promise<NodeMigrationResult> {
+    const dryRun = options?.dryRun === true;
+    const migrated: string[] = [];
+    const alreadyPaired: string[] = [];
+    const errors: string[] = [];
+
+    const configPath = path.join(workspaceRoot, ...CONFIG_PATH.split('/'));
+    let defaultLanguage: string = DEFAULT_NODE_LANGUAGE;
+    if (fs.existsSync(configPath)) {
+        try {
+            defaultLanguage = parseConfig(await fsp.readFile(configPath, 'utf8')).language;
+        } catch (err) {
+            errors.push(`Invalid ${CONFIG_PATH}: ${err instanceof Error ? err.message : String(err)}`);
+            return { ok: false, dryRun, migrated, alreadyPaired, errors };
+        }
+    }
+
+    const nodesDir = path.join(workspaceRoot, ...NODES_DIR.split('/'));
+    const jsonFiles = walkFilesSync(nodesDir).filter(f => f.endsWith('.json'));
+    for (const relJson of jsonFiles) {
+        const fullRel = `${NODES_DIR}/${relJson}`;
+        const nodeId = nodeIdForPath(fullRel);
+        if (!nodeId) continue;
+        try {
+            const absJson = path.join(nodesDir, relJson);
+            const rawText = await fsp.readFile(absJson, 'utf8');
+            const parsed = parseNode(rawText);
+            const rawObj = JSON.parse(rawText) as Record<string, unknown>;
+            const hasInlineCode = Object.prototype.hasOwnProperty.call(rawObj, 'code');
+            if (parsed.codeFile && parsed.codeHash && !hasInlineCode) {
+                alreadyPaired.push(nodeId);
+                continue;
+            }
+            if (!dryRun) {
+                await writePairedNodeToDisk(workspaceRoot, nodeId, parsed, defaultLanguage);
+            }
+            migrated.push(nodeId);
+        } catch (err) {
+            errors.push(`${fullRel}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
+
+    return {
+        ok: errors.length === 0,
+        dryRun,
+        migrated: migrated.sort(),
+        alreadyPaired: alreadyPaired.sort(),
+        errors,
+    };
+}
+
+export interface SyncHashesResult {
+    ok: boolean;
+    dryRun: boolean;
+    synced: string[];
+    upToDate: string[];
+    errors: string[];
+}
+
+/**
+ * Re-seal `codeHash` in `<id>.json` after intentional out-of-band edits to `<id>.<ext>`,
+ * marking `verification.state = 'stale'` so stale test badges are never trusted.
+ */
+export async function syncWorkspaceCodeHashes(
+    workspaceRoot: string,
+    options?: { nodeIds?: string[]; dryRun?: boolean },
+): Promise<SyncHashesResult> {
+    const dryRun = options?.dryRun === true;
+    const filter = options?.nodeIds?.length ? new Set(options.nodeIds.map(assertSafeNodeId)) : null;
+    const synced: string[] = [];
+    const upToDate: string[] = [];
+    const errors: string[] = [];
+
+    const configPath = path.join(workspaceRoot, ...CONFIG_PATH.split('/'));
+    let defaultLanguage: string = DEFAULT_NODE_LANGUAGE;
+    if (fs.existsSync(configPath)) {
+        try {
+            defaultLanguage = parseConfig(await fsp.readFile(configPath, 'utf8')).language;
+        } catch (err) {
+            errors.push(`Invalid ${CONFIG_PATH}: ${err instanceof Error ? err.message : String(err)}`);
+            return { ok: false, dryRun, synced, upToDate, errors };
+        }
+    }
+
+    const nodesDir = path.join(workspaceRoot, ...NODES_DIR.split('/'));
+    const jsonFiles = walkFilesSync(nodesDir).filter(f => f.endsWith('.json'));
+    for (const relJson of jsonFiles) {
+        const nodeId = nodeIdForPath(`${NODES_DIR}/${relJson}`);
+        if (!nodeId || (filter && !filter.has(nodeId))) continue;
+        try {
+            const hydrated = await readNodeFromDisk(workspaceRoot, nodeId, defaultLanguage);
+            if (!hydrated.isPaired) {
+                if (!dryRun) {
+                    await writePairedNodeToDisk(workspaceRoot, nodeId, hydrated.node, defaultLanguage);
+                }
+                synced.push(nodeId);
+                continue;
+            }
+            if (!hydrated.codeFile || hydrated.handshakeError?.startsWith('Missing paired source file')) {
+                errors.push(`${nodeId}: ${hydrated.handshakeError}`);
+                continue;
+            }
+            if (hydrated.handshakeValid) {
+                upToDate.push(nodeId);
+                continue;
+            }
+            if (!dryRun) {
+                const absJson = path.join(nodesDir, relJson);
+                const parsed = parseNode(await fsp.readFile(absJson, 'utf8'));
+                const updated: SlateNode = {
+                    ...parsed,
+                    codeHash: hydrated.actualCodeHash,
+                    ...(parsed.verification ? { verification: { ...parsed.verification, state: 'stale' } } : {}),
+                };
+                await fsp.writeFile(absJson, serializeNode(updated, { paired: true }), 'utf8');
+            }
+            synced.push(nodeId);
+        } catch (err) {
+            errors.push(`${nodeId}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
+
+    return {
+        ok: errors.length === 0,
+        dryRun,
+        synced: synced.sort(),
+        upToDate: upToDate.sort(),
+        errors,
+    };
+}

@@ -58,6 +58,9 @@ export function runSlateVerifyCiCli(
             io.stdout(HELP_TEXT);
             return 0;
         }
+        if (arg === '--ci') {
+            continue;
+        }
         if (arg === '--json') {
             jsonMode = true;
             continue;

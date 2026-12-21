@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { batchForgeWorkspace } from '../vscode-extension/src/batch_forge';
 import {
+    DEFAULT_DECISION_MODEL,
     JevDecisionProvider,
     resolveDecisionReviewer,
     resolveJevEndpoint,
@@ -14,6 +15,7 @@ import {
     validateDecisionAnswers,
 } from '../vscode-extension/src/decision_reviewer';
 import { ForgeJobManager } from '../vscode-extension/src/forge_jobs';
+import { readNodeFromDiskSync } from '../vscode-extension/src/node_storage';
 import {
     findTopTiedIds,
     formatReviewerFeedback,
@@ -170,9 +172,12 @@ describe('Decision reviewer validation & adapters (#83)', () => {
         servers.push(jevServer);
         const jevPort = (jevServer.address() as { port: number }).port;
 
+        const seenLlmBodies: Array<Record<string, unknown>> = [];
         const llmServer = http.createServer((req, res) => {
-            req.on('data', () => {});
+            let body = '';
+            req.on('data', chunk => { body += String(chunk); });
             req.on('end', () => {
+                seenLlmBodies.push(JSON.parse(body) as Record<string, unknown>);
                 res.writeHead(200, { 'content-type': 'application/json' });
                 res.end(JSON.stringify({
                     choices: [{
@@ -207,15 +212,44 @@ describe('Decision reviewer validation & adapters (#83)', () => {
         const llm = new StructuredLlmDecisionProvider({
             provider: 'openrouter',
             endpoint: `http://127.0.0.1:${llmPort}`,
-            model: 'qwen/qwen3-coder-next',
+            model: DEFAULT_DECISION_MODEL,
             timeoutMs: 5000,
             usageSink,
         });
         expect(await llm.decide(state, questions)).toEqual([{ questionId: 'best_candidate', answer: 'A', probability: 0.77 }]);
+        expect(seenLlmBodies[0]).toMatchObject({
+            model: 'deepseek/deepseek-v4.1-flash',
+            max_tokens: 512,
+            reasoning: { enabled: false },
+        });
+
+        // Default reviewer resolution uses OpenRouter + deepseek/deepseek-v4.1-flash when provider/model are omitted.
+        const defaultResolved = resolveDecisionReviewer({
+            reviewer: { enabled: true, endpoint: `http://127.0.0.1:${llmPort}` },
+            isTrusted: true,
+            env: {},
+        });
+        expect(defaultResolved?.provider.provider).toBe('openrouter');
+        expect(defaultResolved?.provider).toBeInstanceOf(StructuredLlmDecisionProvider);
+        expect(await defaultResolved!.provider.decide(state, questions)).toEqual([{ questionId: 'best_candidate', answer: 'A', probability: 0.77 }]);
+        expect(seenLlmBodies[1]).toMatchObject({
+            model: 'deepseek/deepseek-v4.1-flash',
+            reasoning: { enabled: false },
+        });
+
+        // Non-OpenRouter structured providers (e.g. llama.cpp) do not send OpenRouter-specific reasoning config.
+        const localLlm = new StructuredLlmDecisionProvider({
+            provider: 'llama.cpp',
+            endpoint: `http://127.0.0.1:${llmPort}`,
+            model: 'local',
+            timeoutMs: 5000,
+        });
+        expect(await localLlm.decide(state, questions)).toEqual([{ questionId: 'best_candidate', answer: 'A', probability: 0.77 }]);
+        expect(seenLlmBodies[2]).not.toHaveProperty('reasoning');
 
         expect(usageRecords).toHaveLength(2);
         expect(usageRecords[0]).toMatchObject({ operation: 'review', provider: 'jev', promptTokens: 42, completionTokens: 8 });
-        expect(usageRecords[1]).toMatchObject({ operation: 'review', provider: 'openrouter', promptTokens: 60, completionTokens: 15 });
+        expect(usageRecords[1]).toMatchObject({ operation: 'review', provider: 'openrouter', model: 'deepseek/deepseek-v4.1-flash', promptTokens: 60, completionTokens: 15 });
 
         // OpenRouter native Decisions API (`POST /api/alpha/decisions`, e.g. typesafe/jev-1.14)
         expect(resolveJevEndpoint('https://openrouter.ai/api/v1')).toEqual({
@@ -445,7 +479,7 @@ describe('Best-of-N & Jev reviewer batchForgeWorkspace integration (#82, #83)', 
         expect(selectedCard?.complexity).toBe(1);
         expect(selectedCard?.loc).toBe(2);
 
-        const merged = parseNode(fs.readFileSync(path.join(tmpDir, 'slate', 'nodes', 'add_one.json'), 'utf8'));
+        const merged = readNodeFromDiskSync(tmpDir, 'add_one', 'python').node;
         expect(merged.code).toEqual(['def add_one(x: int) -> int:', '    return x + 1']);
     }, 30000);
 

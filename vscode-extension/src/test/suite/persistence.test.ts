@@ -5,6 +5,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import type { HarnessSnapshot } from '../../harness_protocol';
 import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../../live_bridge';
+import { computeCodeHash } from '../../node_storage';
 import { compileSlateFolder } from '../../port_compile_host';
 
 const candidate = 'def normalize(score: int, maximum: int) -> int:\n    return score * 100 // maximum';
@@ -31,7 +32,21 @@ suite('Slate native persistence and proposal QA', () => {
     let serverResponseContent: string | undefined;
     let serverResponseDelayMs = 0;
     const uri = (...parts: string[]) => vscode.Uri.joinPath(root, ...parts);
-    const read = async (...parts: string[]) => JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(uri(...parts))));
+    const read = async (...parts: string[]) => {
+        const obj = JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(uri(...parts))));
+        if (parts[0] === 'slate' && parts[1] === 'nodes' && typeof obj?.codeFile === 'string') {
+            const dirParts = parts.slice(0, -1);
+            try {
+                const rawCode = new TextDecoder().decode(await vscode.workspace.fs.readFile(uri(...dirParts, obj.codeFile)));
+                const lines = rawCode.replace(/\r\n?/g, '\n').split('\n');
+                while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+                obj.code = lines;
+            } catch {
+                // Missing paired code file
+            }
+        }
+        return obj;
+    };
     const nodePath = (name: string) => ['slate', 'nodes', `${name}.json`];
     const snapshot = async () => (await vscode.commands.executeCommand<HarnessSnapshot>('slate.test.getSnapshot'))!;
 
@@ -68,8 +83,29 @@ suite('Slate native persistence and proposal QA', () => {
     async function editBuffer(name: string, transform: (node: any) => void): Promise<vscode.TextDocument> {
         const document = await vscode.workspace.openTextDocument(uri(...nodePath(name)));
         const value = JSON.parse(document.getText());
+        const isPaired = typeof value.codeFile === 'string';
+        let codeDoc: vscode.TextDocument | undefined;
+        let beforeCode: string[] = Array.isArray(value.code) ? [...value.code] : [];
+        if (isPaired) {
+            const parts = nodePath(name);
+            const codeUri = uri(...parts.slice(0, -1), value.codeFile);
+            codeDoc = await vscode.workspace.openTextDocument(codeUri);
+            const lines = codeDoc.getText().replace(/\r\n?/g, '\n').split('\n');
+            while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+            beforeCode = lines;
+            value.code = [...lines];
+        }
         transform(value);
         const edit = new vscode.WorkspaceEdit();
+        if (isPaired && codeDoc) {
+            const nextCodeLines: string[] = Array.isArray(value.code) ? value.code : beforeCode;
+            const nextCodeText = `${nextCodeLines.join('\n')}\n`;
+            if (nextCodeText !== codeDoc.getText()) {
+                edit.replace(codeDoc.uri, new vscode.Range(codeDoc.positionAt(0), codeDoc.positionAt(codeDoc.getText().length)), nextCodeText);
+            }
+            value.codeHash = computeCodeHash(nextCodeLines);
+            delete value.code;
+        }
         edit.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), new TextDecoder().decode(encode(value)));
         assert.ok(await vscode.workspace.applyEdit(edit));
         return document;
@@ -88,6 +124,12 @@ suite('Slate native persistence and proposal QA', () => {
         for (const name of ['clamp', 'normalize']) {
             const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(workspace, 'folder_project', ...nodePath(name)));
             await vscode.workspace.fs.writeFile(uri(...nodePath(name)), bytes);
+            try {
+                const pyBytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(workspace, 'folder_project', 'slate', 'nodes', `${name}.py`));
+                await vscode.workspace.fs.writeFile(uri('slate', 'nodes', `${name}.py`), pyBytes);
+            } catch {
+                // Legacy inline fixture (not yet migrated)
+            }
         }
         server = http.createServer((request, response) => {
             if (request.method === 'GET') {
@@ -151,7 +193,7 @@ suite('Slate native persistence and proposal QA', () => {
         assert.deepEqual(await read(...nodePath('normalize')), before, 'generation alone cannot write');
         await post({ type: 'acceptProposal', proposalId });
         assert.ok((await messages()).some(message => message.type === 'proposalAccepted' && message.unitId === 'normalize'));
-        assert.deepEqual(await read(...nodePath('normalize')), { ...before, code: candidate.split('\n') });
+        assert.deepEqual(await read(...nodePath('normalize')), { ...before, code: candidate.split('\n'), codeHash: computeCodeHash(candidate) });
         assert.deepEqual(await read(...nodePath('clamp')), dependency, 'required context remains unchanged');
         await act({ kind: 'refreshIndex' });
         assert.equal((await snapshot()).documents.find(item => item.units[0]?.id === 'normalize')!.source, candidate + '\n');
@@ -159,9 +201,10 @@ suite('Slate native persistence and proposal QA', () => {
         // The Slate button must invoke real VS Code Undo in the target editor.
         await post({ type: 'undoAccepted' });
         const document = await vscode.workspace.openTextDocument(uri(...nodePath('normalize')));
-        await eventually(async () => JSON.parse(document.getText()).code[1] === before.code[1], 'native undo restored code');
-        assert.deepEqual(JSON.parse(document.getText()), before);
-        assert.ok(document.isDirty, 'native Undo restores the buffer; Save persists it');
+        const codeDocument = await vscode.workspace.openTextDocument(uri('slate', 'nodes', 'normalize.py'));
+        await eventually(async () => codeDocument.getText().includes(before.code[1]), 'native undo restored code');
+        assert.equal(JSON.parse(document.getText()).codeHash, before.codeHash);
+        assert.ok(document.isDirty || codeDocument.isDirty, 'native Undo restores the buffer; Save persists it');
         await act({ kind: 'saveWorkspace' });
         assert.deepEqual(await read(...nodePath('normalize')), before);
         await act({ kind: 'refreshIndex' });
@@ -466,7 +509,7 @@ suite('Slate native persistence and proposal QA', () => {
             await act({ kind, x: 100, y: 200 });
             assert.ok(asked);
             assert.deepEqual(await read('slate', 'layout.json'), before);
-            assert.deepEqual((await vscode.workspace.fs.readDirectory(uri('slate', 'nodes'))).map(([name]) => name).sort(), ['clamp.json', 'normalize.json']);
+            assert.deepEqual((await vscode.workspace.fs.readDirectory(uri('slate', 'nodes'))).map(([name]) => name).filter(name => name.endsWith('.json')).sort(), ['clamp.json', 'normalize.json']);
             await assert.rejects(Promise.resolve(vscode.workspace.fs.stat(uri('slate', 'flows', 'sample.json'))));
         });
     }
@@ -510,7 +553,8 @@ suite('Slate native persistence and proposal QA', () => {
         const accepting = post({ type: 'acceptProposal', proposalId });
         try {
             await eventually(async () => enteredSave, 'proposal reached Save');
-            assert.deepEqual(JSON.parse(document.getText()).code, candidate.split('\n'));
+            const codeDoc = await vscode.workspace.openTextDocument(uri('slate', 'nodes', 'normalize.py'));
+            assert.deepEqual(codeDoc.getText().replace(/\r\n?/g, '\n').trimEnd().split('\n'), candidate.split('\n'));
             await editBuffer('normalize', value => { value.code.push('# later user edit'); });
         } finally {
             release();
@@ -1648,7 +1692,7 @@ suite('Slate native persistence and proposal QA', () => {
         assert.ok(badEditMsgs.some(m => m.ok === false && (m.message ?? '').includes('Guardrail failure')), 'bad edit was rejected by guardrails');
 
         // 5. Verify clamp on disk still has the original valid code
-        const diskClamp = JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(clampUri)));
+        const diskClamp = await read(...nodePath('clamp'));
         assert.ok(!diskClamp.code.join('\n').includes('-999'), 'clamp code was not replaced on disk');
     });
 
@@ -1883,8 +1927,8 @@ suite('Slate native persistence and proposal QA', () => {
 
         // Undo accepted edit
         await post({ type: 'undoAccepted' });
-        const document = await vscode.workspace.openTextDocument(uri(...nodePath('clamp')));
-        await eventually(async () => !JSON.parse(document.getText()).code.some((l: string) => l.includes('raise ValueError')), 'undo restored clamp');
+        const codeDocument = await vscode.workspace.openTextDocument(uri('slate', 'nodes', 'clamp.py'));
+        await eventually(async () => !codeDocument.getText().includes('raise ValueError'), 'undo restored clamp');
         await act({ kind: 'saveWorkspace' });
         const revertedClamp = await read(...nodePath('clamp'));
         assert.ok(!revertedClamp.code.some((l: string) => l.includes('raise ValueError')), 'undo successfully reverted edited candidate');
@@ -2519,7 +2563,8 @@ suite('Slate native persistence and proposal QA', () => {
             assert.equal(stateMsg.state.forgedCount, 0);
             assert.equal(stateMsg.state.failedCount, 1);
             assert.ok(outMsgs.some(m => m.type === 'commandResult' && m.ok === false), JSON.stringify(outMsgs));
-            assert.ok(dirtyDoc.getText().includes('return x + 99'), 'dirty buffer must not be overwritten on merge conflict');
+            const dirtyCodeDoc = await vscode.workspace.openTextDocument(uri('slate', 'nodes', 'conflict_stub.py'));
+            assert.ok(dirtyCodeDoc.getText().includes('return x + 99'), 'dirty buffer must not be overwritten on merge conflict');
             const diskNode = await read(...nodePath('conflict_stub'));
             assert.ok(diskNode.code.join('\n').includes('raise NotImplementedError'), 'disk file must not be overwritten on dirty-buffer conflict');
         } finally {

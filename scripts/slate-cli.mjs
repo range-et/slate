@@ -31,6 +31,8 @@ export const SLATE_CLI_TOOL_MAP = Object.freeze({
     lift: 'slate_lift_to_flow',
     'check-updates': 'slate_check_updates',
     doctor: 'slate_check_updates',
+    'migrate-nodes': 'slate_migrate_nodes',
+    'sync-hashes': 'slate_sync_hashes',
     compile: 'slate_compile',
     layout: 'slate_auto_layout',
     usage: 'slate_usage',
@@ -58,7 +60,9 @@ const SLATE_CLI_HELP = [
     '  audit-composition [--min-uses <n>]  Rank glue-heavy atoms to lift into flows (slate_audit_composition)',
     '  lift <nodeId> [--dry-run]           Deterministically lift a straight-line atom into a flow (slate_lift_to_flow)',
     '  check-updates / doctor              Check Slate version against slate.json and GitHub Pages master manifest',
-    '  compile [--dry-run] [--modules ...] Deterministically compile nodes and flows (slate_compile)',
+    '  migrate-nodes [--dry-run]           Migrate legacy inline nodes to 1:1 paired <id>.<ext> + <id>.json files',
+    '  sync-hashes [nodeId...] [--dry-run] Re-seal codeHash handshakes after out-of-band source edits',
+    '  compile [--check] [--dry-run] [...] Deterministically compile (or check staleness of) nodes and flows (slate_compile)',
     '  verify                              Run 4-pillar Slate CI verification (slate_verify_ci)',
     '  layout [--dry-run]                  Auto-arrange canvas layout deterministically (slate_auto_layout)',
     '  usage [--recent-limit <n>]          Inspect LLM forge usage ledger (slate_usage)',
@@ -138,6 +142,7 @@ const COMMAND_SHORTHAND_SPECS = Object.freeze({
     compile: {
         positional: [],
         flags: {
+            '--check': { key: 'check', type: 'bool', value: true },
             '--dry-run': { key: 'dryRun', type: 'bool', value: true },
             '--out-dir': { key: 'outDir', type: 'string' },
             '--modules': { key: 'modules', type: 'csv' },
@@ -195,6 +200,18 @@ const COMMAND_SHORTHAND_SPECS = Object.freeze({
             '--timeout-ms': { key: 'timeoutMs', type: 'posInt' },
         },
     },
+    'migrate-nodes': {
+        positional: [],
+        flags: {
+            '--dry-run': { key: 'dryRun', type: 'bool', value: true },
+        },
+    },
+    'sync-hashes': {
+        variadicPositionalKey: 'nodeIds',
+        flags: {
+            '--dry-run': { key: 'dryRun', type: 'bool', value: true },
+        },
+    },
     status: {
         positional: [],
         flags: {
@@ -213,6 +230,7 @@ const COMMAND_SHORTHAND_SPECS = Object.freeze({
         positional: [],
         flags: {
             '--dry-run': { key: 'dryRun', type: 'bool', value: true },
+            '--with-conftest': { key: 'withConftest', type: 'bool', value: true },
             '--out-dir': { key: 'outDir', type: 'string' },
             '--modules': { key: 'modules', type: 'csv' },
             '--node-ids': { key: 'nodeIds', type: 'csv' },

@@ -4,8 +4,6 @@
   "intent": "Score as a whole-number percentage of the maximum",
   "contract": "Return whole-number percentage score / maximum * 100",
   "locked": false,
-  "code": [
-    "def percent(score: int, maximum: int) -> int:",
-    "    return score * 100 // maximum"
-  ]
+  "codeFile": "percent.py",
+  "codeHash": "sha256:9bc77f2def5129446b68be805f18e76351cca6a03295858ad5e02e3a1ce4c699"
 }

@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { readNodeFromDisk } from '../vscode-extension/src/node_storage';
 import { batchForgeWorkspace } from '../vscode-extension/src/batch_forge';
 import {
     buildForgePacket,
@@ -564,7 +565,7 @@ describe('End-to-end TypeScript batchForgeWorkspace #65/#66 parity', () => {
         expect(forgedPrompts[0]).toContain('### Target stub: computeScore');
         expect(forgedPrompts[0]).not.toContain('futureHook');
 
-        const computeDisk = parseNode(await fs.readFile(path.join(nodesDir, 'computeScore.json'), 'utf8'));
+        const computeDisk = (await readNodeFromDisk(tmpDir, 'computeScore', 'typescript')).node;
         expect(computeDisk.imports).toEqual(['import { tripleNum } from "local-math";']);
         expect(computeDisk.code).toEqual([
             'export function computeScore(x: number): number {',

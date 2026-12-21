@@ -9,7 +9,10 @@ export const EMBEDDED_NODE_SCHEMA = {
         'name',
         'intent',
         'contract',
-        'code',
+    ],
+    anyOf: [
+        { required: ['code'] },
+        { required: ['codeFile', 'codeHash'] },
     ],
     properties: {
         slate: {
@@ -165,10 +168,20 @@ export const EMBEDDED_NODE_SCHEMA = {
         },
         code: {
             type: 'array',
-            description: 'Python source lines bounded by JPL-60 (<=60 lines per atomic function/method node; class frames, type declarations, and module state are exempt)',
+            description: 'Legacy inline source lines bounded by JPL-60 (<=60 lines per atomic function/method node; class frames, type declarations, and module state are exempt)',
             items: {
                 type: 'string',
             },
+        },
+        codeFile: {
+            type: 'string',
+            pattern: '^[A-Za-z0-9_.-]+\\.[A-Za-z0-9]+$',
+            description: 'Paired sibling source filename in the same node directory (e.g. add.py, layout_core.ts, intro.md)',
+        },
+        codeHash: {
+            type: 'string',
+            pattern: '^sha256:[0-9a-f]{64}$',
+            description: 'SHA-256 contract handshake digest over the normalized LF contents of codeFile',
         },
     },
     if: {

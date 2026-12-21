@@ -7,8 +7,6 @@
     "clamp"
   ],
   "locked": false,
-  "code": [
-    "def normalize(score: int, maximum: int) -> int:",
-    "    raise NotImplementedError"
-  ]
+  "codeFile": "normalize.py",
+  "codeHash": "sha256:4787af55e62c6996181734b7c1949be2749000bd38b93e2c5172b4652ee9e1d6"
 }

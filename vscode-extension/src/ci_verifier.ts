@@ -2,8 +2,9 @@ import Ajv, { type ValidateFunction } from 'ajv';
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { formatCompiledFiles } from './compile_formatter';
 import { EMBEDDED_FLOW_SCHEMA, EMBEDDED_NODE_SCHEMA } from './contract_schemas';
-import { parseFlow, unitSignature, type CallableSignature } from './flow';
+import { canEmitFlowNamedTuple, flowResultClassName, parseFlow, unitSignature, type CallableSignature } from './flow';
 import { isScratchpadOverride } from './generated/scratchpad_core';
 import type { ParsedUnit, SlateFlow } from './harness_protocol';
 import { compileProjectForLanguage, getLanguageAdapter, tryGetLanguageAdapter, type LanguageAdapter } from './language_adapter';
@@ -13,6 +14,13 @@ import {
     IncrementalWorkspaceCache,
     SLATE_CACHE_LOGIC_VERSION,
 } from './incremental_cache';
+import {
+    computeCodeHash,
+    findOrphanNodeSourceFilesSync,
+    hydratePairedNode,
+    pairedCodeRelPath,
+    readNodeFromDiskSync,
+} from './node_storage';
 import { DEFAULT_NODE_LANGUAGE, parseConfig, parseNode, type SlateCiConfig, type SlateConfig, type SlateNode } from './slate_folder';
 
 export interface ResolvedCiConfig {
@@ -371,7 +379,7 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
     for (const file of listJsonFiles(nodesDir)) {
         try {
             const nodeId = file.slice(0, -'.json'.length);
-            const node = parseNode(fs.readFileSync(path.join(nodesDir, file), 'utf8'));
+            const node = readNodeFromDiskSync(projectDir, nodeId, config.language).node;
             parsedNodes.set(nodeId, node);
             if (!node.classOwner) {
                 documentedUnits.add(node.name);
@@ -394,11 +402,33 @@ export function checkProjectParity(projectDir: string, options?: { srcRoots?: st
         }
     }
 
+    const reservedFlowResultNames = new Map<string, Set<string>>();
+    for (const [nodeId, node] of parsedNodes) {
+        const folder = nodeId.includes('/') ? nodeId.slice(0, nodeId.lastIndexOf('/')) : '';
+        let set = reservedFlowResultNames.get(folder);
+        if (!set) {
+            set = new Set<string>();
+            reservedFlowResultNames.set(folder, set);
+        }
+        if (!node.classOwner) set.add(node.name);
+    }
     for (const file of listJsonFiles(flowsDir)) {
         try {
             const flow = parseFlow(fs.readFileSync(path.join(flowsDir, file), 'utf8'));
+            const flowId = file.slice(0, -'.json'.length);
             documentedUnits.add(flow.name);
-            documentedUnits.add(file.slice(0, -'.json'.length));
+            documentedUnits.add(flowId);
+            if (canEmitFlowNamedTuple(flow)) {
+                const folder = flowId.includes('/') ? flowId.slice(0, flowId.lastIndexOf('/')) : '';
+                let set = reservedFlowResultNames.get(folder);
+                if (!set) {
+                    set = new Set<string>();
+                    reservedFlowResultNames.set(folder, set);
+                }
+                const resultClass = flowResultClassName(flow.name, set);
+                set.add(resultClass);
+                documentedUnits.add(resultClass);
+            }
         } catch {
             // Flow parse errors reported by schema pillar
         }
@@ -521,7 +551,7 @@ export function checkProjectDrift(projectDir: string, options?: { allowLibraryIn
     const nodes = new Map<string, SlateNode>();
     for (const file of listJsonFiles(path.join(projectDir, 'slate', 'nodes'))) {
         const nodeId = file.slice(0, -'.json'.length);
-        nodes.set(nodeId, parseNode(fs.readFileSync(path.join(projectDir, 'slate', 'nodes', file), 'utf8')));
+        nodes.set(nodeId, readNodeFromDiskSync(projectDir, nodeId, config.language).node);
     }
 
     const flows = new Map<string, SlateFlow>();
@@ -539,7 +569,12 @@ export function checkProjectDrift(projectDir: string, options?: { allowLibraryIn
         }
     }
 
-    const result = compileProjectForLanguage(nodes, config, flows, library);
+    const rawResult = compileProjectForLanguage(nodes, config, flows, library);
+    const formatted = formatCompiledFiles(rawResult.files, config.compile?.formatter, projectDir);
+    const result = {
+        files: formatted.files,
+        diagnostics: [...rawResult.diagnostics, ...formatted.diagnostics],
+    };
 
     for (const diag of result.diagnostics) {
         if (diag.severity === 'error') {
@@ -665,7 +700,7 @@ export function checkProjectTests(
     for (const file of listJsonFiles(path.join(projectDir, 'slate', 'nodes'))) {
         try {
             const nodeId = file.slice(0, -'.json'.length);
-            const node = parseNode(fs.readFileSync(path.join(projectDir, 'slate', 'nodes', file), 'utf8'));
+            const node = readNodeFromDiskSync(projectDir, nodeId, config.language).node;
             nodesById.set(nodeId, node);
             if (node.kind === 'class') {
                 classNames.add(node.name);
@@ -837,6 +872,12 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
         cache.loadFromDisk(resolvedProjectDir, { cacheDirOverride: userCacheDir });
     }
     const dirtyBuffers = options?.dirtyBuffers;
+    for (const orphan of findOrphanNodeSourceFilesSync(resolvedProjectDir)) {
+        schemaErrors.push(
+            `[ORPHAN_NODE_SOURCE] Orphan source file "${orphan}" has no paired .json metadata file under slate/nodes/.`,
+        );
+    }
+
     const rawByNodeId = new Map<string, { file: string; raw: string; isDirty: boolean; contentHash: string }>();
     for (const file of nodeFiles) {
         nodesCount++;
@@ -864,8 +905,50 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
             schemaErrors.push(`${file}: not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
             continue;
         }
+
+        let pairedCodeRaw = '';
+        if (typeof data.codeFile === 'string' && data.codeFile.trim()) {
+            try {
+                const codeRel = pairedCodeRelPath(nodeId, data.codeFile);
+                const dirtyCode = dirtyBuffers?.get(codeRel) ?? dirtyBuffers?.get(data.codeFile);
+                let rawCodeText: string | undefined;
+                if (dirtyCode !== undefined) {
+                    rawCodeText = dirtyCode;
+                    isDirty = true;
+                } else {
+                    const absCode = path.join(resolvedProjectDir, ...codeRel.split('/'));
+                    if (fs.existsSync(absCode)) {
+                        rawCodeText = fs.readFileSync(absCode, 'utf8');
+                    }
+                }
+                if (rawCodeText === undefined) {
+                    schemaErrors.push(`[MISSING_CODE_FILE] ${file}: missing paired source file "${codeRel}".`);
+                } else {
+                    pairedCodeRaw = rawCodeText;
+                    const actualHash = computeCodeHash(rawCodeText);
+                    if (typeof data.codeHash !== 'string' || data.codeHash !== actualHash) {
+                        schemaErrors.push(
+                            `[CODE_HASH_MISMATCH] ${file}: paired file "${codeRel}" hash mismatch (expected ${String(data.codeHash ?? 'none')}, got ${actualHash}). Re-verify or run "slate sync-hashes".`,
+                        );
+                    }
+                    try {
+                        const hydrated = hydratePairedNode(parseNode(raw), rawCodeText, config.language);
+                        data = {
+                            ...data,
+                            code: hydrated.node.code,
+                            imports: hydrated.node.imports,
+                        };
+                    } catch {
+                        // Schema validation below will report malformed fields
+                    }
+                }
+            } catch (err) {
+                schemaErrors.push(`${file}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+        }
+
         parsedNodeRecords.set(nodeId, data);
-        rawByNodeId.set(nodeId, { file, raw, isDirty, contentHash: computeContentHash(raw) });
+        rawByNodeId.set(nodeId, { file, raw, isDirty, contentHash: computeContentHash(`${raw}\0${pairedCodeRaw}`) });
     }
 
     const signatureHashes = new Map<string, string>();

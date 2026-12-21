@@ -28,6 +28,46 @@ const FLOW_REGION_ID = /^[A-Za-z0-9_-]+$/;
 
 export class FlowFormatError extends Error {}
 
+const PYTHON_KEYWORDS = new Set([
+    'False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break',
+    'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'finally',
+    'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal',
+    'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield',
+]);
+
+/** True when a flow has >1 outputs and every output name is a valid Python NamedTuple field name. */
+export function canEmitFlowNamedTuple(flow: Pick<SlateFlow, 'outputs'>): boolean {
+    if (flow.outputs.length <= 1) return false;
+    const seen = new Set<string>();
+    for (const output of flow.outputs) {
+        if (
+            !output.name
+            || output.name.startsWith('_')
+            || PYTHON_KEYWORDS.has(output.name)
+            || !/^[A-Za-z][A-Za-z0-9_]*$/.test(output.name)
+            || seen.has(output.name)
+        ) {
+            return false;
+        }
+        seen.add(output.name);
+    }
+    return true;
+}
+
+/** Deterministic PascalCase NamedTuple class name for a multi-output flow, avoiding collisions. */
+export function flowResultClassName(flowName: string, reservedNames?: ReadonlySet<string>): string {
+    const pascal = flowName
+        .split(/[^A-Za-z0-9]+/)
+        .filter(Boolean)
+        .map(part => part.charAt(0).toUpperCase() + part.slice(1))
+        .join('');
+    const base = `${pascal || 'Flow'}Result`;
+    if (!reservedNames || !reservedNames.has(base)) return base;
+    let suffix = 2;
+    while (reservedNames.has(`${base}${suffix}`)) suffix += 1;
+    return `${base}${suffix}`;
+}
+
 /** Validate a relative flow ID (`main`, `pkg/run`) and reject path traversal or control chars. */
 export function assertSafeFlowId(rawId: string): string {
     if (typeof rawId !== 'string' || /[\0\r\n]/.test(rawId)) {

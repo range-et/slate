@@ -39,8 +39,12 @@ suite('Slate Extension Host', () => {
         const folder = vscode.Uri.joinPath(root, 'folder_project', 'slate');
         const clampUri = vscode.Uri.joinPath(folder, 'nodes', 'clamp.json');
         const normalizeUri = vscode.Uri.joinPath(folder, 'nodes', 'normalize.json');
+        const clampPyUri = vscode.Uri.joinPath(folder, 'nodes', 'clamp.py');
+        const normalizePyUri = vscode.Uri.joinPath(folder, 'nodes', 'normalize.py');
         const clampBefore = await vscode.workspace.fs.readFile(clampUri);
         const normalizeBefore = await vscode.workspace.fs.readFile(normalizeUri);
+        const clampPyBefore = await vscode.workspace.fs.readFile(clampPyUri).then(b => b, () => null);
+        const normalizePyBefore = await vscode.workspace.fs.readFile(normalizePyUri).then(b => b, () => null);
         try {
             const clamp = await vscode.workspace.openTextDocument(clampUri);
             const editor = await vscode.window.showTextDocument(clamp);
@@ -57,7 +61,8 @@ suite('Slate Extension Host', () => {
             await vscode.commands.executeCommand('slate.test.revealUnit', 'normalize');
             const active = vscode.window.activeTextEditor!;
             assert.equal(active?.document.uri.toString(), normalizeUri.toString());
-            assert.ok(active.document.lineAt(active.selection.active.line).text.includes('"code"'), 'reveal lands on the code');
+            const revealLine = active.document.lineAt(active.selection.active.line).text;
+            assert.ok(revealLine.includes('"code"') || revealLine.includes('"codeFile"'), 'reveal lands on the code');
 
             await vscode.commands.executeCommand('slate.test.postMessage', {
                 type: 'action', action: { kind: 'setAnnotationField', target: 'normalize', field: 'intent', text: 'Undoable intent' },
@@ -79,6 +84,8 @@ suite('Slate Extension Host', () => {
             await vscode.commands.executeCommand('workbench.action.closeAllEditors');
             await vscode.workspace.fs.writeFile(clampUri, clampBefore);
             await vscode.workspace.fs.writeFile(normalizeUri, normalizeBefore);
+            if (clampPyBefore) await vscode.workspace.fs.writeFile(clampPyUri, clampPyBefore);
+            if (normalizePyBefore) await vscode.workspace.fs.writeFile(normalizePyUri, normalizePyBefore);
         }
     });
 
@@ -90,12 +97,12 @@ suite('Slate Extension Host', () => {
         const clampUri = vscode.Uri.joinPath(folder, 'nodes', 'clamp.json');
         const read = async (uri: vscode.Uri) => new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
         const layoutBefore = await read(layoutUri);
-        const clampBefore = await read(clampUri);
         const post = (message: unknown) => vscode.commands.executeCommand('slate.test.postMessage', message);
 
         try {
             await vscode.commands.executeCommand('vscode.openWith', vscode.Uri.joinPath(folder, 'slate.json'), 'slate.editor');
             const initial = await waitForSnapshot(snapshot => snapshot.documents.length === 2);
+            const clampBefore = await read(clampUri);
             await post({ type: 'noteCreate', revision: initial.revision, x: 321, y: 123, attachedTo: 'clamp' });
             const created = await waitForSnapshot(snapshot => snapshot.notes?.length === 1);
             const note = created.notes![0];
@@ -217,16 +224,21 @@ suite('Slate Extension Host', () => {
             const current = await waitForSnapshot(snapshot => snapshot.documents.some(document =>
                 document.units[0]?.annotation?.intent === 'Scale a score to 0–100'));
             const hash = current.documents.find(document => document.path === 'slate/nodes/normalize.json')!.sourceHash;
+            const normalizePyUri = vscode.Uri.joinPath(folder, 'nodes', 'normalize.py');
+            const normalizePyBefore = await read(normalizePyUri);
+            const readCodeLines = async () => (await read(normalizePyUri)).replace(/\r\n?/g, '\n').trimEnd().split('\n');
+            const codeBefore = await readCodeLines();
             const body = 'def normalize(score: int, maximum: int) -> int:\n    return score * 100 // maximum\n';
             await post({ type: 'action', action: { kind: 'setNodeCode', target: 'normalize', code: body, baseHash: 'sha256:stale' } });
-            assert.deepEqual(JSON.parse(await read(normalizeUri)).code, JSON.parse(normalizeBefore).code);
+            assert.deepEqual(await readCodeLines(), codeBefore);
             await post({ type: 'action', action: { kind: 'setNodeCode', target: 'normalize', code: body.replace('def normalize', 'def renamed'), baseHash: hash } });
-            assert.deepEqual(JSON.parse(await read(normalizeUri)).code, JSON.parse(normalizeBefore).code);
+            assert.deepEqual(await readCodeLines(), codeBefore);
             await post({ type: 'action', action: { kind: 'setNodeCode', target: 'normalize', code: body, baseHash: hash } });
-            assert.deepEqual(JSON.parse(await read(normalizeUri)).code, [
+            assert.deepEqual(await readCodeLines(), [
                 'def normalize(score: int, maximum: int) -> int:',
                 '    return score * 100 // maximum',
             ]);
+            await vscode.workspace.fs.writeFile(normalizePyUri, new TextEncoder().encode(normalizePyBefore));
         } finally {
             await vscode.workspace.fs.writeFile(layoutUri, new TextEncoder().encode(layoutBefore));
             await vscode.workspace.fs.writeFile(normalizeUri, new TextEncoder().encode(normalizeBefore));

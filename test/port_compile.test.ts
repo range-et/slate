@@ -300,7 +300,7 @@ it('covers flow edge cases, root module folder collisions, invalid/star imports,
     expect(messages).toContain('flows/bad_flow: wire v.out → v.in:x has an unknown endpoint.');
     expect(messages).toContain('flows/bad_flow: s.in:b is positional-only after an unwired one.');
     expect(result.files.get('demo.py')).toContain('def caller_flow():\n    side_effect()\n    v_v = None\n    return v_v');
-    expect(result.files.get('demo.py')).toContain('def pair_flow() -> tuple[int, str]:\n    v_v1 = 1\n    v_v2 = "ok"\n    return (v_v1, v_v2)');
+    expect(result.files.get('demo.py')).toContain('class PairFlowResult(NamedTuple):\n    first: int\n    second: str\n\n\ndef pair_flow() -> PairFlowResult:\n    v_v1 = 1\n    v_v2 = "ok"\n    return PairFlowResult(first=v_v1, second=v_v2)');
 });
 
 it('ports and deterministically compiles class frames + owned methods without method-name collisions', () => {

@@ -10,6 +10,7 @@ import {
     type LanguageAdapter,
     type StubValidationResult,
 } from './language_types';
+import { hydratePairedNode } from './node_storage';
 import {
     assertSafeNodeId,
     CONFIG_PATH,
@@ -92,14 +93,28 @@ export function indexNode(
     text: string,
     defaultLanguage: string,
     version: number | null,
-    options?: { checkJpl60?: boolean },
+    options?: { checkJpl60?: boolean; pairedCodeText?: string },
 ): { document: HarnessDocument; node: SlateNode | null; code: string } {
     const nodeId = nodeIdForPath(relativePath) ?? relativePath;
     const base = { id: `node:${nodeId}`, path: relativePath, version, stale: false };
     const fallbackAdapter = getLanguageAdapter(DEFAULT_NODE_LANGUAGE);
     let node: SlateNode;
+    let handshakeDiagnostic: { code: string; message: string; range: typeof ZERO_RANGE } | null = null;
     try {
-        node = parseNode(text);
+        const parsedRaw = parseNode(text);
+        if (parsedRaw.codeFile) {
+            const hydrated = hydratePairedNode(parsedRaw, options?.pairedCodeText, defaultLanguage);
+            node = hydrated.node;
+            if (!hydrated.handshakeValid && hydrated.handshakeError) {
+                handshakeDiagnostic = {
+                    code: 'code-hash-mismatch',
+                    message: `${relativePath}: ${hydrated.handshakeError}`,
+                    range: ZERO_RANGE,
+                };
+            }
+        } else {
+            node = parsedRaw;
+        }
     } catch (error) {
         const parsed = fallbackAdapter.parseModule('', relativePath);
         return {
@@ -128,7 +143,7 @@ export function indexNode(
 
     const docPath = adapter.documentPathForNode(node, nodeId, relativePath);
     const parsed: ParseModuleResult = adapter.parseNode(node, relativePath, nodeId, code);
-    const diagnostics = [...parsed.diagnostics];
+    const diagnostics = [...parsed.diagnostics, ...(handshakeDiagnostic ? [handshakeDiagnostic] : [])];
 
     if (node.kind === 'prelude' || node.kind === 'epilogue') {
         return {

@@ -38,6 +38,7 @@ import {
     addRegion, assertSafeFlowId, connect, deleteFlowPort, disconnect, emptyFlow, extractFlow, flowIdForPath, flowSignature, groupIntoRegion, inputPorts, MAIN_FLOW, outputPorts, parseEndpoint, parseFlow, parseValueLiteral, pathForFlowId,
     regionPorts, removeInstances, removeNodeReferences, removeRegion, renameFlowPort, repairCallerWiresOnPortDelete, repairCallerWiresOnPortRename, repairRegionCallerPorts, repeatStatePortNames, serializeFlow, uniqueName, unitSignature, validateFlowValueForPython, type CallableSignature, type GroupRegionSpec, type Port,
 } from './flow';
+import { pairedCodeRelPath } from './node_storage';
 import { checkNodeCode, codeLines, codeText, CONFIG_PATH, LAYOUT_PATH, nodeFromSignature, nodeIdForPath, parseConfig, pathForNodeId, serializeNode, type SlateConfig, type SlateNode } from './slate_folder';
 import { SlateFolderHost } from './slate_folder_host';
 import { collectExpandedDependencies, runNodeVerification, runRevisionLoop, isVerificationStale, resolvePythonPath } from './verification_runner';
@@ -268,7 +269,7 @@ export class HarnessPanel implements vscode.Disposable {
         panel.onDidDispose(() => this.dispose(), null, this.disposables);
         panel.webview.onDidReceiveMessage(message => this.handleMessage(message), null, this.disposables);
 
-        for (const pattern of [folder.nodePattern(), folder.flowPattern()]) {
+        for (const pattern of [folder.nodeWatchPattern(), folder.flowPattern()]) {
             const watcher = vscode.workspace.createFileSystemWatcher(pattern);
             watcher.onDidCreate(() => { this.scheduleRefresh(); this.triggerLiveRerun('file created'); }, null, this.disposables);
             watcher.onDidChange(() => { this.scheduleRefresh(); this.triggerLiveRerun('file changed'); }, null, this.disposables);
@@ -3124,13 +3125,32 @@ export class HarnessPanel implements vscode.Disposable {
             this.postCommandResult(false, 'There is no accepted Slate proposal to undo.');
             return;
         }
-        const document = await vscode.workspace.openTextDocument(this.folder.uri(pathForNodeId(this.lastAcceptedUnitId)));
+        const nodeId = this.lastAcceptedUnitId;
+        const document = await vscode.workspace.openTextDocument(this.folder.uri(pathForNodeId(nodeId)));
         if (document.version !== this.lastAcceptedVersion) {
             this.postCommandResult(false, 'The node changed since the accepted edit. Use native Undo in its editor to review subsequent edits first.');
             return;
         }
-        await this.revealUnit(this.lastAcceptedUnitId, true);
+        let pairedCodeUri: vscode.Uri | null = null;
+        try {
+            const rawObj = JSON.parse(document.getText()) as { codeFile?: unknown };
+            if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
+                pairedCodeUri = this.folder.uri(pairedCodeRelPath(nodeId, rawObj.codeFile));
+            }
+        } catch {
+            // Ignore malformed JSON
+        }
+        await this.revealUnit(nodeId, true);
         await vscode.commands.executeCommand('undo');
+        if (pairedCodeUri) {
+            try {
+                const codeDoc = await vscode.workspace.openTextDocument(pairedCodeUri);
+                await vscode.window.showTextDocument(codeDoc, { preserveFocus: false });
+                await vscode.commands.executeCommand('undo');
+            } catch {
+                // Paired code file may not have an undo stack if unchanged
+            }
+        }
         this.lastAcceptedUnitId = undefined;
         this.lastAcceptedVersion = undefined;
         this.postCommandResult(true, 'UNDO: reverted the last accepted WorkspaceEdit');
