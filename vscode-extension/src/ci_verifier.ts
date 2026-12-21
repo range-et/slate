@@ -582,7 +582,7 @@ export function checkProjectDrift(projectDir: string, options?: { allowLibraryIn
 
     const rawResult = compileProjectForLanguage(nodes, config, flows, library);
     const formatted = formatCompiledFiles(rawResult.files, config.compile?.formatter, projectDir, {
-        isTrusted: options?.isTrusted ?? true,
+        isTrusted: options?.isTrusted ?? false,
     });
     const result = {
         files: formatted.files,

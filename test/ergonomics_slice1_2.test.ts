@@ -179,5 +179,19 @@ describe('Slice 2 — compile --check, ruff formatter, pytest conftest, verify -
         expect(out.startsWith('\uFEFF')).toBe(false);
         const report = JSON.parse(out);
         expect(report.valid).toBe(true);
+
+        // Untrusted slate verify --ci refuses to spawn compile.formatter="ruff" without --trust-workspace
+        fs.writeFileSync(
+            path.join(dir, 'slate', 'slate.json'),
+            serializeConfig({ slate: 3, name: 'demo', language: 'python', compile: { outDir: 'src', formatter: 'ruff' } }),
+            'utf8',
+        );
+        out = '';
+        const untrustedCode = runSlateVerifyCiCli(['--ci', '--json', '--workspace', dir], {
+            stdout: s => { out += s; },
+            stderr: s => { err += s; },
+        });
+        expect(untrustedCode).toBe(1);
+        expect(JSON.parse(out).errors.some((e: string) => e.includes('requires a trusted workspace'))).toBe(true);
     });
 });
