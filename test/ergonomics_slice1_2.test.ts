@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { checkProjectParity } from '../vscode-extension/src/ci_verifier';
 import { formatCompiledFiles } from '../vscode-extension/src/compile_formatter';
 import { buildPytestAutoCompileConftest, exportContractTests } from '../vscode-extension/src/contract_tests';
 import { runSlateVerifyCiCli } from '../vscode-extension/src/cli/slate_verify_ci';
@@ -221,5 +222,56 @@ describe('Slice 2 — compile --check, ruff formatter, pytest conftest, verify -
         const trusted = spawnSync(process.execPath, [scriptPath, '--json', '--trust-workspace', dir], { encoding: 'utf8' });
         const trustedJson = JSON.parse(trusted.stdout);
         expect(trustedJson.errors.some((e: string) => e.includes('requires a trusted workspace'))).toBe(false);
+    });
+
+    it('checkProjectParity accepts generated NamedTuple result class when callee imports or prelude conflict with base name', async () => {
+        const dir = makeTempProject();
+        // Add a helper node importing a binding named PairResult so the flow emits PairResult2
+        fs.writeFileSync(
+            path.join(dir, 'slate', 'nodes', 'math', 'scale.json'),
+            serializeNode({
+                name: 'scale',
+                intent: 'Double an integer',
+                contract: 'Returns x * 2',
+                context: [],
+                cases: [{ input: { x: 2 }, expected: 4 }],
+                examples: [],
+                locked: false,
+                imports: ['from math import sin as PairResult'],
+                uses: [],
+                code: ['def scale(x: int) -> int:', '    _ = PairResult', '    return x * 2'],
+                extra: {},
+            }),
+            'utf8',
+        );
+        fs.mkdirSync(path.join(dir, 'slate', 'flows', 'math'), { recursive: true });
+        fs.writeFileSync(
+            path.join(dir, 'slate', 'flows', 'math', 'pair.json'),
+            JSON.stringify({
+                slate: 3,
+                name: 'pair',
+                inputs: [{ name: 'n', annotation: 'int' }],
+                outputs: [{ name: 'once', annotation: 'int' }, { name: 'twice', annotation: 'int' }],
+                instances: [{ id: 's', node: 'math/scale' }],
+                wires: [
+                    { from: 'input:n', to: 'output:once' },
+                    { from: 'input:n', to: 's.in:x' },
+                    { from: 's.out', to: 'output:twice' },
+                ],
+            }, null, 2),
+            'utf8',
+        );
+        const server = new SlateMcpServer(dir, undefined, { isTrusted: true });
+        try {
+            const compiled = await server.toolCompile({});
+            expect(compiled.ok).toBe(true);
+        } finally {
+            server.close();
+        }
+        const compiledPy = fs.readFileSync(path.join(dir, 'src', 'math.py'), 'utf8');
+        expect(compiledPy).toContain('class PairResult2(NamedTuple):');
+        const parity = checkProjectParity(dir);
+        expect(parity.valid, JSON.stringify(parity.errors)).toBe(true);
+        expect(parity.documentedUnits).toContain('PairResult2');
     });
 });
