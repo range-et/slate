@@ -13,7 +13,9 @@ import {
     Position,
     ReactFlow,
     ReactFlowInstance,
+    useInternalNode,
     useNodesState,
+    ViewportPortal,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { basicSetup, EditorView } from 'codemirror';
@@ -140,6 +142,8 @@ function NodeAnnotationOverlay({
     composerOpen,
     threadExpanded,
     isActiveThread,
+    ownerSelected,
+    placement,
     overlayVisibility,
     onOpenComposer,
     onCloseComposer,
@@ -157,6 +161,9 @@ function NodeAnnotationOverlay({
     composerOpen: boolean;
     threadExpanded: boolean;
     isActiveThread: boolean;
+    ownerSelected: boolean;
+    /** The owner card's absolute flow-space box; the thread renders just below it. */
+    placement: { x: number; y: number; width: number; height: number };
     overlayVisibility: OverlayVisibility;
     onOpenComposer(): void;
     onCloseComposer(): void;
@@ -234,129 +241,136 @@ function NodeAnnotationOverlay({
                 </button>
             </div>
             {showBody && (
-                <div
-                    className={`slate-node__overlay slate-node__overlay--${badgeVariant} ${isActiveThread ? 'slate-node__overlay--active' : ''} nodrag nopan nowheel`}
-                    data-testid={`node-annotation-overlay-${nodeId}`}
-                    onMouseDown={e => { e.stopPropagation(); onActivateThread(); }}
-                    onClick={e => e.stopPropagation()}
-                    onDoubleClick={e => e.stopPropagation()}
-                    onKeyDown={e => {
-                        if (e.key === 'Escape' && composerOpen) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            onCloseComposer();
-                        }
-                    }}
-                >
-                    {annotations.map(note => {
-                        const status: NoteStatus = note.status ?? 'open';
-                        const isResolved = status === 'resolved';
-                        return (
-                            <div key={note.id} className={`slate-node__overlay-item ${isResolved ? 'is-resolved' : ''}`} data-testid={`overlay-note-${note.id}`}>
-                                <div className="slate-node__overlay-head">
-                                    <span className="slate-node__overlay-meta">
-                                        {note.tag && <span className="slate-node__overlay-tag">{note.tag}</span>}
-                                        <span className={`slate-node__overlay-status slate-node__overlay-status--${status}`}>
-                                            {status === 'open' ? 'OPEN' : status === 'addressed' ? 'REPLIED' : 'RESOLVED'}
+                // Threads render in React Flow's viewport portal layer, outside every `.react-flow__node`,
+                // so they stack against cards by their own tier (passive 50 < selected card 1000 < active
+                // thread 1100 < open editor 1200) without raising the owner card above its neighbours or
+                // a class frame above its own child methods.
+                <ViewportPortal>
+                    <div
+                        className={`slate-node__overlay slate-node__overlay--${badgeVariant} ${composerOpen ? 'slate-node__overlay--composing' : isActiveThread || ownerSelected ? 'slate-node__overlay--active' : ''} nodrag nopan nowheel`}
+                        data-testid={`node-annotation-overlay-${nodeId}`}
+                        style={{ transform: `translate(${placement.x - 1}px, ${placement.y + placement.height + 6}px)`, width: placement.width + 2 }}
+                        onMouseDown={e => { e.stopPropagation(); onActivateThread(); }}
+                        onClick={e => e.stopPropagation()}
+                        onDoubleClick={e => e.stopPropagation()}
+                        onKeyDown={e => {
+                            if (e.key === 'Escape' && composerOpen) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onCloseComposer();
+                            }
+                        }}
+                    >
+                        {annotations.map(note => {
+                            const status: NoteStatus = note.status ?? 'open';
+                            const isResolved = status === 'resolved';
+                            return (
+                                <div key={note.id} className={`slate-node__overlay-item ${isResolved ? 'is-resolved' : ''}`} data-testid={`overlay-note-${note.id}`}>
+                                    <div className="slate-node__overlay-head">
+                                        <span className="slate-node__overlay-meta">
+                                            {note.tag && <span className="slate-node__overlay-tag">{note.tag}</span>}
+                                            <span className={`slate-node__overlay-status slate-node__overlay-status--${status}`}>
+                                                {status === 'open' ? 'OPEN' : status === 'addressed' ? 'REPLIED' : 'RESOLVED'}
+                                            </span>
                                         </span>
-                                    </span>
-                                    <span className="slate-node__overlay-actions">
-                                        <button
-                                            type="button"
-                                            title="Reply"
-                                            aria-label="Reply to annotation"
-                                            onClick={() => { setReplyingId(cur => cur === note.id ? null : note.id); setReplyDraft(''); }}
-                                        >
-                                            ↩
-                                        </button>
-                                        <button
-                                            type="button"
-                                            title={isResolved ? 'Reopen annotation' : 'Mark resolved'}
-                                            aria-label={isResolved ? 'Reopen annotation' : 'Resolve annotation'}
-                                            onClick={() => onSetStatus(note.id, isResolved ? 'open' : 'resolved')}
-                                        >
-                                            {isResolved ? '↺' : '✓'}
-                                        </button>
-                                        <button
-                                            type="button"
-                                            title="Delete annotation"
-                                            aria-label="Delete annotation"
-                                            onClick={() => onDelete(note.id)}
-                                        >
-                                            ×
-                                        </button>
-                                    </span>
+                                        <span className="slate-node__overlay-actions">
+                                            <button
+                                                type="button"
+                                                title="Reply"
+                                                aria-label="Reply to annotation"
+                                                onClick={() => { setReplyingId(cur => cur === note.id ? null : note.id); setReplyDraft(''); }}
+                                            >
+                                                ↩
+                                            </button>
+                                            <button
+                                                type="button"
+                                                title={isResolved ? 'Reopen annotation' : 'Mark resolved'}
+                                                aria-label={isResolved ? 'Reopen annotation' : 'Resolve annotation'}
+                                                onClick={() => onSetStatus(note.id, isResolved ? 'open' : 'resolved')}
+                                            >
+                                                {isResolved ? '↺' : '✓'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                title="Delete annotation"
+                                                aria-label="Delete annotation"
+                                                onClick={() => onDelete(note.id)}
+                                            >
+                                                ×
+                                            </button>
+                                        </span>
+                                    </div>
+                                    <p className="slate-node__overlay-body">{note.body || note.title}</p>
+                                    {note.replies && note.replies.length > 0 && (
+                                        <div className="slate-node__overlay-replies">
+                                            {note.replies.map(reply => (
+                                                <div key={reply.id} className={`slate-node__overlay-reply slate-node__overlay-reply--${reply.author}`}>
+                                                    <strong>{reply.author === 'agent' ? 'Agent' : 'You'}</strong>
+                                                    {reply.body}
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                    {replyingId === note.id && (
+                                        <div className="slate-node__overlay-input-row">
+                                            <input
+                                                type="text"
+                                                className="slate-node__overlay-input"
+                                                aria-label="Reply to annotation"
+                                                placeholder="Reply to thread…"
+                                                autoFocus
+                                                value={replyDraft}
+                                                onChange={e => setReplyDraft(e.target.value)}
+                                                onKeyDown={e => {
+                                                    e.stopPropagation();
+                                                    if (e.key === 'Enter') { e.preventDefault(); submitReply(note.id); }
+                                                    if (e.key === 'Escape') { e.preventDefault(); setReplyingId(null); }
+                                                }}
+                                            />
+                                            <button type="button" className="slate-node__overlay-submit" onClick={() => submitReply(note.id)}>Send</button>
+                                        </div>
+                                    )}
                                 </div>
-                                <p className="slate-node__overlay-body">{note.body || note.title}</p>
-                                {note.replies && note.replies.length > 0 && (
-                                    <div className="slate-node__overlay-replies">
-                                        {note.replies.map(reply => (
-                                            <div key={reply.id} className={`slate-node__overlay-reply slate-node__overlay-reply--${reply.author}`}>
-                                                <strong>{reply.author === 'agent' ? 'Agent' : 'You'}</strong>
-                                                {reply.body}
-                                            </div>
-                                        ))}
-                                    </div>
-                                )}
-                                {replyingId === note.id && (
-                                    <div className="slate-node__overlay-input-row">
-                                        <input
-                                            type="text"
-                                            className="slate-node__overlay-input"
-                                            aria-label="Reply to annotation"
-                                            placeholder="Reply to thread…"
-                                            autoFocus
-                                            value={replyDraft}
-                                            onChange={e => setReplyDraft(e.target.value)}
-                                            onKeyDown={e => {
-                                                e.stopPropagation();
-                                                if (e.key === 'Enter') { e.preventDefault(); submitReply(note.id); }
-                                                if (e.key === 'Escape') { e.preventDefault(); setReplyingId(null); }
-                                            }}
-                                        />
-                                        <button type="button" className="slate-node__overlay-submit" onClick={() => submitReply(note.id)}>Send</button>
-                                    </div>
-                                )}
+                            );
+                        })}
+                        {composerOpen && (
+                            <div className="slate-node__overlay-composer" data-testid={`node-annotation-composer-${nodeId}`}>
+                                <div className="slate-node__overlay-tags" role="group" aria-label="Annotation tag">
+                                    {OVERLAY_TAGS.map(t => (
+                                        <button
+                                            key={t}
+                                            type="button"
+                                            className={`slate-node__overlay-tagchip ${tag === t ? 'is-active' : ''}`}
+                                            aria-pressed={tag === t}
+                                            onClick={() => setTag(cur => cur === t ? undefined : t)}
+                                        >
+                                            {t}
+                                        </button>
+                                    ))}
+                                </div>
+                                <div className="slate-node__overlay-input-row">
+                                    <input
+                                        type="text"
+                                        className="slate-node__overlay-input"
+                                        data-testid="node-annotation-input"
+                                        aria-label={`Overlay note for ${targetId}`}
+                                        placeholder="Leave a note for the agent… (Enter)"
+                                        autoFocus
+                                        value={draft}
+                                        onChange={e => setDraft(e.target.value)}
+                                        onKeyDown={e => {
+                                            e.stopPropagation();
+                                            if (e.key === 'Enter') { e.preventDefault(); submitNew(); }
+                                            if (e.key === 'Escape') { e.preventDefault(); setDraft(''); setTag(undefined); onCloseComposer(); }
+                                        }}
+                                    />
+                                    <button type="button" className="slate-node__overlay-submit" data-testid="node-annotation-submit" onClick={submitNew}>Pin</button>
+                                    <button type="button" className="slate-node__overlay-cancel" onClick={() => { setDraft(''); setTag(undefined); onCloseComposer(); }}>Esc</button>
+                                </div>
                             </div>
-                        );
-                    })}
-                    {composerOpen && (
-                        <div className="slate-node__overlay-composer" data-testid={`node-annotation-composer-${nodeId}`}>
-                            <div className="slate-node__overlay-tags" role="group" aria-label="Annotation tag">
-                                {OVERLAY_TAGS.map(t => (
-                                    <button
-                                        key={t}
-                                        type="button"
-                                        className={`slate-node__overlay-tagchip ${tag === t ? 'is-active' : ''}`}
-                                        aria-pressed={tag === t}
-                                        onClick={() => setTag(cur => cur === t ? undefined : t)}
-                                    >
-                                        {t}
-                                    </button>
-                                ))}
-                            </div>
-                            <div className="slate-node__overlay-input-row">
-                                <input
-                                    type="text"
-                                    className="slate-node__overlay-input"
-                                    data-testid="node-annotation-input"
-                                    aria-label={`Overlay note for ${targetId}`}
-                                    placeholder="Leave a note for the agent… (Enter)"
-                                    autoFocus
-                                    value={draft}
-                                    onChange={e => setDraft(e.target.value)}
-                                    onKeyDown={e => {
-                                        e.stopPropagation();
-                                        if (e.key === 'Enter') { e.preventDefault(); submitNew(); }
-                                        if (e.key === 'Escape') { e.preventDefault(); setDraft(''); setTag(undefined); onCloseComposer(); }
-                                    }}
-                                />
-                                <button type="button" className="slate-node__overlay-submit" data-testid="node-annotation-submit" onClick={submitNew}>Pin</button>
-                                <button type="button" className="slate-node__overlay-cancel" onClick={() => { setDraft(''); setTag(undefined); onCloseComposer(); }}>Esc</button>
-                            </div>
-                        </div>
-                    )}
-                </div>
+                        )}
+                    </div>
+                </ViewportPortal>
             )}
         </>
     );
@@ -561,7 +575,7 @@ function verificationTooltip(v: NodeVerificationResult): string {
     }
 }
 
-function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
+function SlateNode({ id, data, selected, positionAbsoluteX, positionAbsoluteY }: NodeProps<Node<SlateNodeData>>) {
     const flowScope = React.useContext(ScopeContext);
     const overlayCtx = React.useContext(OverlayContext);
     const colorStyle = { '--slate-group': data.groupColor } as React.CSSProperties;
@@ -572,6 +586,9 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
     const activity = overlayCtx?.activeActivity;
     const isAgentActive = isNodeActiveForActivity(id, data, flowScope, targetId, activity);
     const annotations = data.annotations ?? [];
+    // Before React Flow measures the card (first paint) its size is unknown; the thread then lands at its corner.
+    const measured = useInternalNode(id)?.measured;
+    const placement = { x: positionAbsoluteX, y: positionAbsoluteY, width: measured?.width ?? 0, height: measured?.height ?? 0 };
     return (
         <div
             className={`slate-node slate-node--${data.kind} ${data.container ? 'slate-node--container' : ''} ${selected ? 'is-selected' : ''} ${data.invalid || data.broken ? 'is-invalid' : ''} ${data.stale ? 'is-stale' : ''} ${data.highlighted ? 'is-highlighted' : ''} ${isAgentActive ? 'slate-node--agent-active' : ''}`}
@@ -729,6 +746,8 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
                         ? !overlayCtx.collapsedNodeIds.has(id)
                         : overlayCtx.openThreadNodeId === id}
                     isActiveThread={overlayCtx.openThreadNodeId === id}
+                    ownerSelected={selected}
+                    placement={placement}
                     overlayVisibility={overlayCtx.overlayVisibility}
                     onOpenComposer={() => overlayCtx.openComposer(id)}
                     onCloseComposer={() => overlayCtx.closeComposer()}

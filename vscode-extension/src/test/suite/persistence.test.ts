@@ -2847,6 +2847,58 @@ suite('Slate native persistence and proposal QA', () => {
             assert.equal(updatedNote?.tag, undefined);
             assert.equal(updatedNote?.attachedTo, unitNote.attachedTo);
 
+            // noteUpdate attachment changes: omitted keeps, a different valid target re-attaches,
+            // and null, unknown, or non-string targets detach. Each write stamps updatedAt on overlays.
+            const attachedAfter = async (attachedTo: unknown, omit = false) => {
+                await post({
+                    type: 'noteUpdate',
+                    noteId: unitNote.id,
+                    title: 'Attachment title',
+                    body: 'Attachment body',
+                    ...(omit ? {} : { attachedTo }),
+                });
+                const result = await messages();
+                assert.ok(result.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(result));
+                assert.ok(!result.some(m => m.type === 'selectUnit'), 'overlay edits never move the canvas selection');
+                const note = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id);
+                assert.ok(typeof note?.updatedAt === 'string');
+                return note?.attachedTo;
+            };
+            assert.equal(await attachedAfter(undefined, true), 'normalize');
+            assert.equal(await attachedAfter('flow:pipe'), 'flow:pipe');
+            assert.equal(await attachedAfter(undefined, true), 'flow:pipe');
+            assert.equal(await attachedAfter('nonexistent_target'), null);
+            assert.equal(await attachedAfter('normalize'), 'normalize');
+            assert.equal(await attachedAfter(123), null);
+            assert.equal(await attachedAfter('normalize'), 'normalize');
+            assert.equal(await attachedAfter(null), null);
+
+            // A second reply appends to the existing thread instead of replacing it.
+            await post({ type: 'noteReply', noteId: unitNote.id, body: 'Second human reply' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            assert.deepEqual(
+                (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id)?.replies?.map((r: any) => r.body),
+                ['Also guard negative scores', 'Second human reply'],
+            );
+
+            // Updating a plain board note (no overlay mode, no updatedAt) re-attaches it, keeps it free of
+            // overlay timestamps, and selects it on the canvas.
+            await post({ type: 'noteCreate', x: 40, y: 50, title: 'Board note', body: 'Plain board note' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            const boardNote = (await read('slate', 'layout.json')).notes.find((n: any) => n.title === 'Board note');
+            assert.ok(boardNote && boardNote.mode === undefined && boardNote.updatedAt === undefined, JSON.stringify(boardNote));
+            createdIds.push(boardNote.id);
+            await post({ type: 'noteUpdate', noteId: boardNote.id, title: 'Board note v2', body: 'Edited', attachedTo: 'normalize' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            assert.ok(out.some(m => m.type === 'selectUnit' && m.unitId === boardNote.id), JSON.stringify(out.map(m => [m.type, m.unitId])));
+            const editedBoard = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === boardNote.id);
+            assert.equal(editedBoard?.title, 'Board note v2');
+            assert.equal(editedBoard?.attachedTo, 'normalize');
+            assert.equal(editedBoard?.updatedAt, undefined);
+
             // 4. noteDelete cleans up all created overlay notes cleanly.
             for (const noteId of createdIds) {
                 await post({ type: 'noteDelete', noteId });

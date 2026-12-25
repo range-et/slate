@@ -1421,9 +1421,13 @@ test('overlay stacking stays clickable above lower cards and Fit View keeps bott
     await expect(normOverlay).toContainText('Agent');
     await expect(normOverlay).toContainText('Added divide-by-zero guard');
 
-    // 1. In `expanded` mode with clamp unselected, clamp sits at z-index 50 above plain unselected cards.
+    // 1. In `expanded` mode with clamp unselected, clamp's thread sits at z-index 50 in the viewport portal layer,
+    // above plain unselected cards, while the clamp card itself is never raised.
     await expect(clampNode).not.toHaveClass(/selected/);
-    expect(await clampNode.evaluate(el => getComputedStyle(el).zIndex)).toBe('50');
+    const clampThread = page.getByTestId('node-annotation-overlay-clamp');
+    expect(await clampThread.evaluate(el => el.parentElement?.className)).toBe('react-flow__viewport-portal');
+    expect(await clampThread.evaluate(el => getComputedStyle(el).zIndex)).toBe('50');
+    expect(await clampNode.evaluate(el => getComputedStyle(el).zIndex)).toBe('0');
 
     // 2. Switch to `badges` mode and select the lower card directly beneath clamp's overlay (giving lowerNode z-index: 1000).
     await page.keyboard.press('o');
@@ -1438,7 +1442,8 @@ test('overlay stacking stays clickable above lower cards and Fit View keeps bott
     const clampOverlay = page.getByTestId('node-annotation-overlay-clamp');
     await expect(clampOverlay).toBeVisible();
     await expect(clampNode).not.toHaveClass(/selected/);
-    expect(await clampNode.evaluate(el => getComputedStyle(el).zIndex)).toBe('1100');
+    expect(await clampOverlay.evaluate(el => getComputedStyle(el).zIndex)).toBe('1100');
+    expect(await clampNode.evaluate(el => getComputedStyle(el).zIndex)).toBe('0');
     await clampOverlay.getByRole('button', { name: 'Resolve annotation' }).click();
     await expect(clampOverlay).toContainText('RESOLVED');
 
@@ -1480,4 +1485,224 @@ test('overlay stacking stays clickable above lower cards and Fit View keeps bott
         window.postMessage({ type: 'focus', duration: 0 }, '*');
     });
     await expect(bottomOverlay).toBeVisible();
+});
+
+test('portal-layer threads: editors beat selected cards and active threads, class frames keep children clickable, stale threads clear, and Fit View honors reduced motion', async ({ page }) => {
+    const portalSnapshot = {
+        ...demoSnapshot,
+        // Grader's frame ends near y 208, so a selected clamp at y 200 sits exactly where Grader's note editor opens.
+        // placeholder-letter's thread (below y ~204) overlaps normalize_score's editor (below y ~212) except on its right edge.
+        layout: {
+            'scoring/Grader': { x: 100, y: 40 },
+            clamp: { x: 100, y: 200 },
+            'scoring/normalize_score': { x: 420, y: 40 },
+            'placeholder-letter': { x: 560, y: 110 },
+            'scoring/_prelude': { x: 900, y: 500 },
+        },
+        flows: [],
+        notes: [{
+            id: 'ov-grader-1',
+            title: 'Grader note',
+            body: 'Keep grade pure',
+            attachedTo: 'scoring/Grader',
+            mode: 'overlay' as const,
+            author: 'human' as const,
+            status: 'open' as const,
+            createdAt: '2026-12-25T00:00:00.000Z',
+            updatedAt: '2026-12-25T00:00:00.000Z',
+        }, {
+            id: 'ov-grade-1',
+            title: 'Method note',
+            body: 'Method thread',
+            attachedTo: 'scoring/Grader.grade',
+            mode: 'overlay' as const,
+            author: 'human' as const,
+            status: 'open' as const,
+            createdAt: '2026-12-25T00:00:00.000Z',
+            updatedAt: '2026-12-25T00:00:00.000Z',
+        }, {
+            id: 'ov-letter-1',
+            title: 'Letter note',
+            body: 'Pick the letter cutoffs from CUTOFFS',
+            attachedTo: 'placeholder:placeholder-letter',
+            mode: 'overlay' as const,
+            author: 'human' as const,
+            status: 'open' as const,
+            createdAt: '2026-12-25T00:00:00.000Z',
+            updatedAt: '2026-12-25T00:00:00.000Z',
+        }],
+    };
+    await page.addInitScript((initialSnapshot) => {
+        const messages: unknown[] = [];
+        (window as unknown as { __messages: unknown[] }).__messages = messages;
+        window.acquireVsCodeApi = () => ({
+            postMessage(message: unknown) {
+                messages.push(message);
+                if ((message as { type?: string }).type === 'ready') {
+                    window.setTimeout(() => window.postMessage({ type: 'snapshot', snapshot: initialSnapshot }, '*'), 0);
+                }
+            },
+            getState: () => undefined,
+            setState: () => undefined,
+        }) as unknown as ReturnType<typeof window.acquireVsCodeApi>;
+    }, portalSnapshot);
+    await page.goto('/harness.html?demo');
+
+    const node = (id: string) => page.locator(`.react-flow__node[data-id="${id}"]`);
+    const zOf = (locator: ReturnType<typeof page.locator>) => locator.evaluate(el => getComputedStyle(el).zIndex);
+    /** True when the topmost element at the locator's centre belongs to `container` (nothing covers it). */
+    const unobstructed = (locator: ReturnType<typeof page.locator>, container: string) => locator.evaluate((el, testId) => {
+        const r = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return Boolean(hit?.closest(`[data-testid="${testId}"]`));
+    }, container);
+    const openNoteEditor = async (id: string) => {
+        await node(id).locator('.slate-node__kind').first().hover();
+        await page.getByTestId(`node-annotate-btn-${id}`).click();
+    };
+    /** Select a card by clicking its lower edge (its title may sit under another card's passive thread). */
+    const selectCard = async (id: string) => {
+        const box = await node(id).boundingBox();
+        await page.mouse.click(box!.x + 12, box!.y + box!.height - 6);
+        await expect(node(id)).toHaveClass(/selected/);
+    };
+    await expect(node('scoring/Grader')).toBeVisible();
+    await expect(node('clamp')).toBeVisible();
+
+    // 0. Threads sit 6px under their own card at the card's width, including a method nested in a class frame
+    // (its absolute position includes the frame's offset), and follow the card while it is dragged.
+    const expectUnder = async (id: string) => {
+        const card = (await node(id).boundingBox())!;
+        const thread = (await page.getByTestId(`node-annotation-overlay-${id}`).boundingBox())!;
+        expect(Math.abs(thread.x - (card.x - 1))).toBeLessThan(2);
+        expect(Math.abs(thread.width - (card.width + 2))).toBeLessThan(2);
+        expect(thread.y - (card.y + card.height)).toBeGreaterThan(3);
+        expect(thread.y - (card.y + card.height)).toBeLessThan(8);
+    };
+    // Let the initial overlay-aware fit animation settle before comparing boxes.
+    const viewportTransform = () => page.locator('.react-flow__viewport').evaluate(el => (el as HTMLElement).style.transform);
+    await expect.poll(async () => { const t = await viewportTransform(); await page.waitForTimeout(120); return t === await viewportTransform(); }).toBe(true);
+    await expectUnder('scoring/Grader.grade');
+    await expectUnder('placeholder-letter');
+    const letterCard = (await node('placeholder-letter').boundingBox())!;
+    await page.mouse.move(letterCard.x + letterCard.width / 2, letterCard.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(letterCard.x + letterCard.width / 2 + 90, letterCard.y + 70, { steps: 8 });
+    await expectUnder('placeholder-letter'); // mid-drag
+    await page.mouse.move(letterCard.x + letterCard.width / 2, letterCard.y + 10, { steps: 8 });
+    await page.mouse.up();
+    await expectUnder('placeholder-letter');
+
+    // 1. Class frame editor above a selected card (Greptile: "Cards cover class note editors").
+    await selectCard('clamp');
+    expect(await zOf(node('clamp'))).toBe('1000');
+    await openNoteEditor('scoring/Grader');
+    const graderOverlay = page.getByTestId('node-annotation-overlay-scoring/Grader');
+    const graderInput = graderOverlay.getByTestId('node-annotation-input');
+    await expect(graderInput).toBeFocused();
+    await expect(node('clamp')).toHaveClass(/selected/);
+    const graderBox = await graderOverlay.boundingBox();
+    const clampBox = await node('clamp').boundingBox();
+    expect(graderBox && clampBox && graderBox.y < clampBox.y + clampBox.height && graderBox.y + graderBox.height > clampBox.y).toBe(true);
+    expect(await zOf(graderOverlay)).toBe('1200');
+    expect(await zOf(node('scoring/Grader'))).toBe('0');
+    expect(await unobstructed(graderInput, 'node-annotation-overlay-scoring/Grader')).toBe(true);
+    expect(await unobstructed(graderOverlay.getByTestId('node-annotation-submit'), 'node-annotation-overlay-scoring/Grader')).toBe(true);
+    // While the frame's editor is open, the frame is not raised over its own child method.
+    expect(await node('scoring/Grader.grade').locator('strong.slate-node__title').evaluate(el => {
+        const r = el.getBoundingClientRect();
+        return Boolean(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('.react-flow__node[data-id="scoring/Grader.grade"]'));
+    })).toBe(true);
+    await page.screenshot({ path: '.amp/in/artifacts/portal-class-frame-editor.png' });
+    await graderInput.click();
+    await graderInput.fill('Split grade into cutoff lookup');
+    await graderOverlay.getByTestId('node-annotation-submit').click();
+    expect(await page.evaluate(() => (window as unknown as { __messages: { type: string; attachedTo?: string; body?: string }[] }).__messages
+        .filter(m => m.type === 'noteCreate').map(m => [m.attachedTo, m.body]))).toEqual([['scoring/Grader', 'Split grade into cutoff lookup']]);
+    await expect(graderOverlay.getByTestId('node-annotation-composer-scoring/Grader')).toHaveCount(0);
+    expect(await zOf(graderOverlay)).toBe('50');
+
+    // 1b. A class frame's thread opened from its badge also rises above the selected card.
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
+    await expect(graderOverlay).toHaveCount(0);
+    await page.getByTestId('node-annotation-badge-scoring/Grader').click();
+    await expect(node('clamp')).toHaveClass(/selected/);
+    expect(await zOf(graderOverlay)).toBe('1100');
+    const graderBody = graderOverlay.getByText('Keep grade pure');
+    const bodyBox = await graderBody.boundingBox();
+    const clampNow = await node('clamp').boundingBox();
+    expect(bodyBox && clampNow && bodyBox.x + bodyBox.width / 2 < clampNow.x + clampNow.width && bodyBox.y > clampNow.y).toBe(true);
+    expect(await unobstructed(graderBody, 'node-annotation-overlay-scoring/Grader')).toBe(true);
+    const resolveGrader = graderOverlay.getByRole('button', { name: 'Resolve annotation' });
+    await resolveGrader.click();
+    expect(await page.evaluate(() => (window as unknown as { __messages: { type: string; noteId?: string; status?: string }[] }).__messages
+        .filter(m => m.type === 'noteStatus').map(m => [m.noteId, m.status]))).toEqual([['ov-grader-1', 'resolved']]);
+    await page.keyboard.press('o');
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');
+    // The frame itself was never raised, so its child method stays clickable.
+    await node('scoring/Grader.grade').locator('strong.slate-node__title').click();
+    await expect(node('scoring/Grader.grade')).toHaveClass(/selected/);
+
+    // 2. Open editor above another card's clicked thread (Greptile: "Active threads cover note editors").
+    await openNoteEditor('scoring/normalize_score');
+    const normOverlay = page.getByTestId('node-annotation-overlay-scoring/normalize_score');
+    const normInput = normOverlay.getByTestId('node-annotation-input');
+    const letterOverlay = page.getByTestId('node-annotation-overlay-placeholder-letter');
+    await expect(normInput).toBeVisible();
+    await expect(letterOverlay).toBeVisible();
+    const letterBox = await letterOverlay.boundingBox();
+    const normBox = await normOverlay.boundingBox();
+    expect(letterBox && normBox && letterBox.x + letterBox.width > normBox.x + normBox.width).toBe(true);
+    // Click the exposed right edge of the letter thread: it activates without closing the editor.
+    await page.mouse.click(letterBox!.x + letterBox!.width - 8, letterBox!.y + letterBox!.height / 2);
+    await expect(letterOverlay).toHaveClass(/slate-node__overlay--active/);
+    expect(await zOf(letterOverlay)).toBe('1100');
+    expect(await zOf(normOverlay)).toBe('1200');
+    expect(await unobstructed(normInput, 'node-annotation-overlay-scoring/normalize_score')).toBe(true);
+    await page.screenshot({ path: '.amp/in/artifacts/portal-editor-over-active-thread.png' });
+    await normInput.click();
+    await normInput.press('Escape');
+    await expect(normOverlay).toHaveCount(0);
+    await expect(letterOverlay).not.toHaveClass(/slate-node__overlay--active/);
+
+    // 3. Old threads never stay raised above a newly selected card (Greptile: "Old threads block selected cards").
+    await node('placeholder-letter').locator('.slate-node__kind').first().click();
+    await expect(node('placeholder-letter')).toHaveClass(/selected/);
+    expect(await zOf(letterOverlay)).toBe('1100'); // the selected card's own thread
+    await page.keyboard.press('c');
+    await expect(letterOverlay.getByTestId('node-annotation-input')).toBeFocused();
+    expect(await zOf(letterOverlay)).toBe('1200');
+    await letterOverlay.getByTestId('node-annotation-input').press('Escape');
+    await selectCard('clamp');
+    await expect(letterOverlay).not.toHaveClass(/slate-node__overlay--active/);
+    expect(await zOf(letterOverlay)).toBe('50');
+    // A thread activated by clicking also drops back when the selection changes.
+    await letterOverlay.click({ position: { x: 20, y: 12 } });
+    expect(await zOf(letterOverlay)).toBe('1100');
+    await node('scoring/normalize_score').locator('strong.slate-node__title').click();
+    expect(await zOf(letterOverlay)).toBe('50');
+
+    // 4. Animated fits (palette "Fit view", duration 300) animate normally but jump instantly under reduced motion.
+    const fitFromPalette = async () => {
+        await page.mouse.move(640, 500);
+        await page.mouse.wheel(0, 300);
+        await page.keyboard.press('Control+k');
+        await page.getByRole('listbox', { name: 'Commands' }).waitFor();
+        await page.keyboard.type('Fit view');
+        const before = await viewportTransform();
+        await page.keyboard.press('Enter');
+        await page.waitForTimeout(60);
+        const early = await viewportTransform();
+        await page.waitForTimeout(600);
+        return { before, early, settled: await viewportTransform() };
+    };
+    const animated = await fitFromPalette();
+    expect(animated.settled).not.toBe(animated.before);
+    expect(animated.early).not.toBe(animated.settled);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const instant = await fitFromPalette();
+    expect(instant.settled).not.toBe(instant.before);
+    expect(instant.early).toBe(instant.settled);
 });

@@ -19,6 +19,7 @@ import {
     isNodeActiveForActivity,
     isOpenHumanNote,
     OVERLAY_MAX_EXTENT_Y,
+    prefersReducedMotion,
     resolveFocusTarget,
     ROOT_SCOPE,
     visibleOverlayNodeIds,
@@ -2617,6 +2618,47 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(fitBounds).toHaveBeenCalledTimes(1);
             expect(fitBounds).toHaveBeenCalledWith(boundsWithBottom, { padding: 0.2, duration: 300 });
             expect(fitView).toHaveBeenCalledTimes(1);
+        });
+
+        it('prefersReducedMotion reads the media query and fitCanvasWithOverlays zeroes animated fits under it', () => {
+            const state = { overlayVisibility: 'hidden' as const, composerNodeId: null, openThreadNodeId: null, collapsedNodeIds: new Set<string>() };
+            const nodes = [{ id: 'a', position: { x: 0, y: 0 }, measured: { width: 100, height: 50 } }];
+            const queries: string[] = [];
+            const stubMotion = (reduce: boolean) => vi.stubGlobal('matchMedia', (query: string) => {
+                queries.push(query);
+                return { matches: reduce };
+            });
+            try {
+                // No matchMedia (Node, old webviews) -> motion allowed, durations untouched.
+                vi.stubGlobal('matchMedia', undefined);
+                expect(prefersReducedMotion()).toBe(false);
+                stubMotion(false);
+                expect(prefersReducedMotion()).toBe(false);
+                stubMotion(true);
+                expect(prefersReducedMotion()).toBe(true);
+                expect(queries).toEqual(['(prefers-reduced-motion: reduce)', '(prefers-reduced-motion: reduce)']);
+
+                const fitView = vi.fn();
+                const fitBounds = vi.fn();
+                const instance = { getNodes: () => nodes, fitBounds, fitView };
+                // Reduced motion: a 300ms fit becomes instant; other options are preserved.
+                fitCanvasWithOverlays(instance, state, { padding: 0.2, duration: 300 });
+                expect(fitView).toHaveBeenLastCalledWith({ padding: 0.2, duration: 0 });
+                // An instant fit never consults the media query.
+                queries.length = 0;
+                fitCanvasWithOverlays(instance, state, { padding: 0.15 });
+                expect(fitView).toHaveBeenLastCalledWith({ padding: 0.15 });
+                fitCanvasWithOverlays(instance, state, { padding: 0.15, duration: 0 });
+                expect(fitView).toHaveBeenLastCalledWith({ padding: 0.15, duration: 0 });
+                expect(queries).toEqual([]);
+                // Motion allowed: the animation duration is kept.
+                stubMotion(false);
+                fitCanvasWithOverlays(instance, state, { padding: 0.2, duration: 300 });
+                expect(fitView).toHaveBeenLastCalledWith({ padding: 0.2, duration: 300 });
+                expect(fitBounds).not.toHaveBeenCalled();
+            } finally {
+                vi.unstubAllGlobals();
+            }
         });
     });
 });

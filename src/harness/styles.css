@@ -1894,10 +1894,11 @@ button, input, textarea, select { font: inherit; }
 
 .slate-node__overlay {
     position: absolute;
-    top: calc(100% + 6px);
-    left: -1px;
-    right: -1px;
-    z-index: 20;
+    top: 0;
+    left: 0;
+    z-index: 50;
+    pointer-events: auto;
+    user-select: text;
     padding: 7px 8px;
     max-height: 200px;
     overflow-y: auto;
@@ -1909,22 +1910,16 @@ button, input, textarea, select { font: inherit; }
     flex-direction: column;
     gap: 6px;
 }
-/* Tier 1 (50): Unselected non-container cards with a visible floating overlay paint above plain sibling
-   cards (z-index: 0/1) without lowering React Flow's selected-node stacking (z-index: 1000) or covering
-   container children. :where(...) keeps specificity at (0,1,0) so Tier 3/4 rules always win. */
-.react-flow__node:where(:not(.selected):not(:has(.slate-node--container)):has(.slate-node__overlay)) {
-    z-index: 50 !important;
+/* Threads live in React Flow's viewport portal layer, so their z-index competes directly with card
+   wrappers: passive threads (50) sit above plain cards (0, child methods 1), a selected card (1000)
+   covers passive threads, the selected card's own / clicked / focused thread (1100) sits above any
+   selected card, and an open note editor (1200) sits above everything. */
+.slate-node__overlay--active,
+.slate-node__overlay:focus-within {
+    z-index: 1100;
 }
-/* Tier 3 (1100): Explicitly opened/clicked or focused thread on non-container cards paints above
-   selected cards (z-index: 1000) while leaving container children clickable. */
-.react-flow__node:where(:not(:has(.slate-node--container)):has(.slate-node__overlay--active)),
-.react-flow__node:where(:not(:has(.slate-node--container)):has(.slate-node__overlay:focus-within)) {
-    z-index: 1100 !important;
-}
-/* Tier 4 (1200): An open inline note editor paints above selected cards (1000) and active threads (1100)
-   for every node kind, including class frames, until submitted or closed. */
-.react-flow__node:has(.slate-node__overlay-composer) {
-    z-index: 1200 !important;
+.slate-node__overlay.slate-node__overlay--composing {
+    z-index: 1200;
 }
 .slate-node__overlay--addressed {
     border-color: var(--strata-info);
