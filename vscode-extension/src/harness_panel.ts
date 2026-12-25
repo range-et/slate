@@ -2844,15 +2844,14 @@ export class HarnessPanel implements vscode.Disposable {
         if (id.startsWith('flow:')) {
             const rest = id.slice('flow:'.length);
             if (flows.some(f => f.id === rest)) return true;
-            const sep = rest.indexOf(':');
-            if (sep > 0 && sep < rest.length - 1) {
-                const flowId = rest.slice(0, sep);
-                const itemId = rest.slice(sep + 1);
-                const entry = flows.find(f => f.id === flowId);
-                if (entry?.flow) {
-                    if (entry.flow.instances.some(inst => inst.id === itemId)) return true;
-                    if (entry.flow.regions?.some(region => region.id === itemId)) return true;
-                }
+            for (const entry of flows) {
+                if (!entry.flow) continue;
+                const prefix = `${entry.id}:`;
+                if (!rest.startsWith(prefix)) continue;
+                const itemId = rest.slice(prefix.length);
+                if (!itemId) continue;
+                if (entry.flow.instances.some(inst => inst.id === itemId)) return true;
+                if (entry.flow.regions?.some(region => region.id === itemId)) return true;
             }
         }
         if (flows.some(f => f.id === id)) return true;
@@ -2864,10 +2863,10 @@ export class HarnessPanel implements vscode.Disposable {
         if (libraryDocs.some(doc => doc.units.some(unit => unit.id === id || (id.startsWith('lib:') && `lib:${doc.path}:${unit.name}` === id)))) {
             return true;
         }
-        for (const entry of flows) {
-            if (!entry.flow) continue;
-            if (entry.flow.instances.some(inst => inst.id === id || (entry.id === MAIN_FLOW && inst.node === id))) return true;
-            if (entry.flow.regions?.some(region => region.id === id)) return true;
+        const mainEntry = flows.find(entry => entry.id === MAIN_FLOW);
+        if (mainEntry?.flow) {
+            if (mainEntry.flow.instances.some(inst => inst.id === id || inst.node === id)) return true;
+            if (mainEntry.flow.regions?.some(region => region.id === id)) return true;
         }
         const docs = this.snapshot?.documents ?? [];
         if (docs.some(doc => doc.path === id || doc.id === id || nodeIdForPath(doc.path) === id)) return true;

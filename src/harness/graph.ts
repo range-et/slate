@@ -1009,6 +1009,39 @@ export function buildGraph(
     return { nodes, edges, ...(options?.contextFilter && options.contextFilter !== 'all' ? { totalContextEdges } : {}) };
 }
 
+function rootOwnedIds(snapshot: HarnessSnapshot): Set<string> {
+    const owned = new Set<string>();
+    for (const doc of snapshot.documents) {
+        const docNodeId = nodeIdOf(doc.path);
+        if (docNodeId) owned.add(docNodeId);
+        for (const unit of doc.units) owned.add(unit.id);
+    }
+    for (const entry of snapshot.flows ?? []) {
+        owned.add(entry.id);
+        owned.add(`flow:${entry.id}`);
+        if (entry.id === MAIN_FLOW && entry.flow) {
+            for (const inst of entry.flow.instances) owned.add(inst.id);
+            for (const region of entry.flow.regions ?? []) owned.add(region.id);
+        }
+    }
+    for (const ph of snapshot.placeholders ?? []) owned.add(ph.id);
+    for (const ref of snapshot.refs ?? []) owned.add(ref.id);
+    return owned;
+}
+
+function uniqueSubflowLocalIdOwner(snapshot: HarnessSnapshot, localId: string): string | null {
+    let ownerFlow: string | null = null;
+    for (const entry of snapshot.flows ?? []) {
+        if (entry.id === MAIN_FLOW || !entry.flow) continue;
+        const hasItem = entry.flow.instances.some(inst => inst.id === localId)
+            || (entry.flow.regions?.some(region => region.id === localId) ?? false);
+        if (!hasItem) continue;
+        if (ownerFlow !== null && ownerFlow !== entry.id) return null; // ambiguous across multiple subflows
+        ownerFlow = entry.id;
+    }
+    return ownerFlow;
+}
+
 function attachOverlayAnnotations(
     snapshot: HarnessSnapshot,
     nodes: Node<SlateNodeData>[],
@@ -1017,14 +1050,31 @@ function attachOverlayAnnotations(
     const attachedIds = new Set<string>();
     const overlays = (snapshot.notes ?? []).filter(note => note.mode === 'overlay' && Boolean(note.attachedTo));
     if (overlays.length === 0) return attachedIds;
+    const rootOwned = flowScope ? rootOwnedIds(snapshot) : null;
     for (const node of nodes) {
         if (node.data.kind === 'note' || node.data.kind === 'folder' || node.data.kind === 'group') continue;
         const scopedId = flowScope ? `flow:${flowScope}:${node.id}` : node.id;
         const matchKeys = new Set<string>();
+        const canMatchUnscopedSubflowId = Boolean(
+            flowScope
+            && rootOwned
+            && !rootOwned.has(node.id)
+            && uniqueSubflowLocalIdOwner(snapshot, node.id) === flowScope,
+        );
         if (node.data.kind === 'region' || node.data.kind === 'value' || node.data.kind === 'viewer') {
             matchKeys.add(scopedId);
+            if (!flowScope) {
+                matchKeys.add(`flow:${MAIN_FLOW}:${node.id}`);
+            } else if (canMatchUnscopedSubflowId) {
+                matchKeys.add(node.id);
+            }
         } else if (node.data.kind === 'ref' || node.data.kind === 'instance') {
             matchKeys.add(scopedId);
+            if (!flowScope) {
+                matchKeys.add(`flow:${MAIN_FLOW}:${node.id}`);
+            } else if (canMatchUnscopedSubflowId) {
+                matchKeys.add(node.id);
+            }
             if (!node.data.broken) {
                 if (node.data.unit?.id) matchKeys.add(node.data.unit.id);
                 if (node.data.target) matchKeys.add(node.data.target);
@@ -1049,17 +1099,25 @@ function attachOverlayAnnotations(
 }
 
 function isPinnedInSubflow(snapshot: HarnessSnapshot, attachedTo: string | null | undefined): boolean {
-    if (!attachedTo || !attachedTo.startsWith('flow:')) return false;
-    const rest = attachedTo.slice('flow:'.length);
-    const sep = rest.indexOf(':');
-    if (sep <= 0 || sep === rest.length - 1) return false;
-    const flowId = rest.slice(0, sep);
-    const localId = rest.slice(sep + 1);
-    if (flowId === MAIN_FLOW) return false;
-    const flow = flowOf(snapshot, flowId);
-    if (!flow) return false;
-    return flow.instances.some(inst => inst.id === localId)
-        || (flow.regions?.some(region => region.id === localId) ?? false);
+    if (!attachedTo) return false;
+    if (attachedTo.startsWith('flow:')) {
+        const rest = attachedTo.slice('flow:'.length);
+        for (const entry of snapshot.flows ?? []) {
+            if (entry.id === MAIN_FLOW || !entry.flow) continue;
+            const prefix = `${entry.id}:`;
+            if (!rest.startsWith(prefix)) continue;
+            const localId = rest.slice(prefix.length);
+            if (!localId) continue;
+            if (entry.flow.instances.some(inst => inst.id === localId)
+                || (entry.flow.regions?.some(region => region.id === localId) ?? false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    const rootOwned = rootOwnedIds(snapshot);
+    if (rootOwned.has(attachedTo)) return false;
+    return uniqueSubflowLocalIdOwner(snapshot, attachedTo) !== null;
 }
 
 function addNotesAndEdges(

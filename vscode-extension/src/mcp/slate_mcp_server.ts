@@ -675,6 +675,7 @@ export class SlateMcpServer {
     private mutationQueue: Promise<unknown> = Promise.resolve();
     private streamQueue: Promise<void> = Promise.resolve();
     private readonly mcpToolUsage = new Map<string, { calls: number; requestTokensEst: number; responseTokensEst: number }>();
+    private readonly activeForgeJobs = new Map<string, { nodeIds: string[]; label: string }>();
 
     private async defaultProjectLanguage(): Promise<string> {
         const configText = await this.readTextIfExists(CONFIG_PATH);
@@ -1229,14 +1230,10 @@ export class SlateMcpServer {
                 if (touchedNodeIds.has(attachedTo)) return true;
                 if (attachedTo.startsWith('flow:')) {
                     const rest = attachedTo.slice('flow:'.length);
-                    const colonIdx = rest.indexOf(':');
-                    if (colonIdx > 0) {
-                        const flowId = rest.slice(0, colonIdx);
-                        if (touchedNodeIds.has(flowId) || touchedNodeIds.has(`flow:${flowId}`)) {
-                            return true;
-                        }
-                    } else if (rest && touchedNodeIds.has(rest)) {
-                        return true;
+                    if (rest && touchedNodeIds.has(rest)) return true;
+                    for (const touched of touchedNodeIds) {
+                        const normalized = touched.startsWith('flow:') ? touched.slice('flow:'.length) : touched;
+                        if (normalized && rest.startsWith(`${normalized}:`)) return true;
                     }
                 }
                 return false;
@@ -1563,13 +1560,7 @@ export class SlateMcpServer {
             }
         }
 
-        const layout = await this.readLayout();
-        const baseLayout: SlateLayout = structuredClone(layout);
         const nowIso = new Date().toISOString();
-        const updatedById = new Map<string, BoardNote>();
-        const notFound: string[] = [];
-
-        // 1. Create / update notes
         const incoming: Array<Record<string, unknown>> = args.notes && args.notes.length > 0
             ? (args.notes as Array<Record<string, unknown>>)
             : (args.title !== undefined && args.replyTo === undefined ? [{
@@ -1584,6 +1575,18 @@ export class SlateMcpServer {
                 position: args.position,
             }] : []);
 
+        // Pre-validate incoming note objects before acquiring the layout lock.
+        const parsedIncoming: Array<{
+            rawId?: string;
+            title: string;
+            noteBody: string;
+            attachedTo: string | null | undefined;
+            itemMode?: NoteMode;
+            itemAuthor?: NoteAuthor;
+            itemStatus?: NoteStatus;
+            itemTag?: NoteTag;
+            position?: { x: number; y: number };
+        }> = [];
         for (const rawItem of incoming) {
             if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
                 throw new Error('Each note entry must be an object.');
@@ -1604,102 +1607,124 @@ export class SlateMcpServer {
             const itemAuthor = validateOptionalNoteEnum<NoteAuthor>(rawItem.author, NOTE_AUTHOR_SET, 'author');
             const itemStatus = validateOptionalNoteEnum<NoteStatus>(rawItem.status, NOTE_STATUS_SET, 'status');
             const itemTag = validateOptionalNoteEnum<NoteTag>(rawItem.tag, NOTE_TAG_SET, 'tag');
-
-            const title = rawItem.title.trim();
-            const noteBody = rawItem.body !== undefined ? rawItem.body : '';
-            const rawId = typeof rawItem.id === 'string' && rawItem.id.trim() ? rawItem.id.trim() : undefined;
-
-            const existingIndex = rawId ? layout.notes.findIndex(n => n.id === rawId) : -1;
-            const prev = existingIndex >= 0 ? layout.notes[existingIndex] : undefined;
-            const attachedTo: string | null = rawItem.attachedTo !== undefined
-                ? rawItem.attachedTo
-                : (prev ? prev.attachedTo : null);
-            const mode = itemMode ?? prev?.mode;
-            const author = itemAuthor ?? prev?.author;
-            const status = itemStatus ?? prev?.status;
-            const tag = itemTag ?? prev?.tag;
-
-            const built: BoardNote = {
-                id: prev ? prev.id : (rawId || `note-${randomUUID().slice(0, 8)}`),
-                title,
-                body: noteBody,
-                attachedTo,
-                ...(mode ? { mode } : {}),
-                ...(author ? { author } : {}),
-                ...(status ? { status } : {}),
-                ...(tag ? { tag } : {}),
-                ...(prev?.replies?.length ? { replies: prev.replies } : {}),
-                ...(prev?.createdAt ? { createdAt: prev.createdAt } : (mode === 'overlay' || author ? { createdAt: nowIso } : {})),
-                ...(mode === 'overlay' || author || status || prev?.updatedAt ? { updatedAt: nowIso } : {}),
-            };
-            const noteId = built.id;
-
-            if (existingIndex >= 0) {
-                layout.notes[existingIndex] = built;
-            } else {
-                layout.notes.push(built);
-            }
-            updatedById.set(noteId, built);
-
             const pos = rawItem.position as { x?: unknown; y?: unknown } | undefined;
-            if (pos && typeof pos === 'object' && typeof pos.x === 'number' && typeof pos.y === 'number' && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
-                layout.positions[noteId] = { x: pos.x, y: pos.y };
-            }
+            const validPos = pos && typeof pos === 'object' && typeof pos.x === 'number' && typeof pos.y === 'number' && Number.isFinite(pos.x) && Number.isFinite(pos.y)
+                ? { x: pos.x, y: pos.y }
+                : undefined;
+            parsedIncoming.push({
+                rawId: typeof rawItem.id === 'string' && rawItem.id.trim() ? rawItem.id.trim() : undefined,
+                title: rawItem.title.trim(),
+                noteBody: rawItem.body !== undefined ? rawItem.body : '',
+                attachedTo: rawItem.attachedTo as string | null | undefined,
+                itemMode,
+                itemAuthor,
+                itemStatus,
+                itemTag,
+                position: validPos,
+            });
         }
 
-        // 2. Append an inline reply to an existing note thread (applied BEFORE resolveIds so explicit resolution wins)
         const hasReplyOp = args.replyTo !== undefined;
-        if (hasReplyOp) {
-            const replyTargetId = args.replyTo!.trim();
-            const idx = layout.notes.findIndex(n => n.id === replyTargetId);
-            if (idx < 0) throw new Error(`Note "${replyTargetId}" not found.`);
-            if (typeof args.body !== 'string' || !args.body.trim()) {
-                throw new Error('Reply body must be a non-empty string.');
-            }
-            const replyBody = args.body.trim();
-            const replyAuthor: NoteAuthor = topAuthor ?? 'agent';
-            const reply: NoteReply = {
-                id: `reply-${randomUUID().slice(0, 8)}`,
-                author: replyAuthor,
-                body: replyBody,
-                createdAt: nowIso,
-            };
-            const existing = layout.notes[idx];
-            const nextStatus: NoteStatus = topStatus ?? (replyAuthor === 'agent' ? 'addressed' : 'open');
-            layout.notes[idx] = {
-                ...existing,
-                status: nextStatus,
-                replies: [...(existing.replies ?? []), reply],
-                updatedAt: nowIso,
-            };
-            updatedById.set(existing.id, layout.notes[idx]);
+        if (hasReplyOp && (typeof args.body !== 'string' || !args.body.trim())) {
+            throw new Error('Reply body must be a non-empty string.');
         }
-
-        // 3. Batch resolve / status update by IDs
         const hasResolveOp = Array.isArray(args.resolveIds) && args.resolveIds.length > 0;
-        if (hasResolveOp) {
-            const nextStatus: NoteStatus = topStatus ?? 'resolved';
-            for (const rawTargetId of args.resolveIds!) {
-                const targetId = rawTargetId.trim();
-                const idx = layout.notes.findIndex(n => n.id === targetId);
-                if (idx < 0) {
-                    if (!notFound.includes(targetId)) notFound.push(targetId);
-                    continue;
-                }
-                layout.notes[idx] = { ...layout.notes[idx], status: nextStatus, updatedAt: nowIso };
-                updatedById.set(targetId, layout.notes[idx]);
-            }
-        }
-
-        const updatedNotes = [...updatedById.values()];
-        if (hasResolveOp && incoming.length === 0 && !hasReplyOp && updatedNotes.length === 0) {
-            throw new Error(`Notes not found: ${notFound.join(', ')}`);
-        }
-        if (incoming.length === 0 && updatedNotes.length === 0) {
+        if (parsedIncoming.length === 0 && !hasReplyOp && !hasResolveOp) {
             throw new Error('Must provide at least one note with title and body, or replyTo/resolveIds.');
         }
 
-        await this.writeLayout(layout, baseLayout);
+        const updatedById = new Map<string, BoardNote>();
+        const notFound: string[] = [];
+
+        // Perform read + mutate + write atomically under `.slate/.layout.lock` so a concurrent
+        // canvas deletion can never be silently dropped while reporting ok:true.
+        await this.updateLayout(layout => {
+            updatedById.clear();
+            notFound.length = 0;
+
+            for (const item of parsedIncoming) {
+                const existingIndex = item.rawId ? layout.notes.findIndex(n => n.id === item.rawId) : -1;
+                const prev = existingIndex >= 0 ? layout.notes[existingIndex] : undefined;
+                const attachedTo: string | null = item.attachedTo !== undefined
+                    ? item.attachedTo
+                    : (prev ? prev.attachedTo : null);
+                const mode = item.itemMode ?? prev?.mode;
+                const author = item.itemAuthor ?? prev?.author;
+                const status = item.itemStatus ?? prev?.status;
+                const tag = item.itemTag ?? prev?.tag;
+
+                const built: BoardNote = {
+                    id: prev ? prev.id : (item.rawId || `note-${randomUUID().slice(0, 8)}`),
+                    title: item.title,
+                    body: item.noteBody,
+                    attachedTo,
+                    ...(mode ? { mode } : {}),
+                    ...(author ? { author } : {}),
+                    ...(status ? { status } : {}),
+                    ...(tag ? { tag } : {}),
+                    ...(prev?.replies?.length ? { replies: prev.replies } : {}),
+                    ...(prev?.createdAt ? { createdAt: prev.createdAt } : (mode === 'overlay' || author ? { createdAt: nowIso } : {})),
+                    ...(mode === 'overlay' || author || status || prev?.updatedAt ? { updatedAt: nowIso } : {}),
+                };
+                const noteId = built.id;
+
+                if (existingIndex >= 0) {
+                    layout.notes[existingIndex] = built;
+                } else {
+                    layout.notes.push(built);
+                }
+                updatedById.set(noteId, built);
+
+                if (item.position) {
+                    layout.positions[noteId] = item.position;
+                }
+            }
+
+            // 2. Append an inline reply to an existing note thread (applied BEFORE resolveIds so explicit resolution wins)
+            if (hasReplyOp) {
+                const replyTargetId = args.replyTo!.trim();
+                const idx = layout.notes.findIndex(n => n.id === replyTargetId);
+                if (idx < 0) throw new Error(`Note "${replyTargetId}" not found.`);
+                const replyBody = (args.body as string).trim();
+                const replyAuthor: NoteAuthor = topAuthor ?? 'agent';
+                const reply: NoteReply = {
+                    id: `reply-${randomUUID().slice(0, 8)}`,
+                    author: replyAuthor,
+                    body: replyBody,
+                    createdAt: nowIso,
+                };
+                const existing = layout.notes[idx];
+                const nextStatus: NoteStatus = topStatus ?? (replyAuthor === 'agent' ? 'addressed' : 'open');
+                layout.notes[idx] = {
+                    ...existing,
+                    status: nextStatus,
+                    replies: [...(existing.replies ?? []), reply],
+                    updatedAt: nowIso,
+                };
+                updatedById.set(existing.id, layout.notes[idx]);
+            }
+
+            // 3. Batch resolve / status update by IDs
+            if (hasResolveOp) {
+                const nextStatus: NoteStatus = topStatus ?? 'resolved';
+                for (const rawTargetId of args.resolveIds!) {
+                    const targetId = rawTargetId.trim();
+                    const idx = layout.notes.findIndex(n => n.id === targetId);
+                    if (idx < 0) {
+                        if (!notFound.includes(targetId)) notFound.push(targetId);
+                        continue;
+                    }
+                    layout.notes[idx] = { ...layout.notes[idx], status: nextStatus, updatedAt: nowIso };
+                    updatedById.set(targetId, layout.notes[idx]);
+                }
+            }
+
+            if (hasResolveOp && parsedIncoming.length === 0 && !hasReplyOp && updatedById.size === 0) {
+                throw new Error(`Notes not found: ${notFound.join(', ')}`);
+            }
+        });
+
+        const updatedNotes = [...updatedById.values()];
         if (this.bridge?.onNotesPlaced) await this.bridge.onNotesPlaced();
 
         return {
@@ -4632,18 +4657,35 @@ export class SlateMcpServer {
                 clearInterval(heartbeatTimer);
                 heartbeatTimer = undefined;
             }
-            const touchedIds = this.extractTouchedNodeIds(name, args, result);
-            if (name === 'slate_forge_submit') {
-                if (result.ok === true) {
-                    const jobId = typeof result.jobId === 'string' && result.jobId.trim() ? result.jobId.trim() : undefined;
+            const emitIdleOrActiveJob = () => {
+                if (this.activeForgeJobs.size > 0) {
+                    const combinedNodes = new Set<string>();
+                    const labels: string[] = [];
+                    for (const info of this.activeForgeJobs.values()) {
+                        for (const nid of info.nodeIds) combinedNodes.add(nid);
+                        labels.push(info.label);
+                    }
                     void this.emitActivity({
                         phase: 'forging',
-                        nodeIds: [...touchedIds],
-                        label: jobId ? `Job ${jobId} running` : 'Forge job running',
+                        nodeIds: [...combinedNodes],
+                        label: labels.length === 1 ? labels[0] : `${labels.length} forge jobs running`,
                         ttlMs: 30000,
                     });
                 } else {
                     void this.emitActivity({ phase: 'idle' });
+                }
+            };
+            const touchedIds = this.extractTouchedNodeIds(name, args, result);
+            if (name === 'slate_forge_submit') {
+                if (result.ok === true) {
+                    const jobId = typeof result.jobId === 'string' && result.jobId.trim() ? result.jobId.trim() : `job-${Date.now()}`;
+                    this.activeForgeJobs.set(jobId, {
+                        nodeIds: [...touchedIds],
+                        label: `Job ${jobId} running`,
+                    });
+                    emitIdleOrActiveJob();
+                } else {
+                    emitIdleOrActiveJob();
                 }
             } else if (name === 'slate_forge_status') {
                 const status = typeof result.status === 'string' ? result.status.toLowerCase() : '';
@@ -4658,19 +4700,25 @@ export class SlateMcpServer {
                     || status === 'done';
                 const isActive = !isTerminal && (status === 'running' || status === 'queued' || status === 'forging');
                 if (isTerminal) {
-                    void this.emitActivity({ phase: 'idle' });
+                    if (jobId) this.activeForgeJobs.delete(jobId);
+                    emitIdleOrActiveJob();
                 } else if (isActive) {
-                    void this.emitActivity({
-                        phase: 'forging',
-                        nodeIds: [...touchedIds],
-                        label: jobId ? `Job ${jobId} ${status}` : 'Forge job running',
-                        ttlMs: 30000,
-                    });
+                    if (jobId) {
+                        this.activeForgeJobs.set(jobId, {
+                            nodeIds: [...touchedIds],
+                            label: `Job ${jobId} ${status}`,
+                        });
+                    }
+                    emitIdleOrActiveJob();
                 }
             } else if (name === 'slate_forge_cancel') {
-                void this.emitActivity({ phase: 'idle' });
+                const jobId = typeof result.jobId === 'string' && result.jobId.trim()
+                    ? result.jobId.trim()
+                    : (typeof args.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : undefined);
+                if (jobId) this.activeForgeJobs.delete(jobId);
+                emitIdleOrActiveJob();
             } else if (startActivity) {
-                void this.emitActivity({ phase: 'idle' });
+                emitIdleOrActiveJob();
             }
             if (name !== 'slate_check_updates') {
                 const pending = await this.collectPendingHumanAnnotations(touchedIds);
@@ -4690,7 +4738,22 @@ export class SlateMcpServer {
             };
         } catch (error) {
             if (startActivity) {
-                void this.emitActivity({ phase: 'idle' });
+                if (this.activeForgeJobs.size > 0) {
+                    const combinedNodes = new Set<string>();
+                    const labels: string[] = [];
+                    for (const info of this.activeForgeJobs.values()) {
+                        for (const nid of info.nodeIds) combinedNodes.add(nid);
+                        labels.push(info.label);
+                    }
+                    void this.emitActivity({
+                        phase: 'forging',
+                        nodeIds: [...combinedNodes],
+                        label: labels.length === 1 ? labels[0] : `${labels.length} forge jobs running`,
+                        ttlMs: 30000,
+                    });
+                } else {
+                    void this.emitActivity({ phase: 'idle' });
+                }
             }
             const errMsg = error instanceof Error ? error.message : String(error);
             this.recordMcpUsage(name, reqBytes, Buffer.byteLength(errMsg, 'utf8'));

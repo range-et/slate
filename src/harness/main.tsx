@@ -580,12 +580,13 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
     const kindLabel = data.kind === 'ref' ? 'reference' : data.kind === 'instance' ? (data.flowId ? 'flow' : 'node') : data.kind === 'region' ? (data.regionBadge ?? data.region?.kind.toUpperCase() ?? 'REGION') : data.kind.replace('_', ' ');
     const annotatable = isAnnotatableNodeKind(data.kind);
     const targetId = annotationTargetForNode(id, data, flowScope);
+    const scopedId = flowScope ? `flow:${flowScope}:${id}` : `flow:main:${id}`;
     const activity = overlayCtx?.activeActivity;
     const isAgentActive = Boolean(
         activity
         && activity.phase !== 'idle'
         && (
-            (activity.nodeIds?.some(nid => nid === id || nid === targetId || nid === data.unit?.id || nid === data.target))
+            (activity.nodeIds?.some(nid => nid === id || nid === scopedId || nid === targetId || nid === data.unit?.id || nid === data.target))
             || (activity.flowId && (data.flowId === activity.flowId || id === `flow:${activity.flowId}`))
         ),
     );
@@ -738,7 +739,7 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
             )}
             {annotatable && overlayCtx && (
                 <NodeAnnotationOverlay
-                    resetKey={`${overlayCtx.scopeKey}:${id}:${targetId}`}
+                    resetKey={`${overlayCtx.scopeKey}:${id}`}
                     nodeId={id}
                     targetId={targetId}
                     annotations={annotations}

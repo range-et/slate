@@ -1010,5 +1010,120 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 await fs.rm(bridgeDir, { recursive: true, force: true });
             }
         });
+
+        it('attaches main-flow scoped pins on root, unambiguous subflow pins, and colon-containing flow IDs', () => {
+            const snapshot: HarnessSnapshot = {
+                projectName: 'demo',
+                revision: 1,
+                documents: [],
+                flows: [
+                    {
+                        id: 'main',
+                        flow: {
+                            name: 'main',
+                            inputs: [],
+                            outputs: [],
+                            instances: [{ id: 'threshold', kind: 'value', value: '10' }],
+                            wires: [],
+                        },
+                    },
+                    {
+                        id: 'jobs:daily',
+                        flow: {
+                            name: 'jobs:daily',
+                            inputs: [],
+                            outputs: [],
+                            instances: [{ id: 'sub_val', kind: 'value', value: '1' }],
+                            wires: [],
+                        },
+                    },
+                ],
+                notes: [
+                    { id: 'main-scoped', title: 'Main pin', body: 'Check main threshold', attachedTo: 'flow:main:threshold', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'colon-sub', title: 'Colon flow pin', body: 'Check daily job', attachedTo: 'flow:jobs:daily:sub_val', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'plain-sub', title: 'Plain sub pin', body: 'Plain subflow ref', attachedTo: 'sub_val', mode: 'overlay', author: 'human', status: 'open' },
+                ],
+                layout: {},
+            };
+            const rootGraph = buildGraph(snapshot);
+            const mainThreshold = rootGraph.nodes.find(n => n.id === 'threshold');
+            expect(mainThreshold?.data.annotations?.map(a => a.id)).toEqual(['main-scoped']);
+            // Neither subflow pin leaks onto root canvas as an unattached board card.
+            expect(rootGraph.nodes.some(n => n.id === 'colon-sub')).toBe(false);
+            expect(rootGraph.nodes.some(n => n.id === 'plain-sub')).toBe(false);
+
+            const subGraph = buildGraph(snapshot, { view: 'compose', flow: 'jobs:daily' });
+            const subValNode = subGraph.nodes.find(n => n.id === 'sub_val');
+            expect(subValNode?.data.annotations?.map(a => a.id).sort()).toEqual(['colon-sub', 'plain-sub']);
+        });
+
+        it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {
+            const events: AgentActivityEvent[] = [];
+            const pendingResponses: http.ServerResponse[] = [];
+            const fakeLlm = http.createServer((_req, res) => {
+                // Hold responses open so both forge jobs stay actively running until cancelled.
+                pendingResponses.push(res);
+            });
+            await new Promise<void>(resolve => fakeLlm.listen(0, '127.0.0.1', resolve));
+            const llmPort = (fakeLlm.address() as { port: number }).port;
+            const endpoint = `http://127.0.0.1:${llmPort}/v1`;
+
+            const jobServer = new SlateMcpServer(tmpDir, {
+                reportActivity: async evt => {
+                    events.push(evt);
+                    return true;
+                },
+            }, { isTrusted: true });
+            try {
+                await jobServer.callTool('slate_define_stub', { name: 'job_a', signature: 'def job_a(x: int) -> int', intent: 'A' });
+                await jobServer.callTool('slate_define_stub', { name: 'job_b', signature: 'def job_b(x: int) -> int', intent: 'B' });
+
+                const subA = JSON.parse((await jobServer.callTool('slate_forge_submit', {
+                    nodeIds: ['job_a'],
+                    endpoint,
+                    model: 'fake',
+                })).content[0].text);
+                const subB = JSON.parse((await jobServer.callTool('slate_forge_submit', {
+                    nodeIds: ['job_b'],
+                    endpoint,
+                    model: 'fake',
+                })).content[0].text);
+                expect(subA.ok).toBe(true);
+                expect(subB.ok).toBe(true);
+
+                events.length = 0;
+                // A synchronous tool finishing while jobs are running must restore the active forging halo instead of idle.
+                await jobServer.callTool('slate_place_notes', {
+                    id: 'sync-note',
+                    title: 'Note',
+                    body: 'Hi',
+                    attachedTo: 'clamp',
+                });
+                const lastAfterSync = events[events.length - 1];
+                expect(lastAfterSync?.phase).toBe('forging');
+                expect(lastAfterSync?.nodeIds).toContain('job_a');
+                expect(lastAfterSync?.nodeIds).toContain('job_b');
+
+                // Cancelling job-A must keep job-B's forging halo active (not emit idle).
+                events.length = 0;
+                const cancelA = JSON.parse((await jobServer.callTool('slate_forge_cancel', { jobId: subA.jobId })).content[0].text);
+                expect(cancelA.ok).toBe(true);
+                const lastAfterCancelA = events[events.length - 1];
+                expect(lastAfterCancelA?.phase).toBe('forging');
+                expect(lastAfterCancelA?.nodeIds).toEqual(['job_b']);
+
+                // Cancelling the final job-B emits idle.
+                events.length = 0;
+                const cancelB = JSON.parse((await jobServer.callTool('slate_forge_cancel', { jobId: subB.jobId })).content[0].text);
+                expect(cancelB.ok).toBe(true);
+                expect(events[events.length - 1]?.phase).toBe('idle');
+            } finally {
+                for (const res of pendingResponses) {
+                    try { res.destroy(); } catch { /* ignore */ }
+                }
+                jobServer.close();
+                await new Promise<void>(resolve => fakeLlm.close(() => resolve()));
+            }
+        });
     });
 });

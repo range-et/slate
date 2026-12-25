@@ -603,17 +603,46 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await page.getByTestId('node-annotation-badge-clamp').click();
     await expect(overlay).toBeVisible();
 
-    // Topbar Copy Notes button appears with count (1) and exports prompt digest without unhandled rejection.
+    // Topbar Copy Notes button exports exact compact prompt digest and surfaces clipboard errors honestly.
+    await page.evaluate(() => {
+        (window as unknown as { __copiedTexts?: string[]; __failClipboard?: boolean }).__copiedTexts = [];
+        (window as unknown as { __failClipboard?: boolean }).__failClipboard = false;
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                writeText: (text: string) => {
+                    const state = window as unknown as { __copiedTexts: string[]; __failClipboard: boolean };
+                    if (state.__failClipboard) return Promise.reject(new Error('Clipboard denied'));
+                    state.__copiedTexts.push(text);
+                    return Promise.resolve();
+                },
+            },
+        });
+    });
     const copyBtn = page.getByTestId('copy-open-notes-btn');
     await expect(copyBtn).toContainText('Copy Notes (1)');
     await copyBtn.click();
+    await expect(page.locator('.harness-statusbar')).toContainText('Copied 1 open annotation(s) for agent prompt.');
+    const copiedInitial = await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts[0]);
+    expect(copiedInitial).toContain('@clamp [fix]: Handle lower > upper edge case');
 
-    // 2. Reply inline & resolve/reopen right on the node overlay.
+    // 2. Reply inline -> Copy Notes includes follow-up, and clipboard failure reports honest error.
     await overlay.getByRole('button', { name: 'Reply to annotation' }).click();
     const replyInput = overlay.getByPlaceholder('Reply to thread…');
     await replyInput.fill('Also test equal bounds');
     await replyInput.press('Enter');
     await expect(overlay).toContainText('Also test equal bounds');
+
+    await copyBtn.click();
+    await expect.poll(async () => page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.length)).toBe(2);
+    const copiedWithFollowUp = await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts[1]);
+    expect(copiedWithFollowUp).toContain('@clamp [fix]: Handle lower > upper edge case');
+    expect(copiedWithFollowUp).toContain('(follow-up: Also test equal bounds)');
+
+    await page.evaluate(() => { (window as unknown as { __failClipboard: boolean }).__failClipboard = true; });
+    await copyBtn.click();
+    await expect(page.locator('.harness-statusbar')).toContainText('Clipboard write failed — unable to copy open annotations.');
+    await page.evaluate(() => { (window as unknown as { __failClipboard: boolean }).__failClipboard = false; });
 
     await overlay.getByRole('button', { name: 'Resolve annotation' }).click();
     await expect(overlay).toContainText('RESOLVED');
