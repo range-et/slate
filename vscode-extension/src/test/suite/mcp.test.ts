@@ -292,4 +292,71 @@ suite('Slate Frontier Architect MCP Suite', () => {
         } finally {
             child.kill();
         }
-    });});
+    });
+
+    test('overlay note persistence, reply/resolve loop, and authenticated /activity live bridge', async () => {
+        const projectRoot = path.join(vscode.workspace.workspaceFolders![0].uri.fsPath, 'folder_project');
+        const layoutPath = path.join(projectRoot, 'slate', 'layout.json');
+        const originalLayout = fs.readFileSync(layoutPath, 'utf8');
+        try {
+            // Place human overlay note via MCP and verify _pendingAnnotations surfaces on subsequent call
+            const createRes = await mcpServer.callTool('slate_place_notes', {
+                id: 'host-ov-1',
+                title: 'Check clamp',
+                body: 'Ensure lower <= upper',
+                attachedTo: 'clamp',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+                tag: 'fix',
+            });
+            assert.equal(createRes.isError, false);
+            const created = JSON.parse(createRes.content[0].text);
+            assert.equal(created.ok, true);
+            assert.ok(Array.isArray(created._pendingAnnotations));
+            assert.ok(created._pendingAnnotations.some((n: { id: string }) => n.id === 'host-ov-1'));
+
+            // Reply and resolve cleanly via slate_place_notes
+            const replyRes = await mcpServer.callTool('slate_place_notes', {
+                replyTo: 'host-ov-1',
+                body: 'Verified guard in clamp',
+            });
+            assert.equal(replyRes.isError, false);
+            const replied = JSON.parse(replyRes.content[0].text);
+            assert.equal(replied.notes[0].status, 'addressed');
+            assert.equal(replied._pendingAnnotations, undefined);
+
+            // Verify live bridge /activity enforces token auth when active
+            const { readValidatedLiveBridgeRecord, LIVE_BRIDGE_TOKEN_HEADER } = await import('../../live_bridge');
+            const http = await import('http');
+            const record = await readValidatedLiveBridgeRecord(projectRoot);
+            assert.ok(record, 'expected active live bridge record for folder_project');
+            const postActivity = (tokenHeader: string | undefined, payload: Record<string, unknown>) =>
+                new Promise<number>((resolve, reject) => {
+                    const req = http.request({
+                        hostname: '127.0.0.1',
+                        port: record.port,
+                        path: '/activity',
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Host: `127.0.0.1:${record.port}`,
+                            ...(tokenHeader ? { [LIVE_BRIDGE_TOKEN_HEADER]: tokenHeader } : {}),
+                        },
+                    }, res => {
+                        res.resume();
+                        resolve(res.statusCode ?? 0);
+                    });
+                    req.on('error', reject);
+                    req.write(JSON.stringify(payload));
+                    req.end();
+                });
+            assert.equal(await postActivity(undefined, { phase: 'forging', nodeIds: ['clamp'] }), 401);
+            assert.equal(await postActivity(record.token, { phase: 'invalid_phase' }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', nodeIds: ['clamp'], label: 'Forging clamp', ttlMs: 1000 }), 200);
+            assert.equal(await postActivity(record.token, { phase: 'idle' }), 200);
+        } finally {
+            fs.writeFileSync(layoutPath, originalLayout, 'utf8');
+        }
+    });
+});

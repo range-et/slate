@@ -33,7 +33,7 @@ import {
 import { compileValueToPython, inferValueType, inputPorts, outputPorts, parseValueLiteral, type Port } from '../../vscode-extension/src/flow';
 import { buildOpenRouterConfig, clampForgeConcurrency, formatConcurrencyBadge } from '../../vscode-extension/src/forge_concurrency';
 import { rankPalette, type Rankable } from './palette';
-import type { BatchForgeStatus, HarnessDocument, HarnessProposal, HarnessSearchResult, HarnessSnapshot, HarnessUnit, HostMessage, LlamaHealthStatus, NodeGuardrailsReport, NodeVerificationResult, PacketPreview, TestCase, UsageSummary } from './types';
+import type { AgentActivityEvent, BatchForgeStatus, BoardNote, HarnessDocument, HarnessProposal, HarnessSearchResult, HarnessSnapshot, HarnessUnit, HostMessage, LlamaHealthStatus, NodeGuardrailsReport, NodeVerificationResult, NoteStatus, NoteTag, PacketPreview, TestCase, UsageSummary } from './types';
 import { UsageChip, UsagePanel } from './usage_panel';
 import './styles.css';
 
@@ -87,6 +87,266 @@ function InlineIntent({ unitId, intent }: { unitId: string; intent: string }) {
 
 /** The flow the canvas shows (null = root), for node-local edits such as value literals. */
 const ScopeContext = React.createContext<string | null>(null);
+
+type OverlayVisibility = 'expanded' | 'badges' | 'hidden';
+const OVERLAY_TAGS: readonly NoteTag[] = ['fix', 'change', 'question', 'keep', 'split'];
+
+interface OverlayContextValue {
+    annotateMode: boolean;
+    overlayVisibility: OverlayVisibility;
+    composerNodeId: string | null;
+    openThreadNodeId: string | null;
+    collapsedNodeIds: ReadonlySet<string>;
+    activeActivity: AgentActivityEvent | null;
+    openComposer(nodeId: string): void;
+    closeComposer(): void;
+    toggleThread(nodeId: string): void;
+    createOverlayNote(targetId: string, body: string, tag?: NoteTag): void;
+    replyToNote(noteId: string, body: string): void;
+    setNoteStatus(noteId: string, status: NoteStatus): void;
+    deleteNote(noteId: string): void;
+}
+
+const OverlayContext = React.createContext<OverlayContextValue | null>(null);
+
+function isAnnotatableNodeKind(kind: SlateNodeData['kind']): boolean {
+    return kind !== 'note' && kind !== 'folder' && kind !== 'group';
+}
+
+function annotationTargetForNode(id: string, data: SlateNodeData): string {
+    if (data.unit?.id) return data.unit.id;
+    if (data.target) return data.target;
+    if (data.flowId) return `flow:${data.flowId}`;
+    return id;
+}
+
+function formatOpenNotesPrompt(notes: readonly BoardNote[]): string {
+    const open = notes.filter(n => n.author === 'human' && (n.status ?? 'open') === 'open');
+    if (open.length === 0) return '';
+    const lines = open.map(note => {
+        const target = note.attachedTo ? `@${note.attachedTo}` : '@canvas';
+        const tag = note.tag ? ` [${note.tag}]` : '';
+        const text = (note.body || note.title).trim().replace(/\s+/g, ' ');
+        return `- ${target}${tag}: ${text}`;
+    });
+    return `Canvas annotations:\n${lines.join('\n')}`;
+}
+
+function NodeAnnotationOverlay({
+    nodeId,
+    targetId,
+    annotations,
+    composerOpen,
+    threadExpanded,
+    overlayVisibility,
+    onOpenComposer,
+    onCloseComposer,
+    onToggleThread,
+    onCreate,
+    onReply,
+    onSetStatus,
+    onDelete,
+}: {
+    nodeId: string;
+    targetId: string;
+    annotations: readonly BoardNote[];
+    composerOpen: boolean;
+    threadExpanded: boolean;
+    overlayVisibility: OverlayVisibility;
+    onOpenComposer(): void;
+    onCloseComposer(): void;
+    onToggleThread(): void;
+    onCreate(body: string, tag?: NoteTag): void;
+    onReply(noteId: string, body: string): void;
+    onSetStatus(noteId: string, status: NoteStatus): void;
+    onDelete(noteId: string): void;
+}) {
+    const [draft, setDraft] = useState('');
+    const [tag, setTag] = useState<NoteTag | undefined>(undefined);
+    const [replyingId, setReplyingId] = useState<string | null>(null);
+    const [replyDraft, setReplyDraft] = useState('');
+
+    useEffect(() => {
+        if (!composerOpen) {
+            setDraft('');
+            setTag(undefined);
+        }
+    }, [composerOpen]);
+
+    const openCount = annotations.filter(a => (a.status ?? 'open') === 'open').length;
+    const addressedCount = annotations.filter(a => a.status === 'addressed').length;
+    const badgeVariant = openCount > 0 ? 'open' : addressedCount > 0 ? 'addressed' : 'resolved';
+    const showBody = composerOpen || (overlayVisibility !== 'hidden' && annotations.length > 0 && threadExpanded);
+
+    const submitNew = () => {
+        const text = draft.trim();
+        if (!text) return;
+        onCreate(text, tag);
+        setDraft('');
+        setTag(undefined);
+        onCloseComposer();
+    };
+
+    const submitReply = (noteId: string) => {
+        const text = replyDraft.trim();
+        if (!text) return;
+        onReply(noteId, text);
+        setReplyDraft('');
+        setReplyingId(null);
+    };
+
+    return (
+        <>
+            <div className="slate-node__pin-bar nodrag nopan" onClick={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()}>
+                {annotations.length > 0 && overlayVisibility !== 'hidden' && (
+                    <button
+                        type="button"
+                        className={`slate-node__pin-btn slate-node__pin-btn--${badgeVariant}`}
+                        data-testid={`node-annotation-badge-${nodeId}`}
+                        title={`${annotations.length} overlay note(s) (${openCount} open) — click to toggle`}
+                        onClick={onToggleThread}
+                    >
+                        ✎ {annotations.length}
+                    </button>
+                )}
+                <button
+                    type="button"
+                    className="slate-node__pin-add"
+                    data-testid={`node-annotate-btn-${nodeId}`}
+                    title="Attach overlay note (C)"
+                    aria-label={`Annotate ${targetId}`}
+                    onClick={onOpenComposer}
+                >
+                    + Note
+                </button>
+            </div>
+            {showBody && (
+                <div
+                    className={`slate-node__overlay slate-node__overlay--${badgeVariant} nodrag nopan nowheel`}
+                    data-testid={`node-annotation-overlay-${nodeId}`}
+                    onClick={e => e.stopPropagation()}
+                    onDoubleClick={e => e.stopPropagation()}
+                    onKeyDown={e => {
+                        if (e.key === 'Escape' && composerOpen) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onCloseComposer();
+                        }
+                    }}
+                >
+                    {annotations.map(note => {
+                        const status: NoteStatus = note.status ?? 'open';
+                        const isResolved = status === 'resolved';
+                        return (
+                            <div key={note.id} className={`slate-node__overlay-item ${isResolved ? 'is-resolved' : ''}`} data-testid={`overlay-note-${note.id}`}>
+                                <div className="slate-node__overlay-head">
+                                    <span className="slate-node__overlay-meta">
+                                        {note.tag && <span className="slate-node__overlay-tag">{note.tag}</span>}
+                                        <span className={`slate-node__overlay-status slate-node__overlay-status--${status}`}>
+                                            {status === 'open' ? 'OPEN' : status === 'addressed' ? 'REPLIED' : 'RESOLVED'}
+                                        </span>
+                                    </span>
+                                    <span className="slate-node__overlay-actions">
+                                        <button
+                                            type="button"
+                                            title="Reply"
+                                            aria-label="Reply to annotation"
+                                            onClick={() => { setReplyingId(cur => cur === note.id ? null : note.id); setReplyDraft(''); }}
+                                        >
+                                            ↩
+                                        </button>
+                                        <button
+                                            type="button"
+                                            title={isResolved ? 'Reopen annotation' : 'Mark resolved'}
+                                            aria-label={isResolved ? 'Reopen annotation' : 'Resolve annotation'}
+                                            onClick={() => onSetStatus(note.id, isResolved ? 'open' : 'resolved')}
+                                        >
+                                            {isResolved ? '↺' : '✓'}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            title="Delete annotation"
+                                            aria-label="Delete annotation"
+                                            onClick={() => onDelete(note.id)}
+                                        >
+                                            ×
+                                        </button>
+                                    </span>
+                                </div>
+                                <p className="slate-node__overlay-body">{note.body || note.title}</p>
+                                {note.replies && note.replies.length > 0 && (
+                                    <div className="slate-node__overlay-replies">
+                                        {note.replies.map(reply => (
+                                            <div key={reply.id} className={`slate-node__overlay-reply slate-node__overlay-reply--${reply.author}`}>
+                                                <strong>{reply.author === 'agent' ? 'Agent' : 'You'}</strong>
+                                                {reply.body}
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                                {replyingId === note.id && (
+                                    <div className="slate-node__overlay-input-row">
+                                        <input
+                                            type="text"
+                                            className="slate-node__overlay-input"
+                                            aria-label="Reply to annotation"
+                                            placeholder="Reply to thread…"
+                                            autoFocus
+                                            value={replyDraft}
+                                            onChange={e => setReplyDraft(e.target.value)}
+                                            onKeyDown={e => {
+                                                e.stopPropagation();
+                                                if (e.key === 'Enter') { e.preventDefault(); submitReply(note.id); }
+                                                if (e.key === 'Escape') { e.preventDefault(); setReplyingId(null); }
+                                            }}
+                                        />
+                                        <button type="button" className="slate-node__overlay-submit" onClick={() => submitReply(note.id)}>Send</button>
+                                    </div>
+                                )}
+                            </div>
+                        );
+                    })}
+                    {composerOpen && (
+                        <div className="slate-node__overlay-composer" data-testid={`node-annotation-composer-${nodeId}`}>
+                            <div className="slate-node__overlay-tags" role="group" aria-label="Annotation tag">
+                                {OVERLAY_TAGS.map(t => (
+                                    <button
+                                        key={t}
+                                        type="button"
+                                        className={`slate-node__overlay-tagchip ${tag === t ? 'is-active' : ''}`}
+                                        aria-pressed={tag === t}
+                                        onClick={() => setTag(cur => cur === t ? undefined : t)}
+                                    >
+                                        {t}
+                                    </button>
+                                ))}
+                            </div>
+                            <div className="slate-node__overlay-input-row">
+                                <input
+                                    type="text"
+                                    className="slate-node__overlay-input"
+                                    data-testid="node-annotation-input"
+                                    aria-label={`Overlay note for ${targetId}`}
+                                    placeholder="Leave a note for the agent… (Enter)"
+                                    autoFocus
+                                    value={draft}
+                                    onChange={e => setDraft(e.target.value)}
+                                    onKeyDown={e => {
+                                        e.stopPropagation();
+                                        if (e.key === 'Enter') { e.preventDefault(); submitNew(); }
+                                        if (e.key === 'Escape') { e.preventDefault(); setDraft(''); setTag(undefined); onCloseComposer(); }
+                                    }}
+                                />
+                                <button type="button" className="slate-node__overlay-submit" data-testid="node-annotation-submit" onClick={submitNew}>Pin</button>
+                                <button type="button" className="slate-node__overlay-cancel" onClick={() => { setDraft(''); setTag(undefined); onCloseComposer(); }}>Esc</button>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            )}
+        </>
+    );
+}
 
 function PortRows({ inputs = [], outputs = [] }: { inputs?: Port[]; outputs?: Port[] }) {
     if (!inputs.length && !outputs.length) return null;
@@ -288,14 +548,33 @@ function verificationTooltip(v: NodeVerificationResult): string {
 }
 
 function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
+    const overlayCtx = React.useContext(OverlayContext);
     const colorStyle = { '--slate-group': data.groupColor } as React.CSSProperties;
     const plainHandles = data.kind === 'note';
     const kindLabel = data.kind === 'ref' ? 'reference' : data.kind === 'instance' ? (data.flowId ? 'flow' : 'node') : data.kind === 'region' ? (data.regionBadge ?? data.region?.kind.toUpperCase() ?? 'REGION') : data.kind.replace('_', ' ');
+    const annotatable = isAnnotatableNodeKind(data.kind);
+    const targetId = annotationTargetForNode(id, data);
+    const activity = overlayCtx?.activeActivity;
+    const isAgentActive = Boolean(
+        activity
+        && activity.phase !== 'idle'
+        && (
+            (activity.nodeIds?.some(nid => nid === id || nid === targetId || nid === data.unit?.id || nid === data.target))
+            || (activity.flowId && (data.flowId === activity.flowId || id === `flow:${activity.flowId}`))
+        ),
+    );
+    const annotations = data.annotations ?? [];
     return (
         <div
-            className={`slate-node slate-node--${data.kind} ${data.container ? 'slate-node--container' : ''} ${selected ? 'is-selected' : ''} ${data.invalid || data.broken ? 'is-invalid' : ''} ${data.stale ? 'is-stale' : ''} ${data.highlighted ? 'is-highlighted' : ''}`}
+            className={`slate-node slate-node--${data.kind} ${data.container ? 'slate-node--container' : ''} ${selected ? 'is-selected' : ''} ${data.invalid || data.broken ? 'is-invalid' : ''} ${data.stale ? 'is-stale' : ''} ${data.highlighted ? 'is-highlighted' : ''} ${isAgentActive ? 'slate-node--agent-active' : ''}`}
             style={colorStyle}
         >
+            {isAgentActive && activity && (
+                <div className="slate-node__activity-bar" data-testid={`agent-activity-node-${id}`}>
+                    <span>AGENT · {activity.phase}</span>
+                    {activity.label && <span>{activity.label}</span>}
+                </div>
+            )}
             {data.contextPorts && !data.container && <Handle type="target" position={Position.Top} id="ctx-in" className="slate-node__ctx" title="Context in" />}
             {!data.contextPorts && !data.container && !plainHandles && data.kind !== 'folder' && (data.inputs?.length ?? 0) === 0 && (data.outputs?.length ?? 0) === 0 && (
                 <>
@@ -430,6 +709,25 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
                 <div className="slate-node__execution-error" data-testid="node-execution-error" title={data.execution.error}>
                     {data.execution.error}
                 </div>
+            )}
+            {annotatable && overlayCtx && (
+                <NodeAnnotationOverlay
+                    nodeId={id}
+                    targetId={targetId}
+                    annotations={annotations}
+                    composerOpen={overlayCtx.composerNodeId === id}
+                    threadExpanded={overlayCtx.overlayVisibility === 'expanded'
+                        ? !overlayCtx.collapsedNodeIds.has(id)
+                        : overlayCtx.openThreadNodeId === id}
+                    overlayVisibility={overlayCtx.overlayVisibility}
+                    onOpenComposer={() => overlayCtx.openComposer(id)}
+                    onCloseComposer={() => overlayCtx.closeComposer()}
+                    onToggleThread={() => overlayCtx.toggleThread(id)}
+                    onCreate={(body, tag) => overlayCtx.createOverlayNote(targetId, body, tag)}
+                    onReply={(noteId, body) => overlayCtx.replyToNote(noteId, body)}
+                    onSetStatus={(noteId, status) => overlayCtx.setNoteStatus(noteId, status)}
+                    onDelete={noteId => overlayCtx.deleteNote(noteId)}
+                />
             )}
             {data.contextPorts && !data.container && <Handle type="source" position={Position.Bottom} id="ctx-out" className="slate-node__ctx" title="Context out: drag to a node's top to give it context" />}
         </div>
@@ -1377,7 +1675,7 @@ type BoardMenuState = {
     wire?: { from: string; to: string; warning?: string };
 };
 
-function BoardContextMenu({ menu, snapshot, scope, onClose, onFit, onArrange, onSelect, onEnterFlow, onGoTo, onFindRefs, onAdd }: {
+function BoardContextMenu({ menu, snapshot, scope, onClose, onFit, onArrange, onSelect, onEnterFlow, onGoTo, onFindRefs, onAdd, onPinOverlay }: {
     menu: BoardMenuState;
     snapshot: HarnessSnapshot;
     scope: CanvasScope;
@@ -1389,6 +1687,7 @@ function BoardContextMenu({ menu, snapshot, scope, onClose, onFit, onArrange, on
     onGoTo(target: string): void;
     onFindRefs(target: string): void;
     onAdd(x: number, y: number): void;
+    onPinOverlay(targetId: string): void;
 }) {
     const node = menu.node;
     const data = node?.data;
@@ -1440,6 +1739,7 @@ function BoardContextMenu({ menu, snapshot, scope, onClose, onFit, onArrange, on
         </>}
         {unit && <>
             <div className="board-context-menu__label">{unit.qualifiedName}</div>
+            <button role="menuitem" onClick={() => { onPinOverlay(node!.id); onClose(); }}>Pin overlay note (C)</button>
             <button role="menuitem" onClick={() => createNote(unit.id)}>Add note attached here</button>
             <button role="menuitem" onClick={() => { onFindRefs(unit.id); onClose(); }}>Find references</button>
             <button role="menuitem" onClick={() => {
@@ -1454,6 +1754,7 @@ function BoardContextMenu({ menu, snapshot, scope, onClose, onFit, onArrange, on
         </>}
         {(data?.kind === 'ref' || data?.kind === 'instance') && <>
             <div className="board-context-menu__label">{data.target}</div>
+            <button role="menuitem" onClick={() => { onPinOverlay(node!.id); onClose(); }}>Pin overlay note (C)</button>
             {data.flowId && <button role="menuitem" onClick={() => { onEnterFlow(data.flowId!); onClose(); }}>Open flow</button>}
             {!data.broken && <button role="menuitem" onClick={() => { onGoTo(data.target!); onClose(); }}>Go to definition</button>}
             {!data.broken && <button role="menuitem" onClick={() => { onFindRefs(data.target!); onClose(); }}>Find references</button>}
@@ -1492,6 +1793,7 @@ function BoardContextMenu({ menu, snapshot, scope, onClose, onFit, onArrange, on
         </>}
         {data?.kind === 'flow' && <>
             <div className="board-context-menu__label">flows/{data.flowId}</div>
+            <button role="menuitem" onClick={() => { onPinOverlay(node!.id); onClose(); }}>Pin overlay note (C)</button>
             <button role="menuitem" onClick={() => { onEnterFlow(data.flowId!); onClose(); }}>Open flow</button>
             <button role="menuitem" onClick={() => { onFindRefs(data.flowId!); onClose(); }}>Find references</button>
             <button role="menuitem" className="danger" onClick={() => act({ kind: 'deleteFlow', id: data.flowId })}>Delete flow…</button>
@@ -1866,6 +2168,13 @@ function HarnessApp() {
     const [liveConsentOpen, setLiveConsentOpen] = useState(false);
     const [showAllContext, setShowAllContext] = useState(false);
     const [activeContextNodes, setActiveContextNodes] = useState<string[]>([]);
+    const [annotateMode, setAnnotateMode] = useState(false);
+    const [overlayVisibility, setOverlayVisibility] = useState<OverlayVisibility>('expanded');
+    const [composerNodeId, setComposerNodeId] = useState<string | null>(null);
+    const [openThreadNodeId, setOpenThreadNodeId] = useState<string | null>(null);
+    const [collapsedNodeIds, setCollapsedNodeIds] = useState<ReadonlySet<string>>(() => new Set());
+    const [activeActivity, setActiveActivity] = useState<AgentActivityEvent | null>(null);
+    const activityTimer = useRef<number | null>(null);
     const [inspectorWidth, setInspectorWidth] = useState(360);
     const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
     const [inspectorNodeId, setInspectorNodeId] = useState<string | null>(null);
@@ -2130,11 +2439,35 @@ function HarnessApp() {
             if (data.type === 'usageSummary') {
                 setUsage(data.summary);
             }
+            if (data.type === 'agentActivity') {
+                if (activityTimer.current !== null) {
+                    window.clearTimeout(activityTimer.current);
+                    activityTimer.current = null;
+                }
+                if (data.activity.phase === 'idle') {
+                    setActiveActivity(null);
+                } else {
+                    setActiveActivity(data.activity);
+                    const ttl = data.activity.ttlMs ?? 5000;
+                    if (ttl > 0) {
+                        activityTimer.current = window.setTimeout(() => {
+                            activityTimer.current = null;
+                            setActiveActivity(null);
+                        }, ttl);
+                    }
+                }
+            }
         };
         window.addEventListener('message', onMessage);
         vscode?.postMessage({ type: 'ready' });
         vscode?.postMessage({ type: 'usageRequest' });
-        return () => window.removeEventListener('message', onMessage);
+        return () => {
+            window.removeEventListener('message', onMessage);
+            if (activityTimer.current !== null) {
+                window.clearTimeout(activityTimer.current);
+                activityTimer.current = null;
+            }
+        };
     }, []);
 
     useEffect(() => {
@@ -2332,10 +2665,33 @@ function HarnessApp() {
     const endpointOf = (nodeId: string, handle: string | null | undefined) =>
         nodeId === '__input' || nodeId === '__output' ? handle ?? '' : `${nodeId}.${handle ?? 'out'}`;
 
+    const openOverlayComposer = (nodeId: string) => {
+        setAnnotateMode(false);
+        setComposerNodeId(nodeId);
+        setOpenThreadNodeId(nodeId);
+        setCollapsedNodeIds(cur => {
+            if (!cur.has(nodeId)) return cur;
+            const next = new Set(cur);
+            next.delete(nodeId);
+            return next;
+        });
+    };
+
     useEffect(() => {
         const onKey = (event: KeyboardEvent) => {
             const target = event.target as HTMLElement | null;
-            if (target?.matches('input, textarea, [contenteditable="true"]') || target?.closest('.cm-editor') || paletteOpen || adding || healthOpen || usageOpen) return;
+            if (
+                target?.matches('input, textarea, select, [contenteditable="true"]')
+                || target?.closest('.cm-editor')
+                || paletteOpen
+                || adding
+                || healthOpen
+                || usageOpen
+                || liveConsentOpen
+                || Boolean(boardMenu)
+                || llamaModalOpen
+                || Boolean(diagramExport)
+            ) return;
             if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'g') {
                 event.preventDefault();
                 groupSelection();
@@ -2383,6 +2739,33 @@ function HarnessApp() {
                     event.preventDefault();
                     post({ kind: 'deleteItems', ids: selectedNodes.map(n => n.id), prompt: true });
                 }
+            } else if (event.key === 'Escape' && (composerNodeId || annotateMode)) {
+                event.preventDefault();
+                setComposerNodeId(null);
+                setAnnotateMode(false);
+                setCommandResult('Exited annotate mode.');
+            } else if (event.key.toLowerCase() === 'c' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+                event.preventDefault();
+                if (selected && isAnnotatableNodeKind(selected.data.kind)) {
+                    const targetId = annotationTargetForNode(selected.id, selected.data);
+                    openOverlayComposer(selected.id);
+                    setCommandResult(`Annotating ${targetId} — Enter to pin, Esc to cancel.`);
+                } else {
+                    setAnnotateMode(cur => {
+                        const next = !cur;
+                        setCommandResult(next ? 'Annotate mode ON — click any node to pin a note (Esc to exit).' : 'Annotate mode OFF.');
+                        return next;
+                    });
+                }
+            } else if (event.key.toLowerCase() === 'o' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+                event.preventDefault();
+                setOpenThreadNodeId(null);
+                setCollapsedNodeIds(new Set());
+                setOverlayVisibility(cur => {
+                    const next: OverlayVisibility = cur === 'expanded' ? 'badges' : cur === 'badges' ? 'hidden' : 'expanded';
+                    setCommandResult(`Annotation overlays: ${next}.`);
+                    return next;
+                });
             } else if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
                 event.preventDefault();
                 if (selected?.data.flowId) enterFlow(selected.data.flowId);
@@ -2478,6 +2861,8 @@ function HarnessApp() {
             }
             items.push({ id: 'lock', group: 'selection', label: `${locked ? 'Unlock' : 'Lock'} ${unit.name}`,
                 run: () => post({ kind: 'setLock', target: unit.id, locked: !locked }) });
+            items.push({ id: 'overlay-note-here', group: 'selection', label: `Pin overlay note on ${unit.name} (C)`,
+                run: () => openOverlayComposer(selected?.id ?? unit.id) });
             items.push({ id: 'note-here', group: 'selection', label: `Add note attached to ${unit.name}`,
                 run: () => {
                     const point = viewCenter();
@@ -2742,6 +3127,108 @@ function HarnessApp() {
         return items;
     }, [adding, snapshot, scope, paletteQuery]);
 
+    const openHumanNotesCount = useMemo(
+        () => (snapshot.notes ?? []).filter(n => n.author === 'human' && (n.status ?? 'open') === 'open').length,
+        [snapshot.notes],
+    );
+
+    const overlayContextValue = useMemo<OverlayContextValue>(() => ({
+        annotateMode,
+        overlayVisibility,
+        composerNodeId,
+        openThreadNodeId,
+        collapsedNodeIds,
+        activeActivity,
+        openComposer: (nodeId: string) => {
+            openOverlayComposer(nodeId);
+        },
+        closeComposer: () => setComposerNodeId(null),
+        toggleThread: (nodeId: string) => {
+            if (overlayVisibility === 'expanded') {
+                setCollapsedNodeIds(cur => {
+                    const next = new Set(cur);
+                    if (next.has(nodeId)) next.delete(nodeId);
+                    else next.add(nodeId);
+                    return next;
+                });
+            } else {
+                setOpenThreadNodeId(cur => cur === nodeId ? null : nodeId);
+            }
+        },
+        createOverlayNote: (targetId: string, body: string, tag?: NoteTag) => {
+            const trimmed = body.trim();
+            if (!trimmed) return;
+            const title = trimmed.slice(0, 48);
+            if (overlayVisibility === 'hidden') {
+                setOverlayVisibility('expanded');
+                setCollapsedNodeIds(new Set());
+            }
+            if (vscode) {
+                vscode.postMessage({
+                    type: 'noteCreate',
+                    revision: snapshot.revision,
+                    mode: 'overlay',
+                    attachedTo: targetId,
+                    title,
+                    body: trimmed,
+                    ...(tag ? { tag } : {}),
+                });
+            } else {
+                const nowIso = new Date().toISOString();
+                const localNote: BoardNote = {
+                    id: `overlay-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                    title,
+                    body: trimmed,
+                    attachedTo: targetId,
+                    mode: 'overlay',
+                    author: 'human',
+                    status: 'open',
+                    ...(tag ? { tag } : {}),
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                };
+                setSnapshot(cur => ({ ...cur, notes: [...(cur.notes ?? []), localNote] }));
+            }
+            setCommandResult(`Pinned overlay note on ${targetId}.`);
+        },
+        replyToNote: (noteId: string, body: string) => {
+            const trimmed = body.trim();
+            if (!trimmed) return;
+            if (vscode) {
+                vscode.postMessage({ type: 'noteReply', revision: snapshot.revision, noteId, body: trimmed });
+            } else {
+                const nowIso = new Date().toISOString();
+                setSnapshot(cur => ({
+                    ...cur,
+                    notes: (cur.notes ?? []).map(n => n.id === noteId ? {
+                        ...n,
+                        status: 'open',
+                        replies: [...(n.replies ?? []), { id: `reply-${Date.now().toString(36)}`, author: 'human', body: trimmed, createdAt: nowIso }],
+                        updatedAt: nowIso,
+                    } : n),
+                }));
+            }
+        },
+        setNoteStatus: (noteId: string, status: NoteStatus) => {
+            if (vscode) {
+                vscode.postMessage({ type: 'noteStatus', revision: snapshot.revision, noteId, status });
+            } else {
+                const nowIso = new Date().toISOString();
+                setSnapshot(cur => ({
+                    ...cur,
+                    notes: (cur.notes ?? []).map(n => n.id === noteId ? { ...n, status, updatedAt: nowIso } : n),
+                }));
+            }
+        },
+        deleteNote: (noteId: string) => {
+            if (vscode) {
+                vscode.postMessage({ type: 'noteDelete', revision: snapshot.revision, noteId });
+            } else {
+                setSnapshot(cur => ({ ...cur, notes: (cur.notes ?? []).filter(n => n.id !== noteId) }));
+            }
+        },
+    }), [annotateMode, overlayVisibility, composerNodeId, openThreadNodeId, collapsedNodeIds, activeActivity, snapshot.revision]);
+
     return (
         <main className="harness-shell" style={{ '--inspector-width': `${effectiveInspectorWidth}px` } as React.CSSProperties}>
             <header className="harness-topbar">
@@ -2784,6 +3271,59 @@ function HarnessApp() {
                     )}
                     <button className="harness-library-toggle" aria-pressed={libraryOpen} onClick={() => setLibraryOpen(open => !open)}>Library</button>
                     <button className="harness-health-toggle" aria-pressed={healthOpen} onClick={() => setHealthOpen(open => !open)}>Health</button>
+                    <button
+                        type="button"
+                        className="harness-annotate-toggle"
+                        data-testid="annotate-mode-toggle"
+                        aria-pressed={annotateMode}
+                        title="Quick-annotate nodes (press C): click any node to pin an overlay comment for the agent"
+                        onClick={() => {
+                            if (selected && isAnnotatableNodeKind(selected.data.kind) && !annotateMode) {
+                                openOverlayComposer(selected.id);
+                            } else {
+                                setAnnotateMode(cur => !cur);
+                            }
+                        }}
+                    >
+                        ✎ Annotate [C]
+                    </button>
+                    <button
+                        type="button"
+                        className="harness-overlay-toggle"
+                        data-testid="overlay-visibility-toggle"
+                        title="Cycle annotation overlay display: expanded → badges → hidden (O)"
+                        onClick={() => {
+                            setOpenThreadNodeId(null);
+                            setCollapsedNodeIds(new Set());
+                            setOverlayVisibility(cur => cur === 'expanded' ? 'badges' : cur === 'badges' ? 'hidden' : 'expanded');
+                        }}
+                    >
+                        Overlays: {overlayVisibility}
+                    </button>
+                    {openHumanNotesCount > 0 && (
+                        <button
+                            type="button"
+                            className="harness-copy-notes-btn"
+                            data-testid="copy-open-notes-btn"
+                            title="Copy all open human annotations as a compact prompt for your frontier LLM"
+                            onClick={() => {
+                                const digest = formatOpenNotesPrompt(snapshot.notes ?? []);
+                                const clipboardApi = window.navigator?.clipboard;
+                                if (!clipboardApi?.writeText) {
+                                    setCommandResult('Clipboard unavailable — unable to copy open annotations.');
+                                    return;
+                                }
+                                void Promise.resolve()
+                                    .then(() => clipboardApi.writeText(digest))
+                                    .then(
+                                        () => setCommandResult(`Copied ${openHumanNotesCount} open annotation(s) for agent prompt.`),
+                                        () => setCommandResult('Clipboard write failed — unable to copy open annotations.'),
+                                    );
+                            }}
+                        >
+                            Copy Notes ({openHumanNotesCount})
+                        </button>
+                    )}
                     <div className="harness-flow-controls">
                         <button
                             type="button"
@@ -2844,6 +3384,11 @@ function HarnessApp() {
                 <div className="harness-status">
                     <span>{snapshot.documents.length} nodes</span>
                     {noteCount > 0 && <span>{noteCount} note{noteCount === 1 ? '' : 's'}</span>}
+                    {activeActivity && activeActivity.phase !== 'idle' && (
+                        <span className="status-agent-activity" data-testid="status-agent-activity">
+                            AGENT · {activeActivity.phase}{activeActivity.label ? ` · ${activeActivity.label}` : ''}
+                        </span>
+                    )}
                     {selectedNodes.length > 0 && <span>{selectedNodes.length} selected</span>}
                     {(() => {
                         const badge = formatConcurrencyBadge(
@@ -2925,8 +3470,9 @@ function HarnessApp() {
                 }}
             />}
             <ScopeContext.Provider value={scope.flow}>
+            <OverlayContext.Provider value={overlayContextValue}>
             <section
-                className={`harness-canvas ${libraryOpen ? 'harness-canvas--library' : ''} ${inspectorDocked ? 'harness-canvas--inspector' : ''}`}
+                className={`harness-canvas ${libraryOpen ? 'harness-canvas--library' : ''} ${inspectorDocked ? 'harness-canvas--inspector' : ''} ${annotateMode ? 'harness-canvas--annotate-mode' : ''}`}
                 aria-label="Python project graph"
                 onMouseMove={event => { pointer.current = flow.current?.screenToFlowPosition({ x: event.clientX, y: event.clientY }) ?? null; }}
                 onDragOver={event => { if (event.dataTransfer.types.includes('application/slate-target')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }}
@@ -2943,6 +3489,12 @@ function HarnessApp() {
                     if (point) openAdd(point);
                 }}
             >
+                {annotateMode && (
+                    <div className="harness-annotate-banner" data-testid="annotate-mode-banner" role="status">
+                        <span>ANNOTATE MODE · Click any node to pin a note for the agent</span>
+                        <button type="button" onClick={() => setAnnotateMode(false)}>Exit [Esc]</button>
+                    </div>
+                )}
                 {graph.nodes.length === 0 && <div className="harness-empty">{scope.flow
                     ? 'Empty flow: press Tab or double-click to add a node, then wire it to the group input and output.'
                     : 'Right-click the canvas → New node file… to start, or drag from the library.'}</div>}
@@ -2953,6 +3505,10 @@ function HarnessApp() {
                     onNodesChange={onNodesChange}
                     onInit={instance => { flow.current = instance; instance.fitView({ padding: 0.2 }); }}
                     onNodeClick={(_, node) => {
+                        if (annotateMode && isAnnotatableNodeKind(node.data.kind)) {
+                            openOverlayComposer(node.id);
+                            return;
+                        }
                         // A later single click can reopen details after a source double-click.
                         if (selected?.id === node.id && inspectorNodeId !== node.id && node.data.kind !== 'group' && node.data.kind !== 'folder') {
                             if (inspectorTimer.current) window.clearTimeout(inspectorTimer.current);
@@ -3051,6 +3607,7 @@ function HarnessApp() {
                     <Controls showInteractive={false} />
                 </ReactFlow>
             </section>
+            </OverlayContext.Provider>
             </ScopeContext.Provider>
             {searchQuery && (
                 <section className="harness-search-results" aria-label={`Search results for ${searchQuery}`}>
@@ -3132,6 +3689,9 @@ function HarnessApp() {
                 onGoTo={goTo}
                 onFindRefs={findReferences}
                 onAdd={(x, y) => openAdd({ x, y })}
+                onPinOverlay={nodeId => {
+                    openOverlayComposer(boardMenu?.node?.id ?? nodeId);
+                }}
                 onClose={() => setBoardMenu(null)}
                 onFit={() => flow.current?.fitView({ padding: 0.2, duration: 300 })}
                 onArrange={() => void autoArrange(false)}

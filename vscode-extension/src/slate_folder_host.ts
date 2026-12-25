@@ -2,8 +2,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
+import { withFileLock } from './atomic_fs';
 import { FLOWS_DIR, flowIdForPath, MAIN_FLOW, migrateRootOccurrences, parseFlow, pathForFlowId, serializeFlow, unitSignature, type CallableSignature } from './flow';
-import type { CanvasRef, HarnessDocument, HarnessFlow, LibraryDocument, SlateFlow } from './harness_protocol';
+import type { CanvasRef, HarnessDocument, HarnessFlow, LibraryDocument, Point, SlateFlow } from './harness_protocol';
 import { getLanguageAdapter } from './language_adapter';
 import { computeContentHash, getUserCacheStorageDir, IncrementalWorkspaceCache, SLATE_CACHE_LOGIC_VERSION } from './incremental_cache';
 import { inferLanguageFromPath, tryNormalizeLanguage, type CanonicalLanguage } from './language_types';
@@ -16,9 +17,70 @@ import {
     serializePairedNode,
 } from './node_storage';
 import {
-    assertSafeNodeId, CONFIG_PATH, emptyLayout, indexNode, LAYOUT_PATH, NODES_DIR, nodeIdForPath, parseConfig, parseLayout, parseNode, pathForNodeId,
+    assertSafeNodeId, CONFIG_PATH, emptyLayout, indexNode, LAYOUT_PATH, mergeBoardNotes, NODES_DIR, nodeIdForPath, parseConfig, parseLayout, parseNode, pathForNodeId,
     serializeLayout, SlateConfig, SlateLayout, SlateNode,
 } from './slate_folder';
+
+function cloneLayout(layout: SlateLayout): SlateLayout {
+    return JSON.parse(JSON.stringify(layout)) as SlateLayout;
+}
+
+function applyPointDelta(
+    latestMap: Record<string, Point>,
+    baseMap: Record<string, Point>,
+    nextMap: Record<string, Point>,
+): Record<string, Point> {
+    const merged: Record<string, Point> = { ...latestMap };
+    for (const key of Object.keys(baseMap)) {
+        if (!(key in nextMap)) delete merged[key];
+    }
+    for (const [key, pt] of Object.entries(nextMap)) {
+        const prev = baseMap[key];
+        if (!prev || prev.x !== pt.x || prev.y !== pt.y) {
+            merged[key] = pt;
+        }
+    }
+    return merged;
+}
+
+function mergeFlowPositions(
+    latestFlows: SlateLayout['flowPositions'],
+    baseFlows: SlateLayout['flowPositions'],
+    nextFlows: SlateLayout['flowPositions'],
+): SlateLayout['flowPositions'] {
+    const mergedFlowPositions: SlateLayout['flowPositions'] = {};
+    for (const [flowKey, entries] of Object.entries(latestFlows)) {
+        mergedFlowPositions[flowKey] = { ...entries };
+    }
+    for (const flowKey of Object.keys(baseFlows)) {
+        if (!(flowKey in nextFlows)) delete mergedFlowPositions[flowKey];
+    }
+    for (const [flowKey, nextEntries] of Object.entries(nextFlows)) {
+        const mergedEntries = applyPointDelta(
+            latestFlows[flowKey] ?? {},
+            baseFlows[flowKey] ?? {},
+            nextEntries,
+        );
+        if (Object.keys(mergedEntries).length > 0) {
+            mergedFlowPositions[flowKey] = mergedEntries;
+        } else {
+            delete mergedFlowPositions[flowKey];
+        }
+    }
+    return mergedFlowPositions;
+}
+
+function mergeLayouts(latest: SlateLayout, base: SlateLayout, next: SlateLayout): SlateLayout {
+    return {
+        ...latest,
+        notes: mergeBoardNotes(latest.notes, base.notes, next.notes),
+        refs: next.refs,
+        placeholders: next.placeholders,
+        positions: applyPointDelta(latest.positions, base.positions, next.positions),
+        mapPositions: applyPointDelta(latest.mapPositions, base.mapPositions, next.mapPositions),
+        flowPositions: mergeFlowPositions(latest.flowPositions, base.flowPositions, next.flowPositions),
+    };
+}
 
 export interface FolderIndex {
     config: SlateConfig;
@@ -32,6 +94,7 @@ export interface FolderIndex {
 /** Filesystem side of the decoupled slate/ folder. The panel owns the webview. */
 export class SlateFolderHost {
     layout: SlateLayout = emptyLayout();
+    private lastSyncedLayout: SlateLayout = emptyLayout();
     private deferredRefs: CanvasRef[] = [];
     private pendingUnindexedRefs = false;
     private layoutVersion: number | null = null;
@@ -193,6 +256,7 @@ export class SlateFolderHost {
         }
         if (includeLayout) {
             this.lastLayoutText = replacements.get(LAYOUT_PATH) ?? this.lastLayoutText;
+            this.lastSyncedLayout = cloneLayout(this.layout);
         }
     }
 
@@ -421,6 +485,7 @@ export class SlateFolderHost {
             this.pendingUnindexedRefs = false;
             // In place, so actions holding `layout` keep writing the live object.
             Object.assign(this.layout, parseLayout(layoutFile?.text));
+            this.lastSyncedLayout = cloneLayout(this.layout);
         } catch (error) {
             throw new Error(`${LAYOUT_PATH}: ${(error as Error).message}`);
         }
@@ -507,23 +572,26 @@ export class SlateFolderHost {
         const dirty = this.isDirty(LAYOUT_PATH);
         const file = await this.read(LAYOUT_PATH);
         this.observedDiskLayoutText = dirty ? undefined : (file?.text ?? null);
-        if (!file) return;
+        if (!file) {
+            this.lastSyncedLayout = emptyLayout();
+            return;
+        }
         const latest = parseLayout(file.text);
         if (latest.refs.length > 0 && file.version !== this.layoutVersion) {
             this.pendingUnindexedRefs = true;
         }
         this.deferredRefs = latest.refs;
-        const mergedFlowPositions: SlateLayout['flowPositions'] = { ...this.layout.flowPositions };
-        for (const [flowId, entries] of Object.entries(latest.flowPositions)) {
-            mergedFlowPositions[flowId] = { ...(mergedFlowPositions[flowId] ?? {}), ...entries };
-        }
+        const mergedPositions = applyPointDelta(latest.positions, this.lastSyncedLayout.positions, this.layout.positions);
+        const mergedMapPositions = applyPointDelta(latest.mapPositions, this.lastSyncedLayout.mapPositions, this.layout.mapPositions);
+        const mergedFlowPositions = mergeFlowPositions(latest.flowPositions, this.lastSyncedLayout.flowPositions, this.layout.flowPositions);
         Object.assign(this.layout, {
             ...latest,
             refs: [],
-            positions: { ...this.layout.positions, ...latest.positions },
-            mapPositions: { ...this.layout.mapPositions, ...latest.mapPositions },
+            positions: mergedPositions,
+            mapPositions: mergedMapPositions,
             flowPositions: mergedFlowPositions,
         });
+        this.lastSyncedLayout = cloneLayout(latest);
     }
 
     layoutText(): string {
@@ -532,17 +600,61 @@ export class SlateFolderHost {
     }
 
     async writeLayout(): Promise<void> {
-        const text = this.layoutText();
-        const prevLast = this.lastLayoutText;
+        const layoutUri = this.uri(LAYOUT_PATH);
         const observedDiskText = this.observedDiskLayoutText;
         this.observedDiskLayoutText = undefined;
-        this.lastLayoutText = text;
-        try {
-            await this.writeText(this.uri(LAYOUT_PATH), text, observedDiskText);
-        } catch (error) {
-            this.lastLayoutText = prevLast;
-            throw error;
+
+        const serializeWithDeferredRefs = (layout: SlateLayout): string => {
+            const refs = [...this.deferredRefs, ...layout.refs.filter(ref => !this.deferredRefs.some(item => item.id === ref.id))];
+            return serializeLayout({ ...layout, refs });
+        };
+
+        if (this.root.scheme !== 'file') {
+            const nextLayout = cloneLayout(this.layout);
+            const text = serializeWithDeferredRefs(nextLayout);
+            const prevLast = this.lastLayoutText;
+            this.lastLayoutText = text;
+            try {
+                await this.writeText(layoutUri, text, observedDiskText);
+                this.lastSyncedLayout = nextLayout;
+            } catch (error) {
+                this.lastLayoutText = prevLast;
+                throw error;
+            }
+            return;
         }
+
+        const lockPath = path.join(this.root.fsPath, '.slate', '.layout.lock');
+        await withFileLock(lockPath, async () => {
+            let latestDiskText: string | null | undefined = observedDiskText;
+            let latestLayout: SlateLayout | null = null;
+            if (!this.isDirty(LAYOUT_PATH)) {
+                try {
+                    const diskText = new TextDecoder().decode(await vscode.workspace.fs.readFile(layoutUri));
+                    latestDiskText = diskText;
+                    latestLayout = parseLayout(diskText);
+                } catch (err) {
+                    const code = (err as { code?: string })?.code;
+                    latestDiskText = (code === 'ENOENT' || code === 'FileNotFound') ? null : undefined;
+                    latestLayout = null;
+                }
+            }
+
+            const merged = latestLayout
+                ? mergeLayouts(latestLayout, this.lastSyncedLayout, this.layout)
+                : cloneLayout(this.layout);
+            const text = serializeWithDeferredRefs(merged);
+            const prevLast = this.lastLayoutText;
+            this.lastLayoutText = text;
+            try {
+                await this.writeText(layoutUri, text, latestDiskText);
+                Object.assign(this.layout, merged);
+                this.lastSyncedLayout = cloneLayout(merged);
+            } catch (error) {
+                this.lastLayoutText = prevLast;
+                throw error;
+            }
+        });
     }
 
     private async writeText(uri: vscode.Uri, text: string, observedDiskText?: string | null): Promise<void> {

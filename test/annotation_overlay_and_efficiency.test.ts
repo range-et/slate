@@ -1,0 +1,688 @@
+import * as fs from 'fs/promises';
+import * as http from 'http';
+import * as os from 'os';
+import * as path from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { buildGraph } from '../src/harness/graph';
+import type { AgentActivityEvent, BoardNote, HarnessSnapshot } from '../vscode-extension/src/harness_protocol';
+import {
+    generateBridgeToken,
+    LIVE_BRIDGE_TOKEN_HEADER,
+    verifyBridgeToken,
+    writeLiveBridgeRecord,
+} from '../vscode-extension/src/live_bridge';
+import { MCP_SCHEMA_TOKENS_EST, MCP_TOOLS, SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
+import { mergeBoardNotes, parseLayout, serializeLayout } from '../vscode-extension/src/slate_model';
+
+describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
+    let tmpDir: string;
+    let server: SlateMcpServer;
+
+    beforeEach(async () => {
+        tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-overlay-'));
+        await fs.mkdir(path.join(tmpDir, 'slate', 'nodes'), { recursive: true });
+        await fs.mkdir(path.join(tmpDir, 'slate', 'flows'), { recursive: true });
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'slate.json'),
+            JSON.stringify({ slate: 3, name: 'overlay_demo', language: 'python', compile: { outDir: 'src' } }, null, 2),
+        );
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'layout.json'),
+            JSON.stringify({ positions: { clamp: { x: 100, y: 120 } }, notes: [] }, null, 2),
+        );
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'nodes', 'clamp.json'),
+            JSON.stringify({
+                slate: 3,
+                name: 'clamp',
+                intent: 'Clamp value to bounds',
+                contract: 'lower <= upper',
+                locked: false,
+                code: ['def clamp(value: int, lower: int, upper: int) -> int:', '    return max(lower, min(upper, value))'],
+            }, null, 2),
+        );
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'nodes', 'scale.json'),
+            JSON.stringify({
+                slate: 3,
+                name: 'scale',
+                intent: 'Scale integer',
+                contract: '',
+                locked: false,
+                code: ['def scale(x: int, factor: int) -> int:', '    return x * factor'],
+            }, null, 2),
+        );
+        await fs.writeFile(
+            path.join(tmpDir, 'slate', 'nodes', 'double.json'),
+            JSON.stringify({
+                slate: 3,
+                name: 'double',
+                intent: 'Double value',
+                contract: '',
+                locked: false,
+                code: ['def double(x: int) -> int:', '    return x * 2'],
+            }, null, 2),
+        );
+        server = new SlateMcpServer(tmpDir, undefined, { isTrusted: true });
+    });
+
+    afterEach(async () => {
+        server.close();
+        await fs.rm(tmpDir, { recursive: true, force: true });
+    });
+
+    describe('Layout persistence & concurrent three-way note merge', () => {
+        it('round-trips overlay note metadata while keeping legacy board notes unchanged', () => {
+            const legacy: BoardNote = { id: 'b1', title: 'Legacy', body: 'Board card', attachedTo: 'clamp' };
+            const overlay: BoardNote = {
+                id: 'o1',
+                title: 'Handle NaN',
+                body: 'Handle NaN inputs cleanly',
+                attachedTo: 'clamp',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+                tag: 'fix',
+                replies: [{ id: 'r1', author: 'agent', body: 'Added guard', createdAt: '2026-12-24T00:00:00.000Z' }],
+                createdAt: '2026-12-24T00:00:00.000Z',
+                updatedAt: '2026-12-24T00:01:00.000Z',
+            };
+            const text = serializeLayout({
+                positions: {},
+                notes: [legacy, overlay],
+                refs: [],
+                placeholders: [],
+                mapPositions: {},
+                flowPositions: {},
+            });
+            const parsed = parseLayout(text);
+            expect(parsed.notes).toEqual([legacy, overlay]);
+            expect(Object.keys(parsed.notes[0])).toEqual(['id', 'title', 'body', 'attachedTo']);
+        });
+
+        it('mergeBoardNotes preserves concurrently added human notes while applying updates and deletes', () => {
+            const base: BoardNote[] = [
+                { id: 'n1', title: 'Keep', body: 'a', attachedTo: 'clamp' },
+                { id: 'n2', title: 'Delete me', body: 'b', attachedTo: 'scale' },
+            ];
+            const latest: BoardNote[] = [
+                ...base,
+                { id: 'human-mid-run', title: 'Watch edge case', body: 'Handle 0', attachedTo: 'clamp', mode: 'overlay', author: 'human', status: 'open' },
+            ];
+            const next: BoardNote[] = [
+                { id: 'n1', title: 'Updated', body: 'a2', attachedTo: 'clamp' },
+                { id: 'agent-new', title: 'Agent note', body: 'done', attachedTo: 'double', author: 'agent' },
+            ];
+            const merged = mergeBoardNotes(latest, base, next);
+            expect(merged.map(n => n.id)).toEqual(['n1', 'human-mid-run', 'agent-new']);
+            expect(merged[0].title).toBe('Updated');
+            expect(merged[1].body).toBe('Handle 0');
+        });
+
+        it('mergeBoardNotes does not resurrect notes deleted concurrently by a human', () => {
+            const base: BoardNote[] = [
+                { id: 'n1', title: 'Keep', body: 'a', attachedTo: 'clamp' },
+                { id: 'n2', title: 'Human will delete', body: 'old', attachedTo: 'scale', mode: 'overlay', author: 'human', status: 'open' },
+            ];
+            // Human deleted n2 while agent was working
+            const latest: BoardNote[] = [
+                { id: 'n1', title: 'Keep', body: 'a', attachedTo: 'clamp' },
+            ];
+            // Agent did not modify n2 (still identical to base) and added n3
+            const next: BoardNote[] = [
+                { id: 'n1', title: 'Keep updated', body: 'a2', attachedTo: 'clamp' },
+                { id: 'n2', title: 'Human will delete', body: 'old', attachedTo: 'scale', mode: 'overlay', author: 'human', status: 'open' },
+                { id: 'n3', title: 'Agent added', body: 'new', attachedTo: 'double', author: 'agent' },
+            ];
+            const merged = mergeBoardNotes(latest, base, next);
+            expect(merged.map(n => n.id)).toEqual(['n1', 'n3']);
+            expect(merged.some(n => n.id === 'n2')).toBe(false);
+        });
+
+        it('mergeBoardNotes unions concurrent human and agent replies on the same note', () => {
+            const seedReply = { id: 'r0', author: 'human' as const, body: 'Initial question', createdAt: '2026-12-24T00:00:00.000Z' };
+            const humanReply = { id: 'r-human', author: 'human' as const, body: 'Also check negative inputs', createdAt: '2026-12-24T00:01:00.000Z' };
+            const agentReply = { id: 'r-agent', author: 'agent' as const, body: 'Added lower > upper guard', createdAt: '2026-12-24T00:01:05.000Z' };
+            const base: BoardNote[] = [
+                { id: 'n1', title: 'Thread', body: 'Check bounds', attachedTo: 'clamp', mode: 'overlay', author: 'human', status: 'open', replies: [seedReply] },
+            ];
+            const latest: BoardNote[] = [
+                { id: 'n1', title: 'Thread', body: 'Check bounds', attachedTo: 'clamp', mode: 'overlay', author: 'human', status: 'open', replies: [seedReply, humanReply] },
+            ];
+            const next: BoardNote[] = [
+                { id: 'n1', title: 'Thread', body: 'Check bounds', attachedTo: 'clamp', mode: 'overlay', author: 'human', status: 'addressed', replies: [seedReply, agentReply] },
+            ];
+            const merged = mergeBoardNotes(latest, base, next);
+            expect(merged).toHaveLength(1);
+            const replyIds = (merged[0].replies ?? []).map(r => r.id);
+            expect(replyIds).toContain('r0');
+            expect(replyIds).toContain('r-human');
+            expect(replyIds).toContain('r-agent');
+            expect(replyIds).toHaveLength(3);
+        });
+    });
+
+    describe('buildGraph overlay attachment', () => {
+        it('pins overlay notes onto target nodes without spawning standalone note cards or dotted edges', () => {
+            const snapshot: HarnessSnapshot = {
+                projectName: 'demo',
+                revision: 1,
+                documents: [
+                    {
+                        id: 'node:clamp',
+                        path: 'slate/nodes/clamp.json',
+                        sourceHash: 'sha256:abc',
+                        valid: true,
+                        stale: false,
+                        diagnostics: [],
+                        units: [{
+                            id: 'clamp',
+                            identity: 'durable',
+                            kind: 'function',
+                            name: 'clamp',
+                            qualifiedName: 'clamp',
+                            parentId: null,
+                            ranges: { name: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, declaration: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } } },
+                            annotation: { intent: 'Clamp value' },
+                            decorators: [],
+                            signature: 'def clamp(x: int) -> int',
+                        }],
+                    },
+                ],
+                notes: [
+                    { id: 'board-1', title: 'Board Card', body: 'Stays separate', attachedTo: 'clamp' },
+                    { id: 'ov-1', title: 'Pin', body: 'Check lower > upper', attachedTo: 'clamp', mode: 'overlay', author: 'human', status: 'open', tag: 'fix' },
+                ],
+                layout: {},
+            };
+            const built = buildGraph(snapshot);
+            const clampNode = built.nodes.find(n => n.id === 'clamp');
+            expect(clampNode?.data.annotations).toHaveLength(1);
+            expect(clampNode?.data.annotations?.[0].id).toBe('ov-1');
+            // Standalone board card still exists, overlay does not become a separate node
+            expect(built.nodes.some(n => n.id === 'board-1')).toBe(true);
+            expect(built.nodes.some(n => n.id === 'ov-1')).toBe(false);
+            // Only the legacy board note draws a dotted note edge
+            expect(built.edges.some(e => e.id === 'note:board-1:clamp')).toBe(true);
+            expect(built.edges.some(e => e.id === 'note:ov-1:clamp')).toBe(false);
+        });
+    });
+
+    describe('MCP token efficiency', () => {
+        it('keeps slimmed MCP tool schema compact across all 30 tools and returns compact single-line JSON', async () => {
+            expect(MCP_TOOLS).toHaveLength(30);
+            expect(MCP_SCHEMA_TOKENS_EST).toBeLessThan(5500);
+            const res = await server.callTool('slate_find', { scope: 'nodes', compact: true });
+            expect(res.isError).toBe(false);
+            const raw = res.content[0].text;
+            expect(raw).not.toContain('\n  ');
+            const parsed = JSON.parse(raw);
+            expect(parsed.ok).toBe(true);
+            expect(parsed.nodes).toHaveLength(3);
+            expect(parsed.nodes[0].path).toBeUndefined();
+            expect(parsed.nodes[0].locked).toBeUndefined();
+        });
+
+        it('validates recursively that every MCP_TOOLS object schema with required defines every required key in properties', () => {
+            const violations: string[] = [];
+            const visit = (schema: unknown, pathLabel: string): void => {
+                if (!schema || typeof schema !== 'object') return;
+                if (Array.isArray(schema)) {
+                    schema.forEach((item, idx) => visit(item, `${pathLabel}[${idx}]`));
+                    return;
+                }
+                const obj = schema as Record<string, unknown>;
+                if (Array.isArray(obj.required)) {
+                    const props = (obj.properties && typeof obj.properties === 'object' && !Array.isArray(obj.properties))
+                        ? (obj.properties as Record<string, unknown>)
+                        : undefined;
+                    if (!props) {
+                        violations.push(`${pathLabel}: declares required [${obj.required.join(', ')}] without properties`);
+                    } else {
+                        for (const reqKey of obj.required) {
+                            if (typeof reqKey !== 'string' || !(reqKey in props)) {
+                                violations.push(`${pathLabel}: required key "${String(reqKey)}" missing from properties`);
+                            }
+                        }
+                    }
+                }
+                if (obj.properties && typeof obj.properties === 'object' && !Array.isArray(obj.properties)) {
+                    for (const [k, v] of Object.entries(obj.properties as Record<string, unknown>)) {
+                        visit(v, `${pathLabel}.properties.${k}`);
+                    }
+                }
+                if (obj.items !== undefined) visit(obj.items, `${pathLabel}.items`);
+                for (const key of ['oneOf', 'anyOf', 'allOf'] as const) {
+                    if (Array.isArray(obj[key])) visit(obj[key], `${pathLabel}.${key}`);
+                }
+            };
+
+            for (const tool of MCP_TOOLS) {
+                visit(tool.inputSchema, tool.name);
+            }
+            expect(violations).toEqual([]);
+            expect(MCP_SCHEMA_TOKENS_EST).toBeLessThan(5500);
+
+            // Verify slate_place_notes attachedTo allows both string and null (top-level and notes.items)
+            const placeNotes = MCP_TOOLS.find(t => t.name === 'slate_place_notes')!;
+            const topProps = placeNotes.inputSchema.properties as Record<string, any>;
+            expect(topProps.attachedTo.type).toEqual(['string', 'null']);
+            expect(topProps.notes.items.properties.attachedTo.type).toEqual(['string', 'null']);
+
+            // Verify slate_define_stub.stubs.items defines properties including name, signature, intent
+            const defineStub = MCP_TOOLS.find(t => t.name === 'slate_define_stub')!;
+            const stubItems = (defineStub.inputSchema.properties as Record<string, any>).stubs.items;
+            expect(stubItems.properties).toBeDefined();
+            expect(Object.keys(stubItems.properties)).toEqual(expect.arrayContaining(['name', 'signature', 'intent', 'module', 'cases']));
+        });
+
+        it('rejects invalid limit values in slate_find (0, -1, 1.5, NaN)', async () => {
+            for (const badLimit of [0, -1, 1.5, Number.NaN]) {
+                const res = await server.callTool('slate_find', { scope: 'nodes', limit: badLimit });
+                expect(res.isError).toBe(true);
+                expect(res.content[0].text).toContain('slate_find "limit" must be a positive integer.');
+            }
+        });
+
+        it('supports limit and openNotesOnly in slate_find with truncation totals', async () => {
+            await server.callTool('slate_place_notes', {
+                notes: [
+                    { id: 'n-open', title: 'Open', body: 'Fix me', attachedTo: 'clamp', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'n-done', title: 'Done', body: 'Already done', attachedTo: 'scale', mode: 'overlay', author: 'human', status: 'resolved' },
+                ],
+            });
+            const limited = await server.callTool('slate_find', { scope: 'nodes', limit: 2, compact: true });
+            const limParsed = JSON.parse(limited.content[0].text);
+            expect(limParsed.nodes).toHaveLength(2);
+            expect(limParsed.truncated).toBe(true);
+            expect(limParsed.totals.nodes).toBe(3);
+
+            const openOnly = await server.callTool('slate_find', { scope: 'notes', openNotesOnly: true });
+            const openParsed = JSON.parse(openOnly.content[0].text);
+            expect(openParsed.notes.map((n: any) => n.id)).toEqual(['n-open']);
+        });
+
+        it('reports MCP payload token estimates in slate_usage including failed and unknown tool calls', async () => {
+            await server.callTool('slate_find', { scope: 'nodes', compact: true });
+            const failed = await server.callTool('slate_find', { scope: 'nodes', limit: 0 });
+            expect(failed.isError).toBe(true);
+            const unknown = await server.callTool('slate_nonexistent_tool', { foo: 'bar' });
+            expect(unknown.isError).toBe(true);
+
+            const usageRes = await server.callTool('slate_usage', {});
+            const usage = JSON.parse(usageRes.content[0].text);
+            expect(usage.ok).toBe(true);
+            expect(usage.byOperation).toEqual([]);
+            expect(usage.mcp).toBeDefined();
+            expect(usage.mcp.calls).toBeGreaterThanOrEqual(3);
+            expect(usage.mcp.schemaTokensEst).toBe(MCP_SCHEMA_TOKENS_EST);
+            expect(usage.mcp.responseTokensEst).toBeGreaterThan(0);
+
+            const findRow = usage.mcp.byTool.find((r: any) => r.tool === 'slate_find');
+            expect(findRow?.calls).toBe(2);
+            const unknownRow = usage.mcp.byTool.find((r: any) => r.tool === 'slate_nonexistent_tool');
+            expect(unknownRow?.calls).toBe(1);
+            expect(unknownRow?.responseTokensEst).toBeGreaterThan(0);
+        });
+    });
+
+    describe('slate_place_notes strict validation, attachedTo preservation, resolveIds & dedup', () => {
+        it('rejects invalid enums and non-string title/body/attachedTo', async () => {
+            const badCases: Array<Record<string, unknown>> = [
+                { title: 'T', body: 'B', mode: 'bogus' },
+                { title: 'T', body: 'B', author: 'bot' },
+                { title: 'T', body: 'B', status: 'closed' },
+                { title: 'T', body: 'B', tag: 'urgent' },
+                { title: 123, body: 'B' },
+                { title: '   ', body: 'B' },
+                { title: 'T', body: 456 },
+                { title: 'T', body: 'B', attachedTo: 789 },
+                { notes: [{ title: 'T', body: 'B', mode: 'invalid' }] },
+                { notes: [{ title: 'T', body: 'B', author: 'invalid' }] },
+                { notes: [{ title: 'T', body: 'B', status: 'invalid' }] },
+                { notes: [{ title: 'T', body: 'B', tag: 'invalid' }] },
+                { notes: [{ title: 42, body: 'B' }] },
+                { notes: [{ title: 'T', body: 42 }] },
+                { notes: [{ title: 'T', body: 'B', attachedTo: {} }] },
+                { resolveIds: [123] },
+                { resolveIds: ['   '] },
+            ];
+            for (const payload of badCases) {
+                const res = await server.callTool('slate_place_notes', payload);
+                expect(res.isError, `Expected error for ${JSON.stringify(payload)}`).toBe(true);
+            }
+
+            // Seed a note and verify replyTo validation
+            await server.callTool('slate_place_notes', {
+                id: 'n-val',
+                title: 'Validate',
+                body: 'Original',
+                attachedTo: 'clamp',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+            });
+            for (const badReply of [
+                { replyTo: 'n-val', body: 123 },
+                { replyTo: 'n-val', body: '   ' },
+                { replyTo: 'n-val', body: 'ok', status: 'bogus' },
+                { replyTo: 'n-val', body: 'ok', author: 'bogus' },
+            ]) {
+                const res = await server.callTool('slate_place_notes', badReply);
+                expect(res.isError, `Expected error for ${JSON.stringify(badReply)}`).toBe(true);
+            }
+        });
+
+        it('preserves prev.attachedTo on update when omitted and clears only when attachedTo is null', async () => {
+            await server.callTool('slate_place_notes', {
+                id: 'pin-1',
+                title: 'Initial',
+                body: 'Body 1',
+                attachedTo: 'clamp',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+            });
+
+            // Update via top-level args without attachedTo -> must preserve 'clamp'
+            const upd1 = await server.callTool('slate_place_notes', {
+                id: 'pin-1',
+                title: 'Updated top',
+                body: 'Body 2',
+            });
+            expect(upd1.isError).toBe(false);
+            expect(JSON.parse(upd1.content[0].text).notes[0].attachedTo).toBe('clamp');
+
+            // Update via batch notes[] without attachedTo -> must preserve 'clamp'
+            const upd2 = await server.callTool('slate_place_notes', {
+                notes: [{ id: 'pin-1', title: 'Updated batch', body: 'Body 3' }],
+            });
+            expect(upd2.isError).toBe(false);
+            expect(JSON.parse(upd2.content[0].text).notes[0].attachedTo).toBe('clamp');
+
+            // Explicit attachedTo: null detaches it
+            const detached = await server.callTool('slate_place_notes', {
+                id: 'pin-1',
+                title: 'Detached',
+                body: 'Body 4',
+                attachedTo: null,
+            });
+            expect(detached.isError).toBe(false);
+            expect(JSON.parse(detached.content[0].text).notes[0].attachedTo).toBeNull();
+        });
+
+        it('trims resolveIds, reports notFound on partial/total misses, and deduplicates replyTo + resolveIds with final status resolved', async () => {
+            await server.callTool('slate_place_notes', {
+                notes: [
+                    { id: 'n-one', title: 'One', body: 'Fix one', attachedTo: 'clamp', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'n-two', title: 'Two', body: 'Fix two', attachedTo: 'scale', mode: 'overlay', author: 'human', status: 'open' },
+                ],
+            });
+
+            // All-missing resolveIds with no other ops throws clear error
+            const allMissing = await server.callTool('slate_place_notes', { resolveIds: [' ghost-a ', 'ghost-b'] });
+            expect(allMissing.isError).toBe(true);
+            expect(allMissing.content[0].text).toContain('Notes not found: ghost-a, ghost-b');
+
+            // Partial match with padded IDs resolves match and reports notFound
+            const partial = await server.callTool('slate_place_notes', { resolveIds: [' n-two ', 'ghost-c'] });
+            expect(partial.isError).toBe(false);
+            const partialParsed = JSON.parse(partial.content[0].text);
+            expect(partialParsed.notes.map((n: any) => n.id)).toEqual(['n-two']);
+            expect(partialParsed.notes[0].status).toBe('resolved');
+            expect(partialParsed.notFound).toEqual(['ghost-c']);
+
+            // Combined replyTo + resolveIds on the same note: reply applied first, then resolved, deduplicated
+            const combined = await server.callTool('slate_place_notes', {
+                replyTo: 'n-one',
+                body: 'Implemented fix and verified.',
+                resolveIds: [' n-one '],
+            });
+            expect(combined.isError).toBe(false);
+            const combinedParsed = JSON.parse(combined.content[0].text);
+            expect(combinedParsed.notes).toHaveLength(1);
+            expect(combinedParsed.notes[0].id).toBe('n-one');
+            expect(combinedParsed.notes[0].status).toBe('resolved');
+            expect(combinedParsed.notes[0].replies).toHaveLength(1);
+            expect(combinedParsed.notes[0].replies[0].body).toBe('Implemented fix and verified.');
+        });
+    });
+
+    describe('Two-way human annotation loop & live /activity bridge', () => {
+        it('piggybacks open human annotations onto MCP responses (prioritizing touched nodes) and clears after reply/resolve', async () => {
+            // Seed 2 open human annotations on layout.json
+            await server.callTool('slate_place_notes', {
+                notes: [
+                    { id: 'h-clamp', title: 'Clamp bug', body: 'Reject lower > upper', attachedTo: 'clamp', mode: 'overlay', author: 'human', status: 'open', tag: 'fix' },
+                    { id: 'h-scale', title: 'Scale hint', body: 'Support negative factors', attachedTo: 'scale', mode: 'overlay', author: 'human', status: 'open', tag: 'change' },
+                ],
+            });
+
+            // Defining a stub on scale should surface _pendingAnnotations with h-scale prioritized
+            const findRes = await server.callTool('slate_find', { query: 'scale', scope: 'nodes' });
+            const findParsed = JSON.parse(findRes.content[0].text);
+            expect(findParsed._pendingAnnotations).toHaveLength(2);
+            expect(findParsed._pendingAnnotations.map((a: any) => a.id)).toContain('h-clamp');
+            expect(findParsed._pendingAnnotations.map((a: any) => a.id)).toContain('h-scale');
+
+            // Agent replies to h-clamp -> marks it addressed
+            const replyRes = await server.callTool('slate_place_notes', {
+                replyTo: 'h-clamp',
+                body: 'Added ValueError check for lower > upper.',
+            });
+            const replyParsed = JSON.parse(replyRes.content[0].text);
+            expect(replyParsed.ok).toBe(true);
+            expect(replyParsed.notes[0].status).toBe('addressed');
+            expect(replyParsed.notes[0].replies).toHaveLength(1);
+            expect(replyParsed.notes[0].replies[0].author).toBe('agent');
+            // Only h-scale remains open in _pendingAnnotations
+            expect(replyParsed._pendingAnnotations.map((a: any) => a.id)).toEqual(['h-scale']);
+
+            // Batch resolve remaining note -> _pendingAnnotations disappears completely
+            const resolveRes = await server.callTool('slate_place_notes', { resolveIds: ['h-scale'] });
+            const resolveParsed = JSON.parse(resolveRes.content[0].text);
+            expect(resolveParsed.ok).toBe(true);
+            expect(resolveParsed.notes[0].status).toBe('resolved');
+            expect(resolveParsed._pendingAnnotations).toBeUndefined();
+        });
+
+        it('prioritizes touched module/name stubs and flow/instance nodes when _pendingAnnotations overflows >12 notes', async () => {
+            const manyNotes: Array<Record<string, unknown>> = [];
+            for (let i = 0; i < 14; i++) {
+                manyNotes.push({
+                    id: `filler-${i}`,
+                    title: `Filler ${i}`,
+                    body: `Unrelated note ${i}`,
+                    attachedTo: `other_${i}`,
+                    mode: 'overlay',
+                    author: 'human',
+                    status: 'open',
+                });
+            }
+            manyNotes.push({
+                id: 'target-mod-stub',
+                title: 'Module stub note',
+                body: 'Keep norm pure',
+                attachedTo: 'math/norm',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+                tag: 'fix',
+            });
+            manyNotes.push({
+                id: 'target-flow-note',
+                title: 'Flow note',
+                body: 'Wire clamp before scale',
+                attachedTo: 'flow:pipeline',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+                tag: 'change',
+            });
+            manyNotes.push({
+                id: 'target-inst-note',
+                title: 'Instance note',
+                body: 'Clamp bounds check',
+                attachedTo: 'clamp',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+                tag: 'fix',
+            });
+            const seed = await server.callTool('slate_place_notes', { notes: manyNotes });
+            expect(seed.isError).toBe(false);
+
+            // 1. slate_define_stub({ name, module }) prioritizes 'math/norm' note first among 12 items
+            const stubRes = await server.callTool('slate_define_stub', {
+                name: 'norm',
+                module: 'math',
+                signature: 'def norm(x: float) -> float',
+                intent: 'Normalize scalar',
+            });
+            expect(stubRes.isError).toBe(false);
+            const stubParsed = JSON.parse(stubRes.content[0].text);
+            expect(stubParsed._pendingAnnotations).toHaveLength(12);
+            expect(stubParsed._pendingAnnotationsOverflow).toBe(5);
+            expect(stubParsed._pendingAnnotations[0].id).toBe('target-mod-stub');
+
+            // 2. slate_wire_flow({ flow, instances }) prioritizes flow & instance notes first among 12 items
+            const wireRes = await server.callTool('slate_wire_flow', {
+                flow: 'pipeline',
+                inputs: [{ name: 'x', annotation: 'int' }],
+                outputs: [{ name: 'out', annotation: 'int' }],
+                instances: [{ id: 'c1', node: 'clamp' }],
+                wires: [
+                    { from: 'input:x', to: 'c1.value' },
+                    { from: 'c1.return', to: 'output:out' },
+                ],
+            });
+            expect(wireRes.isError).toBe(false);
+            const wireParsed = JSON.parse(wireRes.content[0].text);
+            expect(wireParsed._pendingAnnotations).toHaveLength(12);
+            expect(wireParsed._pendingAnnotationsOverflow).toBe(5);
+            const topTwoIds = wireParsed._pendingAnnotations.slice(0, 2).map((a: any) => a.id);
+            expect(topTwoIds).toContain('target-flow-note');
+            expect(topTwoIds).toContain('target-inst-note');
+        });
+
+        it('emits live activity for module/name stubs, flow wiring, batch/reply notes, and clears to idle on errors', async () => {
+            const received: AgentActivityEvent[] = [];
+            const bridgeServer = new SlateMcpServer(tmpDir, {
+                reportActivity: async event => {
+                    received.push(event);
+                    return true;
+                },
+            }, { isTrusted: true });
+
+            try {
+                // 1. slate_define_stub with separate module + name emits combined 'math/norm'
+                await bridgeServer.callTool('slate_define_stub', {
+                    name: 'norm',
+                    module: 'math',
+                    signature: 'def norm(x: float) -> float',
+                    intent: 'Normalize scalar',
+                });
+                expect(received.some(e => e.phase === 'stubbing' && e.nodeIds?.includes('math/norm'))).toBe(true);
+
+                // 2. slate_wire_flow emits flowId + flow:<id> + instance node IDs
+                received.length = 0;
+                await bridgeServer.callTool('slate_wire_flow', {
+                    flow: 'pipe',
+                    inputs: [{ name: 'x', annotation: 'int' }],
+                    outputs: [{ name: 'y', annotation: 'int' }],
+                    instances: [{ id: 'c1', node: 'clamp' }],
+                });
+                expect(received.some(e =>
+                    e.phase === 'wiring'
+                    && e.flowId === 'pipe'
+                    && e.nodeIds?.includes('pipe')
+                    && e.nodeIds?.includes('flow:pipe')
+                    && e.nodeIds?.includes('clamp')
+                )).toBe(true);
+
+                // 3. slate_place_notes batch & reply emit target attachedTo node IDs
+                received.length = 0;
+                await bridgeServer.callTool('slate_place_notes', {
+                    notes: [{ id: 'ov-act', title: 'Pin', body: 'Check', attachedTo: 'scale', mode: 'overlay', author: 'human', status: 'open' }],
+                });
+                expect(received.some(e => e.phase === 'noting' && e.nodeIds?.includes('scale'))).toBe(true);
+
+                received.length = 0;
+                await bridgeServer.callTool('slate_place_notes', {
+                    replyTo: 'ov-act',
+                    body: 'Checked!',
+                });
+                expect(received.some(e => e.phase === 'noting' && e.nodeIds?.includes('scale'))).toBe(true);
+
+                // 4. Tool error after startActivity emits { phase: 'idle' } so halos never get stuck
+                received.length = 0;
+                const errRes = await bridgeServer.callTool('slate_place_notes', {
+                    replyTo: 'does-not-exist',
+                    body: 'Fail',
+                });
+                expect(errRes.isError).toBe(true);
+                expect(received[0]?.phase).toBe('noting');
+                expect(received[received.length - 1]?.phase).toBe('idle');
+            } finally {
+                bridgeServer.close();
+            }
+        });
+
+        it('emits live activity events via bridge callback and authenticated HTTP /activity endpoint', async () => {
+            const received: AgentActivityEvent[] = [];
+            const bridgeServer = new SlateMcpServer(tmpDir, {
+                reportActivity: async event => {
+                    received.push(event);
+                    return true;
+                },
+            }, { isTrusted: true });
+
+            await bridgeServer.callTool('slate_define_stub', {
+                name: 'norm',
+                signature: 'def norm(x: float) -> float',
+                intent: 'Normalize scalar',
+            });
+            expect(received.some(e => e.phase === 'stubbing' && e.nodeIds?.includes('norm'))).toBe(true);
+            bridgeServer.close();
+
+            // Now verify authenticated HTTP POST /activity over live_bridge
+            const bridgeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-bridge-'));
+            const token = generateBridgeToken();
+            const httpEvents: AgentActivityEvent[] = [];
+            const httpServer = http.createServer((req, res) => {
+                if (req.method === 'POST' && req.url === '/activity' && verifyBridgeToken(req.headers[LIVE_BRIDGE_TOKEN_HEADER], token)) {
+                    let body = '';
+                    req.on('data', chunk => { body += chunk; });
+                    req.on('end', () => {
+                        httpEvents.push(JSON.parse(body));
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end('{"ok":true}');
+                    });
+                    return;
+                }
+                res.writeHead(401);
+                res.end();
+            });
+            await new Promise<void>(resolve => httpServer.listen(0, '127.0.0.1', resolve));
+            const addr = httpServer.address() as { port: number };
+            await writeLiveBridgeRecord(tmpDir, addr.port, token, bridgeDir);
+
+            const httpClientServer = new SlateMcpServer(tmpDir, undefined, { isTrusted: true, bridgeDir });
+            try {
+                await httpClientServer.callTool('slate_define_stub', {
+                    name: 'clip',
+                    signature: 'def clip(x: int) -> int',
+                    intent: 'Clip value',
+                });
+                // Wait briefly for fire-and-forget HTTP POSTs
+                await new Promise(resolve => setTimeout(resolve, 150));
+                expect(httpEvents.some(e => e.phase === 'stubbing' && e.nodeIds?.includes('clip'))).toBe(true);
+            } finally {
+                httpClientServer.close();
+                await new Promise<void>(resolve => httpServer.close(() => resolve()));
+                await fs.rm(bridgeDir, { recursive: true, force: true });
+            }
+        });
+    });
+});

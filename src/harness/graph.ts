@@ -108,6 +108,8 @@ export type SlateNodeData = {
     analytics?: UnitAnalytics;
     /** Class cohesion & coupling metrics for Class-as-Frame nodes (#72). */
     classCohesion?: ClassCohesionMetrics;
+    /** On-node overlay annotations attached to this node (`mode === 'overlay'`). */
+    annotations?: BoardNote[];
 };
 
 function compactOutsideStrings(text: string): string {
@@ -936,6 +938,7 @@ export function buildGraph(
     const saved = savedPositionIds(snapshot, scope);
     if (scope.flow) {
         buildFlow(snapshot, scope.flow, nodes, edges);
+        attachOverlayAnnotations(snapshot, nodes);
         placeUnpositioned(nodes, saved, { flow: true, edges });
         return { nodes, edges };
     }
@@ -986,6 +989,7 @@ export function buildGraph(
                 } satisfies SlateEdgeData,
             });
         }
+        attachOverlayAnnotations(snapshot, nodes);
         return { nodes, edges };
     }
     const allHaveAnalytics = snapshot.documents.every(d => d.analytics !== undefined);
@@ -1005,13 +1009,39 @@ export function buildGraph(
     return { nodes, edges, ...(options?.contextFilter && options.contextFilter !== 'all' ? { totalContextEdges } : {}) };
 }
 
+function attachOverlayAnnotations(snapshot: HarnessSnapshot, nodes: Node<SlateNodeData>[]): Set<string> {
+    const attachedIds = new Set<string>();
+    const overlays = (snapshot.notes ?? []).filter(note => note.mode === 'overlay' && Boolean(note.attachedTo));
+    if (overlays.length === 0) return attachedIds;
+    for (const node of nodes) {
+        if (node.data.kind === 'note' || node.data.kind === 'folder' || node.data.kind === 'group') continue;
+        const matchKeys = new Set<string>([node.id]);
+        if (node.data.unit?.id) matchKeys.add(node.data.unit.id);
+        if (node.data.target) matchKeys.add(node.data.target);
+        if (node.data.placeholder?.id) matchKeys.add(node.data.placeholder.id);
+        if (node.data.region?.id) matchKeys.add(node.data.region.id);
+        if (node.data.flowId) {
+            matchKeys.add(node.data.flowId);
+            matchKeys.add(`flow:${node.data.flowId}`);
+        }
+        const matched = overlays.filter(note => note.attachedTo && matchKeys.has(note.attachedTo));
+        if (matched.length > 0) {
+            node.data.annotations = matched;
+            for (const item of matched) attachedIds.add(item.id);
+        }
+    }
+    return attachedIds;
+}
+
 function addNotesAndEdges(
     snapshot: HarnessSnapshot,
     nodes: Node<SlateNodeData>[],
     edges: Edge[],
     contextFilter: 'all' | 'none' | ReadonlySet<string>,
 ): number {
+    const pinnedOverlayIds = attachOverlayAnnotations(snapshot, nodes);
     for (const [index, note] of (snapshot.notes ?? []).entries()) {
+        if (note.mode === 'overlay' || pinnedOverlayIds.has(note.id)) continue;
         nodes.push({
             id: note.id,
             type: 'slate',
@@ -1060,6 +1090,7 @@ function addNotesAndEdges(
         });
     }
     for (const note of snapshot.notes ?? []) {
+        if (note.mode === 'overlay' || pinnedOverlayIds.has(note.id)) continue;
         if (!note.attachedTo || !nodeIds.has(note.attachedTo)) continue;
         edges.push({
             id: `note:${note.id}:${note.attachedTo}`,

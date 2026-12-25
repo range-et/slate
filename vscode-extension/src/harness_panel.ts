@@ -4,7 +4,28 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import * as vscode from 'vscode';
 
-import { BatchForgeStatus, BoardNote, FlowExecutionSnapshot, FlowInstance, FlowRegion, HarnessDocument, HarnessSnapshot, LiveModeState, LlamaHealthStatus, NodeGuardrailsReport, NodeVerificationResult, ParsedUnit, SlateFlow, SourceProposal, TestCase } from './harness_protocol';
+import {
+    AgentActivityEvent,
+    AgentActivityPhase,
+    BatchForgeStatus,
+    BoardNote,
+    FlowExecutionSnapshot,
+    FlowInstance,
+    FlowRegion,
+    HarnessDocument,
+    HarnessSnapshot,
+    LiveModeState,
+    LlamaHealthStatus,
+    NodeGuardrailsReport,
+    NodeVerificationResult,
+    NoteReply,
+    NoteStatus,
+    NoteTag,
+    ParsedUnit,
+    SlateFlow,
+    SourceProposal,
+    TestCase,
+} from './harness_protocol';
 import { batchForgeWorkspace, computeSingleNodeMergeFingerprint } from './batch_forge';
 import { listUnapprovedWorkerPairings } from './forge_worker_pool';
 import { checkMergeFingerprint } from './generated/forge_pool_core';
@@ -455,7 +476,7 @@ export class HarnessPanel implements vscode.Disposable {
     private handleMessage(message: unknown): Promise<void> {
         const value = (message && typeof message === 'object' ? message : {}) as Record<string, unknown>;
         const kind = (value.action as Record<string, unknown> | undefined)?.kind;
-        const queued = ['layout', 'noteCreate', 'noteUpdate', 'noteDelete', 'acceptProposal', 'undoAccepted'].includes(value.type as string)
+        const queued = ['layout', 'noteCreate', 'noteUpdate', 'noteDelete', 'noteReply', 'noteStatus', 'acceptProposal', 'undoAccepted'].includes(value.type as string)
             || (value.type === 'action' && kind !== 'describeNodes' && kind !== 'cancelDescribe' && kind !== 'verifyNode' && kind !== 'cancelVerification' && kind !== 'tryRevisions' && kind !== 'runFlow' && kind !== 'stopFlow' && kind !== 'batchForge' && kind !== 'cancelBatchForge');
         if (!queued) return this.handleMessageNow(message);
         this.mutations = this.mutations.then(() => this.handleMessageNow(message), () => this.handleMessageNow(message));
@@ -478,7 +499,7 @@ export class HarnessPanel implements vscode.Disposable {
             await this.postUsageSummary();
             return;
         }
-        if (['noteCreate', 'noteUpdate', 'noteDelete'].includes(value.type as string)) {
+        if (['noteCreate', 'noteUpdate', 'noteDelete', 'noteReply', 'noteStatus'].includes(value.type as string)) {
             await this.updateFolderNotes(this.folder, value);
             return;
         }
@@ -2816,26 +2837,132 @@ export class HarnessPanel implements vscode.Disposable {
         }
     }
 
+    private validAnnotationTarget(id: string): boolean {
+        if (!id) return false;
+        if (this.validUnitId(id)) return true;
+        const flows = this.snapshot?.flows ?? [];
+        if (id.startsWith('flow:')) {
+            const flowId = id.slice('flow:'.length);
+            if (flows.some(f => f.id === flowId)) return true;
+        }
+        if (flows.some(f => f.id === id)) return true;
+        if (this.folder.layout.placeholders.some(p => p.id === id)) return true;
+        if (this.snapshot?.placeholders?.some(p => p.id === id)) return true;
+        const libraryDocs = this.snapshot?.library ?? [];
+        if (libraryDocs.some(doc => doc.units.some(unit => unit.id === id || (id.startsWith('lib:') && `lib:${doc.path}:${unit.name}` === id)))) {
+            return true;
+        }
+        for (const entry of flows) {
+            if (!entry.flow) continue;
+            if (entry.flow.instances.some(inst => inst.id === id)) return true;
+            if (entry.flow.regions?.some(region => region.id === id)) return true;
+        }
+        const docs = this.snapshot?.documents ?? [];
+        if (docs.some(doc => doc.path === id || doc.id === id || nodeIdForPath(doc.path) === id)) return true;
+        return false;
+    }
+
     private async updateFolderNotes(folder: SlateFolderHost, message: Record<string, unknown>): Promise<void> {
-        const attachment = message.attachedTo === null || message.attachedTo === undefined
-            ? null
-            : typeof message.attachedTo === 'string' && this.validUnitId(message.attachedTo) ? message.attachedTo : null;
+        const validTags = new Set<NoteTag>(['fix', 'change', 'question', 'keep', 'split']);
+        const validStatuses = new Set<NoteStatus>(['open', 'addressed', 'resolved']);
+        const nowIso = new Date().toISOString();
         try {
             await folder.syncDirtyLayout();
+            const attachment = message.attachedTo === null || message.attachedTo === undefined
+                ? null
+                : typeof message.attachedTo === 'string' && this.validAnnotationTarget(message.attachedTo) ? message.attachedTo : null;
             let select: string | null = null;
             if (message.type === 'noteCreate') {
-                if (!Number.isFinite(message.x) || !Number.isFinite(message.y)) throw new Error('invalid board position');
-                const note: BoardNote = { id: randomUUID(), title: 'New note', body: '', attachedTo: attachment };
+                const isOverlay = message.mode === 'overlay';
+                if (!isOverlay && (!Number.isFinite(message.x) || !Number.isFinite(message.y))) {
+                    throw new Error('invalid board position');
+                }
+                const body = typeof message.body === 'string' ? message.body.trim() : '';
+                if (isOverlay) {
+                    if (!body) {
+                        throw new Error('overlay annotation body cannot be empty');
+                    }
+                    if (typeof message.attachedTo !== 'string' || !this.validAnnotationTarget(message.attachedTo)) {
+                        throw new Error('invalid overlay annotation target');
+                    }
+                }
+                const rawTitle = typeof message.title === 'string' && message.title.trim()
+                    ? message.title.trim()
+                    : (isOverlay ? (body.slice(0, 48) || 'Annotation') : 'New note');
+                const tag = typeof message.tag === 'string' && validTags.has(message.tag as NoteTag)
+                    ? (message.tag as NoteTag)
+                    : undefined;
+                const note: BoardNote = isOverlay
+                    ? {
+                        id: randomUUID(),
+                        title: rawTitle,
+                        body,
+                        attachedTo: message.attachedTo as string,
+                        mode: 'overlay',
+                        author: 'human',
+                        status: 'open',
+                        ...(tag ? { tag } : {}),
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                    }
+                    : { id: randomUUID(), title: rawTitle, body: typeof message.body === 'string' ? message.body : '', attachedTo: attachment };
                 folder.layout.notes.push(note);
-                folder.layout.positions[note.id] = { x: message.x as number, y: message.y as number };
-                select = note.id;
+                if (!isOverlay) {
+                    folder.layout.positions[note.id] = { x: message.x as number, y: message.y as number };
+                    select = note.id;
+                }
             } else if (message.type === 'noteUpdate') {
                 const index = folder.layout.notes.findIndex(note => note.id === message.noteId);
                 if (index < 0 || typeof message.title !== 'string' || !message.title.trim() || typeof message.body !== 'string') {
                     throw new Error('invalid or missing note');
                 }
-                folder.layout.notes[index] = { id: folder.layout.notes[index].id, title: message.title.trim(), body: message.body, attachedTo: attachment };
-                select = folder.layout.notes[index].id;
+                const prev = folder.layout.notes[index];
+                const tag = typeof message.tag === 'string' && validTags.has(message.tag as NoteTag)
+                    ? (message.tag as NoteTag)
+                    : (message.tag === null ? undefined : prev.tag);
+                const status = typeof message.status === 'string' && validStatuses.has(message.status as NoteStatus)
+                    ? (message.status as NoteStatus)
+                    : prev.status;
+                folder.layout.notes[index] = {
+                    ...prev,
+                    id: prev.id,
+                    title: message.title.trim(),
+                    body: message.body,
+                    attachedTo: message.attachedTo === undefined ? prev.attachedTo : attachment,
+                    ...(tag ? { tag } : {}),
+                    ...(status ? { status } : {}),
+                    ...(prev.mode === 'overlay' || prev.updatedAt ? { updatedAt: nowIso } : {}),
+                };
+                if (tag === undefined) delete folder.layout.notes[index].tag;
+                if (prev.mode !== 'overlay') select = prev.id;
+            } else if (message.type === 'noteReply') {
+                const index = folder.layout.notes.findIndex(note => note.id === message.noteId);
+                const body = typeof message.body === 'string' ? message.body.trim() : '';
+                if (index < 0 || !body) throw new Error('invalid note reply');
+                const prev = folder.layout.notes[index];
+                const reply: NoteReply = {
+                    id: `reply-${randomUUID().slice(0, 8)}`,
+                    author: 'human',
+                    body,
+                    createdAt: nowIso,
+                };
+                folder.layout.notes[index] = {
+                    ...prev,
+                    status: 'open',
+                    replies: [...(prev.replies ?? []), reply],
+                    updatedAt: nowIso,
+                };
+            } else if (message.type === 'noteStatus') {
+                const index = folder.layout.notes.findIndex(note => note.id === message.noteId);
+                const status = typeof message.status === 'string' && validStatuses.has(message.status as NoteStatus)
+                    ? (message.status as NoteStatus)
+                    : null;
+                if (index < 0 || !status) throw new Error('invalid note status');
+                folder.layout.notes[index] = {
+                    ...folder.layout.notes[index],
+                    status,
+                    updatedAt: nowIso,
+                };
             } else {
                 folder.layout.notes = folder.layout.notes.filter(note => note.id !== message.noteId);
                 delete folder.layout.positions[message.noteId as string];
@@ -3315,12 +3442,56 @@ export class HarnessPanel implements vscode.Disposable {
         return out;
     }
 
+    async reportActivity(activity: AgentActivityEvent): Promise<boolean> {
+        if (this.disposed) return false;
+        return (await this.postMessage({
+            type: 'agentActivity',
+            activity,
+        })) ?? false;
+    }
+
+    private validateActivityPayload(raw: unknown): AgentActivityEvent {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            throw new Error('Activity payload must be a JSON object.');
+        }
+        const rec = raw as Record<string, unknown>;
+        const validPhases = new Set<AgentActivityPhase>(['stubbing', 'forging', 'wiring', 'verifying', 'compiling', 'noting', 'idle']);
+        if (typeof rec.phase !== 'string' || !validPhases.has(rec.phase as AgentActivityPhase)) {
+            throw new Error('Activity phase must be a valid phase name.');
+        }
+        const out: AgentActivityEvent = { phase: rec.phase as AgentActivityPhase };
+        if (rec.nodeIds !== undefined) {
+            if (!Array.isArray(rec.nodeIds) || !rec.nodeIds.every(item => typeof item === 'string')) {
+                throw new Error('Activity nodeIds must be an array of strings.');
+            }
+            out.nodeIds = rec.nodeIds.slice(0, 64);
+        }
+        if (rec.flowId !== undefined) {
+            if (typeof rec.flowId !== 'string') throw new Error('Activity flowId must be a string.');
+            out.flowId = rec.flowId;
+        }
+        if (rec.label !== undefined) {
+            if (typeof rec.label !== 'string') throw new Error('Activity label must be a string.');
+            out.label = rec.label.slice(0, 120);
+        }
+        if (rec.ttlMs !== undefined) {
+            if (typeof rec.ttlMs !== 'number' || !Number.isFinite(rec.ttlMs) || rec.ttlMs < 0) {
+                throw new Error('Activity ttlMs must be a non-negative finite number.');
+            }
+            out.ttlMs = Math.min(rec.ttlMs, 60000);
+        }
+        if (rec.timestamp !== undefined && typeof rec.timestamp === 'number' && Number.isFinite(rec.timestamp)) {
+            out.timestamp = rec.timestamp;
+        }
+        return out;
+    }
+
     private startBridgeServer(): void {
         try {
             const bridgeToken = generateBridgeToken();
             this.bridgeToken = bridgeToken;
             const server = http.createServer((req, res) => {
-                if (req.method === 'POST' && req.url === '/focus') {
+                if (req.method === 'POST' && (req.url === '/focus' || req.url === '/activity')) {
                     const expectedHost = this.bridgePort ? `127.0.0.1:${this.bridgePort}` : '';
                     if (req.headers.origin || (expectedHost && req.headers.host !== expectedHost)) {
                         req.resume();
@@ -3357,8 +3528,14 @@ export class HarnessPanel implements vscode.Disposable {
                     req.on('end', async () => {
                         if (bodyLength > MAX_BODY_BYTES) return;
                         try {
-                            const payload = this.validateFocusPayload(JSON.parse(body || '{}'));
-                            await this.focusCamera(payload);
+                            const parsed = JSON.parse(body || '{}');
+                            if (req.url === '/focus') {
+                                const payload = this.validateFocusPayload(parsed);
+                                await this.focusCamera(payload);
+                            } else {
+                                const payload = this.validateActivityPayload(parsed);
+                                await this.reportActivity(payload);
+                            }
                             res.writeHead(200, { 'Content-Type': 'application/json' });
                             res.end(JSON.stringify({ ok: true }));
                         } catch (err) {

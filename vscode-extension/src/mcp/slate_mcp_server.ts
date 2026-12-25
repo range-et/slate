@@ -31,14 +31,32 @@ import { buildOverrideProvenance, isScratchpadOverride, sanitizeSandboxName } fr
 import { classifyGlueSeverity, scoreGlueCandidate } from '../generated/composition_audit_core';
 import { compareSemver, evaluateVersionStatus } from '../generated/version_core';
 import {
-    assertSafeNodeId, classFrameFromHeader, CONFIG_PATH, DEFAULT_NODE_LANGUAGE, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, NODES_DIR,
+    assertSafeNodeId, classFrameFromHeader, CONFIG_PATH, DEFAULT_NODE_LANGUAGE, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, mergeBoardNotes, NODES_DIR,
     nodeIdForPath, parseConfig, parseLayout, parseNode,
     pathForNodeId, serializeConfig, serializeLayout, serializeNode,
     validateNodeStub, validateStubBody,
     type SlateConfig, type SlateLayout, type SlateLlmConfig, type SlateLlmProvider,
     type SlateNode, type StubValidationResult
 } from '../slate_folder';
-import type { BoardNote, FlowInstance, FlowPort, FlowRegion, FlowWire, HarnessDocument, HarnessFlow, SlateFlow, TestCase } from '../harness_protocol';
+import type {
+    AgentActivityEvent,
+    AgentActivityPhase,
+    BoardNote,
+    FlowInstance,
+    FlowPort,
+    FlowRegion,
+    FlowWire,
+    HarnessDocument,
+    HarnessFlow,
+    McpUsageSnapshot,
+    NoteAuthor,
+    NoteMode,
+    NoteReply,
+    NoteStatus,
+    NoteTag,
+    SlateFlow,
+    TestCase,
+} from '../harness_protocol';
 import { compileProjectForLanguage, getLanguageAdapter, listRegisteredLanguages, tryGetLanguageAdapter } from '../language_adapter';
 import { isSlateGeneratedContent, normalizeCompileOutputPath, RESERVED_OUTPUT_ROOTS } from '../language_types';
 import { checkLlamaHealth, credentialPairingKey, DEFAULT_OPENROUTER_MODEL, evaluateProjectCredentialAccess, inferProviderFromEndpoint, resolveLlmConfig, validateLlmEndpointUrl, type LlmConfigInput } from '../llama_transport';
@@ -98,6 +116,7 @@ export interface SlateMcpBridge {
         zoom?: number;
         duration?: number;
     }): Promise<boolean>;
+    reportActivity?(event: AgentActivityEvent): Promise<boolean>;
     onStubDefined?(nodeId: string): Promise<void>;
     onFlowWired?(flowId: string): Promise<void>;
     onNotesPlaced?(): Promise<void>;
@@ -138,111 +157,134 @@ export interface McpToolCallResult {
     isError?: boolean;
 }
 
-const WORKSPACE_ARG_SCHEMA = {
-    type: 'string',
-    description: 'Optional absolute path to a target Slate workspace directory. Overrides the server default workspace for this call.',
+const WORKSPACE_ARG_SCHEMA = { type: 'string', description: 'Target workspace path.' };
+const POINT_SCHEMA = { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' } }, required: ['x', 'y'] };
+const LLM_PROVIDER_ENUM = ['llama.cpp', 'ollama', 'openrouter', 'openai-compatible'] as const;
+const NOTE_STATUS_ENUM = ['open', 'addressed', 'resolved'] as const;
+const NOTE_TAG_ENUM = ['fix', 'change', 'question', 'keep', 'split'] as const;
+const NOTE_AUTHOR_ENUM = ['human', 'agent'] as const;
+const NOTE_MODE_ENUM = ['board', 'overlay'] as const;
+const NOTE_STATUS_SET = new Set<string>(NOTE_STATUS_ENUM);
+const NOTE_TAG_SET = new Set<string>(NOTE_TAG_ENUM);
+const NOTE_AUTHOR_SET = new Set<string>(NOTE_AUTHOR_ENUM);
+const NOTE_MODE_SET = new Set<string>(NOTE_MODE_ENUM);
+
+function validateOptionalNoteEnum<T extends string>(
+    value: unknown,
+    allowed: ReadonlySet<string>,
+    fieldName: string,
+): T | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'string' || !allowed.has(value)) {
+        throw new Error(`Invalid note "${fieldName}": expected one of ${[...allowed].map(v => `"${v}"`).join(', ')}.`);
+    }
+    return value as T;
+}
+const LLM_OVERRIDE_PROPS = {
+    provider: { type: 'string', enum: [...LLM_PROVIDER_ENUM] },
+    endpoint: { type: 'string' },
+    model: { type: 'string' },
+    apiKeyEnv: { type: 'string', description: 'Env var name for Bearer key (no raw keys).' },
+};
+const CASE_ARRAY_SCHEMA = {
+    type: 'array',
+    description: 'Structured cases ({inputs,expected,error,approx}) or safe-case grammar assertion strings.',
+    items: { oneOf: [{ type: 'string' }, { type: 'object' }] },
+};
+const PORT_ARRAY_SCHEMA = {
+    type: 'array',
+    items: {
+        type: 'object',
+        properties: { name: { type: 'string' }, annotation: { type: ['string', 'null'] } },
+        required: ['name'],
+        additionalProperties: false,
+    },
+};
+const STUB_CORE_PROPS = {
+    name: { type: 'string', description: 'Node ID (e.g. "clamp" or "math/clamp").' },
+    module: { type: 'string' },
+    signature: { type: 'string', description: 'Typed signature.' },
+    intent: { type: 'string' },
+    language: { type: 'string', enum: listRegisteredLanguages().filter(k => getLanguageAdapter(k).capabilities.stubs) },
+    kind: { type: 'string', enum: ['type'] },
+    exported: { type: 'boolean' },
+    defaultExport: { type: 'boolean' },
+    extension: { type: 'string' },
+    modulePath: { type: 'string' },
+    contract: { type: 'string' },
+    context: { type: 'array', items: { type: 'string' } },
+    imports: { type: 'array', items: { type: 'string' } },
+    cases: CASE_ARRAY_SCHEMA,
+    body: { type: 'string', description: 'Stub body only (pass/.../NotImplementedError); implementations rejected.' },
+    classOwner: { type: 'string' },
+    owner: { type: 'string' },
+    position: POINT_SCHEMA,
 };
 
 const RAW_MCP_TOOLS = [
     {
         name: 'slate_find',
-        description: 'Search nodes, flows, and spatial notes by query, signature, or folder scope in the active Slate project.',
+        description: 'Search nodes, flows, and notes by query, scope, or type signature.',
         inputSchema: {
             type: 'object',
             properties: {
-                query: {
-                    type: 'string',
-                    description: 'Search query to match against node names, signatures, intents, contracts, notes, and flow instances.',
-                },
-                scope: {
-                    type: 'string',
-                    description: 'Optional filter: "all" (default), "nodes", "flows", "notes", or a folder path prefix.',
-                },
-                signature: {
-                    type: 'string',
-                    description: 'Optional filter matching parameter or return type annotations.',
-                },
+                query: { type: 'string' },
+                scope: { type: 'string', description: '"all"|"nodes"|"flows"|"notes"|folder prefix.' },
+                signature: { type: 'string' },
+                limit: { type: 'integer', minimum: 1, description: 'Max items per category.' },
+                compact: { type: 'boolean', description: 'Omit empty/default fields to save tokens.' },
+                openNotesOnly: { type: 'boolean', description: 'Return only open notes.' },
             },
         },
     },
     {
         name: 'slate_focus',
-        description: 'Pan and zoom the live Slate XYFlow canvas camera to center on a target node, note, flow, or bounding region in real time.',
+        description: 'Pan/zoom the live Slate canvas camera to a target node, note, flow, or region.',
         inputSchema: {
             type: 'object',
             properties: {
-                target: {
-                    type: 'string',
-                    description: 'ID or name of the target node, note, or flow instance to focus on.',
-                },
+                target: { type: 'string' },
                 region: {
                     type: 'object',
-                    description: 'Optional bounding box region to center: { x, y, width, height } or center point { x, y }.',
-                    properties: {
-                        x: { type: 'number' },
-                        y: { type: 'number' },
-                        width: { type: 'number' },
-                        height: { type: 'number' },
-                    },
+                    properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } },
                     required: ['x', 'y'],
                 },
-                zoom: {
-                    type: 'number',
-                    description: 'Target zoom level (e.g. 1.0 or 1.2).',
-                },
-                duration: {
-                    type: 'number',
-                    description: 'Smooth transition animation duration in milliseconds (default 300).',
-                },
+                zoom: { type: 'number' },
+                duration: { type: 'number' },
             },
         },
     },
     {
         name: 'slate_place_notes',
-        description: 'Create or update spatial design notes on the Slate canvas (saved to layout.json).',
+        description: 'Create/update board or on-node overlay annotations, reply to threads, or resolve human notes in layout.json.',
         inputSchema: {
             type: 'object',
             properties: {
-                id: {
-                    type: 'string',
-                    description: 'Optional note ID. If provided and note exists, updates it; otherwise creates a new note.',
-                },
-                title: {
-                    type: 'string',
-                    description: 'Note title.',
-                },
-                body: {
-                    type: 'string',
-                    description: 'Note markdown or text body.',
-                },
-                attachedTo: {
-                    type: 'string',
-                    description: 'Optional node or unit ID to attach this note to.',
-                },
-                position: {
-                    type: 'object',
-                    properties: {
-                        x: { type: 'number' },
-                        y: { type: 'number' },
-                    },
-                    required: ['x', 'y'],
-                    description: 'Canvas position for the note.',
-                },
+                id: { type: 'string' },
+                title: { type: 'string' },
+                body: { type: 'string' },
+                attachedTo: { type: ['string', 'null'] },
+                mode: { type: 'string', enum: [...NOTE_MODE_ENUM] },
+                author: { type: 'string', enum: [...NOTE_AUTHOR_ENUM] },
+                status: { type: 'string', enum: [...NOTE_STATUS_ENUM] },
+                tag: { type: 'string', enum: [...NOTE_TAG_ENUM] },
+                position: POINT_SCHEMA,
+                replyTo: { type: 'string', description: 'Note ID to append a reply to (sets status="addressed" unless status given).' },
+                resolveIds: { type: 'array', items: { type: 'string' }, description: 'Note IDs to mark resolved/addressed.' },
                 notes: {
                     type: 'array',
-                    description: 'Batch of notes to create/update.',
                     items: {
                         type: 'object',
                         properties: {
                             id: { type: 'string' },
                             title: { type: 'string' },
                             body: { type: 'string' },
-                            attachedTo: { type: 'string' },
-                            position: {
-                                type: 'object',
-                                properties: { x: { type: 'number' }, y: { type: 'number' } },
-                                required: ['x', 'y'],
-                            },
+                            attachedTo: { type: ['string', 'null'] },
+                            mode: { type: 'string', enum: [...NOTE_MODE_ENUM] },
+                            author: { type: 'string', enum: [...NOTE_AUTHOR_ENUM] },
+                            status: { type: 'string', enum: [...NOTE_STATUS_ENUM] },
+                            tag: { type: 'string', enum: [...NOTE_TAG_ENUM] },
+                            position: POINT_SCHEMA,
                         },
                         required: ['title', 'body'],
                     },
@@ -252,327 +294,66 @@ const RAW_MCP_TOOLS = [
     },
     {
         name: 'slate_define_stub',
-        description: 'Define typed atomic stubs (name, signature, intent, contract, cases) in slate/nodes/**/*.json for Python or TypeScript/JavaScript/Prose. Strictly refuses arbitrary body implementations and supports splitting oversized (>60-line) nodes into smaller atomic stubs.',
+        description: 'Define one or a batch of typed atomic stubs (no implementation bodies) in slate/nodes/.',
         inputSchema: {
             type: 'object',
             properties: {
-                name: {
-                    type: 'string',
-                    description: 'Node name / identifier (e.g. "clamp" or "math/clamp"). If "module" is also provided and "name" contains no "/", the node ID is normalized to "<module>/<name>".',
-                },
-                module: {
-                    type: 'string',
-                    description: 'Optional module folder prefix (e.g. "math" or "physics/mesh"). Combined with "name" as "<module>/<name>" when "name" has no "/".',
-                },
-                signature: {
-                    type: 'string',
-                    description: 'Typed signature (e.g. "def clamp(value: int, lower: int, upper: int) -> int" or "export function clamp(value: number, lower: number, upper: number): number").',
-                },
-                intent: {
-                    type: 'string',
-                    description: 'High-level intent describing what the atomic node must do.',
-                },
-                language: {
-                    type: 'string',
-                    enum: listRegisteredLanguages().filter(k => getLanguageAdapter(k).capabilities.stubs),
-                    description: 'Optional target language (defaults to slate.json project language).',
-                },
-                kind: {
-                    type: 'string',
-                    enum: ['type'],
-                    description: 'Optional node kind ("type" for TypeScript interface or type alias declarations).',
-                },
-                exported: {
-                    type: 'boolean',
-                    description: 'Optional export flag for TypeScript/JavaScript declarations.',
-                },
-                defaultExport: {
-                    type: 'boolean',
-                    description: 'Optional default export flag for TypeScript/JavaScript declarations.',
-                },
-                extension: {
-                    type: 'string',
-                    description: 'Optional TypeScript/JavaScript source extension (e.g. ".ts", ".tsx", ".js", ".jsx").',
-                },
-                modulePath: {
-                    type: 'string',
-                    description: 'Optional source module path hint used when compiling multi-file TypeScript/JavaScript modules.',
-                },
-                contract: {
-                    type: 'string',
-                    description: 'Optional contract (preconditions, postconditions, invariants).',
-                },
-                context: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional list of node dependency IDs.',
-                },
-                imports: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional external import statements required by this node (e.g. ["import math"]). Internal slate.* imports are rejected.',
-                },
-                cases: {
-                    type: 'array',
-                    description: 'Optional structured test cases. Prefer structured objects ({ inputs, expected, error, approx }) over raw code strings. Python string/code cases must follow the safe-case grammar: literals, simple assignments, simple list comprehensions, calls to the target/owning class or built-ins (range, int, set, len, list, tuple, sorted, abs, pytest.approx), and "with pytest.raises(<BuiltinError>):" without match= or arbitrary method calls.',
-                    items: {
-                        oneOf: [
-                            { type: 'string' },
-                            {
-                                type: 'object',
-                                properties: {
-                                    id: { type: 'string' },
-                                    name: { type: 'string' },
-                                    description: { type: 'string' },
-                                    input: { type: ['object', 'array'] },
-                                    inputs: { type: ['object', 'array'] },
-                                    expected: {},
-                                    error: { type: 'string', description: 'Expected exception class name (e.g. "ValueError").' },
-                                    expectedError: { type: 'string', description: 'Alias for "error".' },
-                                    approx: { type: ['boolean', 'number'], description: 'Use approximate float matching (boolean or numeric abs tolerance).' },
-                                    code: { type: 'string', description: 'Explicit assertion expression/line.' },
-                                },
-                            },
-                        ],
-                    },
-                },
-                body: {
-                    type: 'string',
-                    description: 'Optional stub body (Python: "pass", "...", or "raise NotImplementedError(...)"; TS/JS: empty or "throw new Error(...)"). Non-stub implementation code is strictly rejected.',
-                },
-                classOwner: {
-                    type: 'string',
-                    description: 'Optional owning class frame node ID (from slate_define_class) when defining an owned method node.',
-                },
-                owner: {
-                    type: 'string',
-                    description: 'Alias for classOwner.',
-                },
-                position: {
-                    type: 'object',
-                    properties: { x: { type: 'number' }, y: { type: 'number' } },
-                    required: ['x', 'y'],
-                    description: 'Canvas position.',
-                },
-                splitFrom: {
-                    type: 'string',
-                    description: 'Optional ID of an existing node being split/decomposed into this stub.',
-                },
+                ...STUB_CORE_PROPS,
+                splitFrom: { type: 'string' },
                 stubs: {
                     type: 'array',
-                    description: 'Batch of stubs when decomposing an oversized node into multiple smaller stubs.',
-                    items: {
-                        type: 'object',
-                        properties: {
-                            name: { type: 'string' },
-                            module: { type: 'string' },
-                            signature: { type: 'string' },
-                            intent: { type: 'string' },
-                            language: { type: 'string', enum: listRegisteredLanguages().filter(k => getLanguageAdapter(k).capabilities.stubs) },
-                            kind: { type: 'string', enum: ['type'] },
-                            exported: { type: 'boolean' },
-                            defaultExport: { type: 'boolean' },
-                            extension: { type: 'string' },
-                            modulePath: { type: 'string' },
-                            contract: { type: 'string' },
-                            context: { type: 'array', items: { type: 'string' } },
-                            imports: { type: 'array', items: { type: 'string' } },
-                            classOwner: { type: 'string' },
-                            owner: { type: 'string' },
-                            cases: {
-                                type: 'array',
-                                items: {
-                                    oneOf: [
-                                        { type: 'string' },
-                                        {
-                                            type: 'object',
-                                            properties: {
-                                                id: { type: 'string' },
-                                                name: { type: 'string' },
-                                                description: { type: 'string' },
-                                                input: { type: ['object', 'array'] },
-                                                inputs: { type: ['object', 'array'] },
-                                                expected: {},
-                                                error: { type: 'string' },
-                                                expectedError: { type: 'string' },
-                                                approx: { type: ['boolean', 'number'] },
-                                                code: { type: 'string' },
-                                            },
-                                        },
-                                    ],
-                                },
-                            },
-                            body: { type: 'string' },
-                            position: {
-                                type: 'object',
-                                properties: { x: { type: 'number' }, y: { type: 'number' } },
-                            },
-                        },
-                        required: ['name', 'signature', 'intent'],
-                    },
+                    description: 'Batch of stub specs (same fields as top-level).',
+                    items: { type: 'object', properties: STUB_CORE_PROPS, required: ['name', 'signature', 'intent'] },
                 },
             },
         },
     },
     {
         name: 'slate_define_class',
-        description: 'Define a class frame container node (kind: "class") holding the class header, decorators, bases, and typed fields/properties in slate/nodes/**/*.json (no methods allowed inside the frame; methods live in owned method nodes via slate_define_stub with owner).',
+        description: 'Define a class frame node (header, decorators, bases, fields; methods go in owned stub nodes).',
         inputSchema: {
             type: 'object',
             properties: {
-                name: {
-                    type: 'string',
-                    description: 'Class node ID (e.g. "ConvBlock" or "models/ConvBlock").',
-                },
-                signature: {
-                    type: 'string',
-                    description: 'Class header (e.g. "class ConvBlock(nn.Module)" or "export class Graph").',
-                },
-                intent: {
-                    type: 'string',
-                    description: 'High-level intent describing the class responsibility.',
-                },
-                language: {
-                    type: 'string',
-                    enum: listRegisteredLanguages().filter(k => getLanguageAdapter(k).capabilities.classFrames),
-                    description: 'Optional class language (defaults to slate.json project language).',
-                },
-                modulePath: {
-                    type: 'string',
-                    description: 'Optional TypeScript/JavaScript module output path (e.g. "graph.ts").',
-                },
-                extension: {
-                    type: 'string',
-                    description: 'Optional TypeScript/JavaScript source extension (e.g. ".ts", ".tsx", ".js", ".jsx").',
-                },
-                exported: {
-                    type: 'boolean',
-                    description: 'Optional export flag for TypeScript/JavaScript class frames.',
-                },
-                defaultExport: {
-                    type: 'boolean',
-                    description: 'Optional default export flag for TypeScript/JavaScript class frames.',
-                },
-                contract: {
-                    type: 'string',
-                    description: 'Optional class invariants and behavioral contract.',
-                },
-                decorators: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional class decorators (e.g. ["@dataclass"]).',
-                },
-                fields: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional class/struct property declarations (e.g. ["dim: int", "scale: float = 1.0"]).',
-                },
-                imports: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional external imports needed by the class header or field annotations.',
-                },
-                context: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional context dependency node IDs.',
-                },
-                position: {
-                    type: 'object',
-                    properties: { x: { type: 'number' }, y: { type: 'number' } },
-                    required: ['x', 'y'],
-                    description: 'Canvas position for the class frame.',
-                },
+                name: { type: 'string' },
+                signature: { type: 'string' },
+                intent: { type: 'string' },
+                language: { type: 'string', enum: listRegisteredLanguages().filter(k => getLanguageAdapter(k).capabilities.classFrames) },
+                modulePath: { type: 'string' },
+                extension: { type: 'string' },
+                exported: { type: 'boolean' },
+                defaultExport: { type: 'boolean' },
+                contract: { type: 'string' },
+                decorators: { type: 'array', items: { type: 'string' } },
+                fields: { type: 'array', items: { type: 'string' } },
+                imports: { type: 'array', items: { type: 'string' } },
+                context: { type: 'array', items: { type: 'string' } },
+                position: POINT_SCHEMA,
             },
             required: ['name', 'signature', 'intent'],
         },
     },
     {
         name: 'slate_wire_flow',
-        description: 'Connect typed dataflow wires and declare flow input/output ports deterministically via flow.ts and layout.json.',
+        description: 'Wire dataflow ports, instances, regions, and cases in a Slate flow.',
         inputSchema: {
             type: 'object',
             properties: {
-                flow: {
-                    type: 'string',
-                    description: 'Flow ID to wire (defaults to "main").',
-                },
-                inputs: {
-                    type: 'array',
-                    description: 'Optional flow input ports (replaces existing inputs when provided; preserved when omitted).',
-                    items: {
-                        type: 'object',
-                        properties: {
-                            name: { type: 'string', description: 'Valid identifier port name.' },
-                            annotation: { type: ['string', 'null'], description: 'Optional type annotation.' },
-                        },
-                        required: ['name'],
-                        additionalProperties: false,
-                    },
-                },
-                outputs: {
-                    type: 'array',
-                    description: 'Optional flow output ports (replaces existing outputs when provided; preserved when omitted).',
-                    items: {
-                        type: 'object',
-                        properties: {
-                            name: { type: 'string', description: 'Valid identifier port name.' },
-                            annotation: { type: ['string', 'null'], description: 'Optional type annotation.' },
-                        },
-                        required: ['name'],
-                        additionalProperties: false,
-                    },
-                },
+                flow: { type: 'string', description: 'Flow ID (default "main").' },
+                inputs: PORT_ARRAY_SCHEMA,
+                outputs: PORT_ARRAY_SCHEMA,
                 instances: {
                     type: 'array',
-                    description: 'Optional instances to add/ensure in the flow.',
                     items: {
                         type: 'object',
-                        properties: {
-                            id: { type: 'string' },
-                            node: { type: 'string' },
-                            kind: { type: 'string', enum: ['value'] },
-                            value: { type: 'string' },
-                            position: {
-                                type: 'object',
-                                properties: { x: { type: 'number' }, y: { type: 'number' } },
-                            },
-                        },
+                        properties: { id: { type: 'string' }, node: { type: 'string' }, kind: { type: 'string', enum: ['value'] }, value: { type: 'string' }, position: POINT_SCHEMA },
                         required: ['id'],
                     },
                 },
-                wires: {
-                    type: 'array',
-                    description: 'Wires to add to the flow.',
-                    items: {
-                        type: 'object',
-                        properties: {
-                            from: { type: 'string' },
-                            to: { type: 'string' },
-                        },
-                        required: ['from', 'to'],
-                    },
-                },
-                disconnect: {
-                    type: 'array',
-                    description: 'Wires to disconnect.',
-                    items: {
-                        type: 'object',
-                        properties: {
-                            from: { type: 'string' },
-                            to: { type: 'string' },
-                        },
-                        required: ['from', 'to'],
-                    },
-                },
-                removeInstances: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Instance IDs to remove from the flow.',
-                },
+                wires: { type: 'array', items: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'] } },
+                disconnect: { type: 'array', items: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'] } },
+                removeInstances: { type: 'array', items: { type: 'string' } },
                 regions: {
                     type: 'array',
-                    description: 'Optional control-flow regions (branch, foreach, repeat) to add or update in the flow.',
                     items: {
                         type: 'object',
                         properties: {
@@ -588,694 +369,283 @@ const RAW_MCP_TOOLS = [
                             indexPort: { type: 'string' },
                             maxIterations: { type: 'integer', minimum: 1 },
                             statePorts: { type: 'array', items: { type: 'string' } },
-                            position: {
-                                type: 'object',
-                                properties: { x: { type: 'number' }, y: { type: 'number' } },
-                            },
+                            position: POINT_SCHEMA,
                         },
                         required: ['id', 'kind'],
                     },
                 },
-                removeRegions: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Region IDs to remove from the flow (and prune connected wires).',
-                },
+                removeRegions: { type: 'array', items: { type: 'string' } },
                 cases: {
                     type: 'array',
-                    description: 'Optional structured regression test cases for this flow (replaces existing cases when provided; preserved when omitted).',
                     items: {
                         type: 'object',
-                        properties: {
-                            id: { type: 'string' },
-                            description: { type: 'string' },
-                            inputs: { type: 'object' },
-                            expected: {},
-                            error: { type: 'string' },
-                        },
+                        properties: { id: { type: 'string' }, description: { type: 'string' }, inputs: { type: 'object' }, expected: {}, error: { type: 'string' } },
                         required: ['inputs'],
                     },
                 },
-                async: {
-                    type: 'boolean',
-                    description: 'When true, emits the compiled flow as an async function.',
-                },
+                async: { type: 'boolean' },
             },
         },
     },
     {
         name: 'slate_run_flow',
-        description: 'Execute a composed Slate flow deterministically through the trusted flow runner and return flow outputs and per-wire trace values.',
+        description: 'Execute a composed Slate flow and return outputs and wire trace.',
         inputSchema: {
             type: 'object',
             properties: {
-                flow: {
-                    type: 'string',
-                    description: 'Flow ID to execute (defaults to "main").',
-                },
-                inputs: {
-                    type: 'object',
-                    description: 'Input values keyed by flow input port name.',
-                },
-                timeoutMs: {
-                    type: 'number',
-                    description: 'Optional execution timeout in milliseconds (default 10000).',
-                },
+                flow: { type: 'string' },
+                inputs: { type: 'object' },
+                timeoutMs: { type: 'number' },
             },
         },
     },
     {
         name: 'slate_verify_flow',
-        description: 'Run structured flow test cases (guardrails) for a specific flow or all flows in the workspace that declare cases.',
+        description: 'Run structured flow test cases (guardrails) for one or all flows.',
         inputSchema: {
             type: 'object',
             properties: {
-                flow: {
-                    type: 'string',
-                    description: 'Optional Flow ID to verify. When omitted, verifies all flows in slate/flows/ that declare cases.',
-                },
-                timeoutMs: {
-                    type: 'number',
-                    description: 'Optional per-case execution timeout in milliseconds (default 10000).',
-                },
+                flow: { type: 'string' },
+                timeoutMs: { type: 'number' },
             },
         },
     },
     {
         name: 'slate_usage',
-        description: 'Summarize the per-project token usage ledger (.slate/usage/ledger.jsonl): session, today and all-time prompt/completion tokens, provider cost, tokens wasted on failed attempts, and breakdowns by model, operation and node. Counts reflect Tier-2 forge/describe/generate requests made through Slate, not the calling frontier model\'s own usage.',
+        description: 'Summarize per-project Tier-2 token ledger (.slate/usage/ledger.jsonl) and session MCP payload tokens.',
         inputSchema: {
             type: 'object',
             properties: {
-                recentLimit: { type: 'number', description: 'Most recent records to include (0-200, default 20).' },
-                nodeLimit: { type: 'number', description: 'Top nodes by tokens to include (0-100, default 10).' },
+                recentLimit: { type: 'number' },
+                nodeLimit: { type: 'number' },
             },
         },
     },
     {
         name: 'slate_llm_status',
-        description: 'Inspect reachability, provider, endpoint, model, API-key presence (non-secret), and available models for the configured LLM server (llama.cpp, Ollama, OpenRouter, LM Studio, vLLM).',
+        description: 'Inspect Tier-2 LLM reachability, provider, endpoint, model, and key presence.',
         inputSchema: {
             type: 'object',
             properties: {
-                endpoint: {
-                    type: 'string',
-                    description: 'Optional override endpoint URL to test reachability against.',
-                },
-                timeoutMs: {
-                    type: 'number',
-                    description: 'Optional timeout in milliseconds (default 3000).',
-                },
+                endpoint: { type: 'string' },
+                timeoutMs: { type: 'number' },
             },
         },
     },
     {
         name: 'slate_configure_llm',
-        description: 'Configure the LLM provider, endpoint, model, and non-secret env-var auth settings for Slate component forge (llama.cpp, Ollama, OpenRouter, or OpenAI-compatible). Never accepts raw API keys.',
+        description: 'Configure Tier-2 LLM provider, endpoint, model, and env-var auth (no raw keys).',
         inputSchema: {
             type: 'object',
             properties: {
-                provider: {
-                    type: 'string',
-                    enum: ['llama.cpp', 'ollama', 'openrouter', 'openai-compatible'],
-                    description: 'Optional LLM provider kind.',
-                },
-                endpoint: {
-                    type: 'string',
-                    description: 'The HTTP/HTTPS URL of the OpenAI-compatible LLM server (e.g. "http://127.0.0.1:8080", "http://127.0.0.1:11434/v1", or "https://openrouter.ai/api/v1").',
-                },
-                model: {
-                    type: 'string',
-                    description: 'Optional model identifier (e.g. "qwen/qwen3-coder-next", "qwen/qwen3-coder-30b-a3b-instruct", "qwen2.5-coder:7b", or "local").',
-                },
-                apiKeyEnv: {
-                    type: 'string',
-                    description: 'Environment variable name holding the Bearer API key (e.g. "OPENROUTER_API_KEY"). Raw secrets are rejected.',
-                },
-                concurrency: {
-                    type: 'number',
-                    description: 'Optional batch forge concurrency (1-16, default 3).',
-                },
-                outputTokens: {
-                    type: 'number',
-                    description: 'Optional max completion output tokens (>= 64, default 1536).',
-                },
-                contextWindow: {
-                    type: 'number',
-                    description: 'Optional context window tokens (>= 1024, default 4096).',
-                },
-                timeoutSeconds: {
-                    type: 'number',
-                    description: 'Optional request timeout in seconds (>= 5, default 120).',
-                },
-                writeToProject: {
-                    type: 'boolean',
-                    description: 'When true, persist non-secret llm settings into slate/slate.json.',
-                },
+                ...LLM_OVERRIDE_PROPS,
+                concurrency: { type: 'number' },
+                outputTokens: { type: 'number' },
+                contextWindow: { type: 'number' },
+                timeoutSeconds: { type: 'number' },
+                writeToProject: { type: 'boolean' },
             },
         },
     },
     {
         name: 'slate_forge_batch',
-        description: 'Statelessly batch-forge atomic stub nodes in topological dependency waves using bounded <=600-token micro-packets, JPL-60 validation, language-appropriate verification (Pydantic+pytest or strict tsc+node), bounded revision retries, optional Best-of-N deterministic selection (forge.policy: mutation -> complexity -> loc -> tokens), and optional Jev-style typed decision review.',
+        description: 'Batch-forge atomic stubs in topological waves with <=600-token micro-packets and verification.',
         inputSchema: {
             type: 'object',
             properties: {
-                nodeIds: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional list of node IDs to forge. If omitted, forges all unlocked unimplemented atomic stubs (Python, TypeScript, JavaScript).',
-                },
-                allStubs: {
-                    type: 'boolean',
-                    description: 'When true (or when nodeIds is omitted), select all unlocked unimplemented atomic stubs (Python, TypeScript, JavaScript).',
-                },
-                concurrency: {
-                    type: 'number',
-                    description: 'Optional parallel worker count (1-16, default from config or 3).',
-                },
-                candidates: {
-                    type: 'number',
-                    description: 'Optional Best-of-N candidate count per stub (1-8, overrides slate.json forge.policy.candidates; passing candidates are ranked deterministically by forge.policy.metric).',
-                },
-                maxRevisions: {
-                    type: 'number',
-                    description: 'Optional max forge/verify attempts per node (1-5, default 3).',
-                },
-                verify: {
-                    type: 'boolean',
-                    description: 'Run verification (Pydantic+pytest for Python, strict tsc+node for TS/JS) on forged candidates before writing (default true).',
-                },
-                write: {
-                    type: 'boolean',
-                    description: 'Write verified candidates back to slate/nodes/*.json (default true).',
-                },
-                overwrite: {
-                    type: 'boolean',
-                    description: 'Allow regenerating nodes that already have non-stub implementations (default false).',
-                },
-                verbose: {
-                    type: 'boolean',
-                    description: 'Return full raw verification tracebacks and payloads instead of compact Frontier digests (default false).',
-                },
-                provider: {
-                    type: 'string',
-                    enum: ['llama.cpp', 'ollama', 'openrouter', 'openai-compatible'],
-                    description: 'Optional per-batch provider override.',
-                },
-                endpoint: {
-                    type: 'string',
-                    description: 'Optional per-batch endpoint override.',
-                },
-                model: {
-                    type: 'string',
-                    description: 'Optional per-batch model override.',
-                },
-                apiKeyEnv: {
-                    type: 'string',
-                    description: 'Optional env var name override for Bearer auth (never a raw key).',
-                },
+                nodeIds: { type: 'array', items: { type: 'string' } },
+                allStubs: { type: 'boolean' },
+                concurrency: { type: 'number' },
+                candidates: { type: 'number' },
+                maxRevisions: { type: 'number' },
+                verify: { type: 'boolean' },
+                write: { type: 'boolean' },
+                overwrite: { type: 'boolean' },
+                verbose: { type: 'boolean' },
+                ...LLM_OVERRIDE_PROPS,
             },
         },
     },
     {
         name: 'slate_forge_submit',
-        description: 'Submit a non-blocking asynchronous forge job (#81) backed by a per-job staging overlay (.slate/staging/<jobId>/), worker pool (#80), optional Best-of-N deterministic selection (forge.policy: mutation -> complexity -> loc -> tokens, #82), and optional Jev-style decision reviewer (#83, flagging weak stub cases via casesFlagged). Returns immediately with jobId so the frontier can keep stubbing while workers forge and auto-merge verified nodes with fingerprint conflict checks.',
+        description: 'Submit a non-blocking async staged forge job; returns jobId immediately.',
         inputSchema: {
             type: 'object',
             properties: {
-                nodeIds: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional list of node IDs to forge. If omitted, selects all unlocked unimplemented atomic stubs.',
-                },
-                allStubs: {
-                    type: 'boolean',
-                    description: 'When true (or when nodeIds is omitted), select all unlocked unimplemented atomic stubs.',
-                },
-                concurrency: {
-                    type: 'number',
-                    description: 'Optional parallel worker count override (1-16).',
-                },
-                candidates: {
-                    type: 'number',
-                    description: 'Optional Best-of-N candidate count override per stub (1-8, overrides slate.json forge.policy.candidates).',
-                },
-                maxRevisions: {
-                    type: 'number',
-                    description: 'Optional max forge/verify attempts per node (1-5, default 3).',
-                },
-                verify: {
-                    type: 'boolean',
-                    description: 'Run verification before staging/merging (default true).',
-                },
-                autoMerge: {
-                    type: 'boolean',
-                    description: 'Automatically merge verified staged nodes into slate/nodes/ after fingerprint check (default true).',
-                },
-                overwrite: {
-                    type: 'boolean',
-                    description: 'Allow regenerating nodes that already have non-stub implementations (default false).',
-                },
-                provider: {
-                    type: 'string',
-                    enum: ['llama.cpp', 'ollama', 'openrouter', 'openai-compatible'],
-                    description: 'Optional per-job provider override.',
-                },
-                endpoint: {
-                    type: 'string',
-                    description: 'Optional per-job endpoint override.',
-                },
-                model: {
-                    type: 'string',
-                    description: 'Optional per-job model override.',
-                },
-                apiKeyEnv: {
-                    type: 'string',
-                    description: 'Optional env var name override for Bearer auth (never a raw key).',
-                },
+                nodeIds: { type: 'array', items: { type: 'string' } },
+                allStubs: { type: 'boolean' },
+                concurrency: { type: 'number' },
+                candidates: { type: 'number' },
+                maxRevisions: { type: 'number' },
+                verify: { type: 'boolean' },
+                autoMerge: { type: 'boolean' },
+                overwrite: { type: 'boolean' },
+                ...LLM_OVERRIDE_PROPS,
             },
         },
     },
     {
         name: 'slate_forge_status',
-        description: 'Poll per-node status (queued, forging, verifying, passed, failed, merged, conflict, cancelled, skipped) for an async forge job submitted via slate_forge_submit.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                jobId: {
-                    type: 'string',
-                    description: 'The jobId returned by slate_forge_submit.',
-                },
-            },
-            required: ['jobId'],
-        },
+        description: 'Poll per-node status for an async forge job.',
+        inputSchema: { type: 'object', properties: { jobId: { type: 'string' } }, required: ['jobId'] },
     },
     {
         name: 'slate_forge_results',
-        description: 'Retrieve compact (or verbose) results digest for an async forge job submitted via slate_forge_submit.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                jobId: {
-                    type: 'string',
-                    description: 'The jobId returned by slate_forge_submit.',
-                },
-                verbose: {
-                    type: 'boolean',
-                    description: 'Return full raw verification payloads instead of compact digests (default false).',
-                },
-            },
-            required: ['jobId'],
-        },
+        description: 'Get compact or verbose results for an async forge job.',
+        inputSchema: { type: 'object', properties: { jobId: { type: 'string' }, verbose: { type: 'boolean' } }, required: ['jobId'] },
     },
     {
         name: 'slate_forge_cancel',
-        description: 'Cancel an active async forge job and clean up its staged node files without modifying slate/nodes/.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                jobId: {
-                    type: 'string',
-                    description: 'The jobId returned by slate_forge_submit.',
-                },
-            },
-            required: ['jobId'],
-        },
+        description: 'Cancel an active async forge job and clean staged files.',
+        inputSchema: { type: 'object', properties: { jobId: { type: 'string' } }, required: ['jobId'] },
     },
     {
         name: 'slate_references',
-        description: 'Inspect deterministic AST uses, dependencies, callers, and flow call-sites across Slate nodes using indexNode and buildUsageIndex.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                nodeId: {
-                    type: 'string',
-                    description: 'Target node ID to inspect (e.g. "scoreMatch" or "palette/scoreMatch"). Omit for a project-wide usage summary.',
-                },
-            },
-        },
+        description: 'Inspect AST dependencies, callers, and flow call-sites.',
+        inputSchema: { type: 'object', properties: { nodeId: { type: 'string' } } },
     },
     {
         name: 'slate_compile',
-        description: 'Deterministically compile slate/ nodes and flows into target source files without overwriting non-Slate user files.',
+        description: 'Deterministically compile slate/ nodes and flows into target source files.',
         inputSchema: {
             type: 'object',
             properties: {
-                outDir: {
-                    type: 'string',
-                    description: 'Relative output directory inside the workspace (defaults to slate.json compile.outDir or "out").',
-                },
-                dryRun: {
-                    type: 'boolean',
-                    description: 'If true, compile in memory and return planned files and diagnostics without writing disk files.',
-                },
-                check: {
-                    type: 'boolean',
-                    description: 'If true, verify compiled output matches files on disk without writing; returns ok: false with staleFiles if any compiled file is missing or out of date.',
-                },
-                modules: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional module/file filters (e.g. ["mesh", "physics/solver"]) for incremental compile; only matching output files are written and unrelated files in outDir are not pruned.',
-                },
-                nodeIds: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional node IDs (e.g. ["mesh/build_grid"]) for incremental compile; only output files containing those nodes are written and unrelated files in outDir are not pruned.',
-                },
+                outDir: { type: 'string' },
+                dryRun: { type: 'boolean' },
+                check: { type: 'boolean' },
+                modules: { type: 'array', items: { type: 'string' } },
+                nodeIds: { type: 'array', items: { type: 'string' } },
             },
         },
     },
     {
         name: 'slate_verify_ci',
-        description: 'Run Slate 4-pillar CI verification (Schema, Stub JPL-60/typing, Code parity/drift scoped to srcRoots, and Test coverage across testRoots + node.cases/node.check).',
+        description: 'Run 4-pillar CI verification (schema, JPL-60, code parity/drift, test coverage).',
         inputSchema: {
             type: 'object',
             properties: {
-                srcRoots: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional relative source root directories to scan for code parity (defaults to slate.json ci.srcRoots or [compile.outDir ?? "src"]).',
-                },
-                testRoots: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional relative test root directories to scan for test coverage (defaults to slate.json ci.testRoots or ["tests", "test"]).',
-                },
-                requireTests: {
-                    type: 'boolean',
-                    description: 'Fail if any atomic function node lacks node.cases, node.check, or mapped executable test coverage (defaults to slate.json ci.requireTests or false).',
-                },
-                allowLibraryInOutDir: {
-                    type: 'boolean',
-                    description: 'Soft burn-down flag: skip declared slate.json library files inside compile.outDir during compile drift checks (defaults to slate.json ci.allowLibraryInOutDir or false).',
-                },
-                writeBaseline: {
-                    type: 'string',
-                    description: 'Optional workspace-relative path to write a fingerprinted CI baseline snapshot JSON.',
-                },
-                baselinePath: {
-                    type: 'string',
-                    description: 'Optional workspace-relative path to an existing CI baseline snapshot JSON for delta comparison.',
-                },
-                runFlows: {
-                    type: 'boolean',
-                    description: 'When true, also executes structured cases on all flows via slate_verify_flow and fails CI if any flow case fails.',
-                },
+                srcRoots: { type: 'array', items: { type: 'string' } },
+                testRoots: { type: 'array', items: { type: 'string' } },
+                requireTests: { type: 'boolean' },
+                allowLibraryInOutDir: { type: 'boolean' },
+                writeBaseline: { type: 'string' },
+                baselinePath: { type: 'string' },
+                runFlows: { type: 'boolean' },
             },
         },
     },
     {
         name: 'slate_blast_radius',
-        description: 'Inspect incoming/outgoing dependencies, transitive blast radius, visibility tier (core/shared/control/periphery), and cycle membership for a Slate node, class frame, or module.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                target: {
-                    type: 'string',
-                    description: 'Node ID, Class-as-Frame ID, or module prefix to inspect (e.g. "Graph", "Graph/addNode", or "models").',
-                },
-            },
-            required: ['target'],
-        },
+        description: 'Inspect dependencies, transitive blast radius, visibility tier, and cycles for a target.',
+        inputSchema: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] },
     },
     {
         name: 'slate_hotspots',
-        description: 'Rank architectural hotspots (core/shared hubs, SCC dependency cycles, high fan-out, cyclomatic complexity/nesting, and low-cohesion LCOM4>=2 classes).',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                limit: {
-                    type: 'number',
-                    description: 'Maximum number of ranked hotspot entries to return (default: 20).',
-                },
-                includeMetrics: {
-                    type: 'boolean',
-                    description: 'Include adapter complexity and LCOM4/CBO cohesion metrics in hotspot ranking (default: true).',
-                },
-            },
-        },
+        description: 'Rank architectural hotspots (hubs, cycles, fan-out, complexity, low-cohesion classes).',
+        inputSchema: { type: 'object', properties: { limit: { type: 'number' }, includeMetrics: { type: 'boolean' } } },
     },
     {
         name: 'slate_auto_layout',
-        description: 'Run deterministic horizontal auto-arrange headlessly across slate/nodes/**/*.json using layout_core (bestGridColumns + layoutGrid + shelfPack + classFrameColumns) and persist coordinates to slate/layout.json.',
+        description: 'Run deterministic horizontal auto-layout and persist positions to layout.json.',
         inputSchema: {
             type: 'object',
             properties: {
-                aspect: {
-                    type: 'number',
-                    description: 'Target width/height aspect ratio per module group (default: 16/9).',
-                },
-                gapX: {
-                    type: 'number',
-                    description: 'Horizontal gap between nodes in pixels (default: 48).',
-                },
-                gapY: {
-                    type: 'number',
-                    description: 'Vertical gap between nodes in pixels (default: 40).',
-                },
-                groupGapX: {
-                    type: 'number',
-                    description: 'Horizontal gap between module groups in pixels (default: 120).',
-                },
-                groupGapY: {
-                    type: 'number',
-                    description: 'Vertical gap between shelves of module groups in pixels (default: 96).',
-                },
-                maxRowWidth: {
-                    type: 'number',
-                    description: 'Maximum horizontal row width before wrapping module groups onto a new shelf (default: 2400).',
-                },
-                preservePinned: {
-                    type: 'boolean',
-                    description: 'When true, keep existing coordinates in slate/layout.json and only place nodes that have no saved position (default: false).',
-                },
-                dryRun: {
-                    type: 'boolean',
-                    description: 'When true, compute layout and return summary without writing slate/layout.json.',
-                },
+                aspect: { type: 'number' },
+                gapX: { type: 'number' },
+                gapY: { type: 'number' },
+                groupGapX: { type: 'number' },
+                groupGapY: { type: 'number' },
+                maxRowWidth: { type: 'number' },
+                preservePinned: { type: 'boolean' },
+                dryRun: { type: 'boolean' },
             },
         },
     },
     {
         name: 'slate_export_contract_tests',
-        description: 'Deterministically export stub cases from slate/nodes/**/*.json into runnable pytest files (test_<module>_contract.py) with Slate generated headers and zero LLM calls.',
+        description: 'Export stub cases into runnable pytest contract test files.',
         inputSchema: {
             type: 'object',
             properties: {
-                outDir: {
-                    type: 'string',
-                    description: 'Relative test output directory inside the workspace (default: "tests").',
-                },
-                modules: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional module filters (e.g. ["mesh", "physics/solver"]).',
-                },
-                nodeIds: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional node IDs to export contract tests for.',
-                },
-                dryRun: {
-                    type: 'boolean',
-                    description: 'When true, plan test files without writing to disk.',
-                },
-                withConftest: {
-                    type: 'boolean',
-                    description: 'When true, also generate a Slate-managed conftest.py pytest hook that auto-compiles dirty slate/ nodes before tests run.',
-                },
+                outDir: { type: 'string' },
+                modules: { type: 'array', items: { type: 'string' } },
+                nodeIds: { type: 'array', items: { type: 'string' } },
+                dryRun: { type: 'boolean' },
+                withConftest: { type: 'boolean' },
             },
         },
     },
     {
         name: 'slate_forge_tests',
-        description: 'Isolated blind test-forge pass: generate edge-case pytest suites (test_<module>_blind.py) from ONLY stub signatures, intent, contract, and seed cases — never exposing forged implementation bodies.',
+        description: 'Blind-forge edge-case pytest suites from signatures, contracts, and seed cases only.',
         inputSchema: {
             type: 'object',
             properties: {
-                outDir: {
-                    type: 'string',
-                    description: 'Relative test output directory inside the workspace (default: "tests").',
-                },
-                modules: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional module filters.',
-                },
-                nodeIds: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional node IDs to blind-forge tests for.',
-                },
-                dryRun: {
-                    type: 'boolean',
-                    description: 'When true, generate and validate blind tests without writing to disk.',
-                },
-                provider: {
-                    type: 'string',
-                    enum: ['llama.cpp', 'ollama', 'openrouter', 'openai-compatible'],
-                    description: 'Optional LLM provider override (may differ from code-forge provider).',
-                },
-                endpoint: {
-                    type: 'string',
-                    description: 'Optional HTTP/HTTPS LLM endpoint override.',
-                },
-                model: {
-                    type: 'string',
-                    description: 'Optional distinct model identifier for blind test generation.',
-                },
-                apiKeyEnv: {
-                    type: 'string',
-                    description: 'Optional environment variable name holding the Bearer API key.',
-                },
-                timeoutSeconds: {
-                    type: 'number',
-                    description: 'Optional request timeout in seconds.',
-                },
-                outputTokens: {
-                    type: 'number',
-                    description: 'Optional max completion tokens.',
-                },
+                outDir: { type: 'string' },
+                modules: { type: 'array', items: { type: 'string' } },
+                nodeIds: { type: 'array', items: { type: 'string' } },
+                dryRun: { type: 'boolean' },
+                ...LLM_OVERRIDE_PROPS,
+                timeoutSeconds: { type: 'number' },
+                outputTokens: { type: 'number' },
             },
         },
     },
     {
         name: 'slate_scratchpad',
-        description: 'Governed direct code escape hatch: either patch an existing node body with explicit provenance and immediate verification ("override"), or write an isolated prototype file under .slate/scratchpad/ ("sandbox").',
+        description: 'Direct code escape hatch: verified node "override" with provenance, or ".slate/scratchpad/" "sandbox".',
         inputSchema: {
             type: 'object',
             properties: {
-                mode: {
-                    type: 'string',
-                    enum: ['override', 'sandbox'],
-                    description: 'Scratchpad mode: "override" (direct node patch) or "sandbox" (prototype file under .slate/scratchpad/).',
-                },
-                nodeId: {
-                    type: 'string',
-                    description: 'Target node ID under slate/nodes/ (required for mode="override").',
-                },
-                sandboxName: {
-                    type: 'string',
-                    description: 'Sandbox file slug (used for mode="sandbox", default "draft").',
-                },
-                code: {
-                    oneOf: [
-                        { type: 'string' },
-                        { type: 'array', items: { type: 'string' } },
-                    ],
-                    description: 'Replacement code (string or array of lines).',
-                },
-                reason: {
-                    type: 'string',
-                    description: 'Short explanation recorded in provenance metadata for mode="override".',
-                },
-                cases: {
-                    type: 'array',
-                    description: 'Optional updated structured test cases for mode="override".',
-                    items: { type: 'object' },
-                },
-                verify: {
-                    type: 'boolean',
-                    description: 'Run isolated node verification before persisting override (default true when workspace is trusted).',
-                },
-                language: {
-                    type: 'string',
-                    description: 'Optional language hint for sandbox file extension (defaults to slate.json language).',
-                },
+                mode: { type: 'string', enum: ['override', 'sandbox'] },
+                nodeId: { type: 'string' },
+                sandboxName: { type: 'string' },
+                code: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+                reason: { type: 'string' },
+                cases: { type: 'array', items: { type: 'object' } },
+                verify: { type: 'boolean' },
+                language: { type: 'string' },
             },
         },
     },
     {
         name: 'slate_audit_composition',
-        description: 'Scan atomic nodes under slate/nodes/ and rank high-fanout glue atoms that are strong candidates to lift into reusable Flows.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                minUses: {
-                    type: 'integer',
-                    minimum: 1,
-                    description: 'Minimum number of project-internal uses to include in candidates (default 2).',
-                },
-            },
-        },
+        description: 'Rank high-fanout glue atoms that should be lifted into reusable Flows.',
+        inputSchema: { type: 'object', properties: { minUses: { type: 'integer', minimum: 1 } } },
     },
     {
         name: 'slate_lift_to_flow',
-        description: 'Deterministically lift a straight-line atomic node into an equivalent reusable SlateFlow under slate/flows/, migrating structured cases and preserving its parameter/return signature.',
+        description: 'Deterministically lift a straight-line atomic node into a reusable SlateFlow.',
         inputSchema: {
             type: 'object',
             properties: {
-                nodeId: {
-                    type: 'string',
-                    description: 'Source atomic node ID under slate/nodes/ to lift.',
-                },
-                flowId: {
-                    type: 'string',
-                    description: 'Optional destination flow ID under slate/flows/ (defaults to node leaf name).',
-                },
-                removeNode: {
-                    type: 'boolean',
-                    description: 'When true, deletes the source node JSON after writing the verified flow (default false; refused if locked or still referenced by callers).',
-                },
-                overwrite: {
-                    type: 'boolean',
-                    description: 'When true, allows replacing an existing destination flow file (default false).',
-                },
-                dryRun: {
-                    type: 'boolean',
-                    description: 'When true, validates and computes the lifted flow without writing or removing files (default false).',
-                },
+                nodeId: { type: 'string' },
+                flowId: { type: 'string' },
+                removeNode: { type: 'boolean' },
+                overwrite: { type: 'boolean' },
+                dryRun: { type: 'boolean' },
             },
             required: ['nodeId'],
         },
     },
     {
         name: 'slate_check_updates',
-        description: 'Check local Slate version against the project slate.json slateToolVersion and the official GitHub Pages master version manifest; flags when the agent should ask the user to update.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                skipRemote: {
-                    type: 'boolean',
-                    description: 'When true, skips the remote HTTP fetch and only compares local vs project slate.json version.',
-                },
-                timeoutMs: {
-                    type: 'number',
-                    description: 'Optional HTTP fetch timeout in milliseconds (default 4000).',
-                },
-            },
-        },
+        description: 'Compare local Slate version against slate.json and GitHub Pages master manifest.',
+        inputSchema: { type: 'object', properties: { skipRemote: { type: 'boolean' }, timeoutMs: { type: 'number' } } },
     },
     {
         name: 'slate_migrate_nodes',
-        description: 'Migrate any legacy inline-code node JSON files in slate/nodes/ to canonical 1:1 paired <id>.<ext> + <id>.json files with sealed codeHash handshakes.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                dryRun: {
-                    type: 'boolean',
-                    description: 'When true, report which nodes would be migrated without writing to disk.',
-                },
-            },
-        },
+        description: 'Migrate legacy inline-code nodes to 1:1 paired source + JSON files with codeHash.',
+        inputSchema: { type: 'object', properties: { dryRun: { type: 'boolean' } } },
     },
     {
         name: 'slate_sync_hashes',
-        description: 'Re-seal codeHash contract handshakes in slate/nodes/**/*.json after intentional out-of-band edits to paired source files (marks verification stale until re-verified).',
+        description: 'Re-seal codeHash handshakes after out-of-band paired source edits.',
         inputSchema: {
             type: 'object',
             properties: {
-                nodeIds: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Optional subset of node IDs to re-seal (defaults to all paired nodes).',
-                },
-                dryRun: {
-                    type: 'boolean',
-                    description: 'When true, report which nodes have hash mismatches without writing.',
-                },
+                nodeIds: { type: 'array', items: { type: 'string' } },
+                dryRun: { type: 'boolean' },
             },
         },
     },
@@ -1292,6 +662,11 @@ export const MCP_TOOLS = RAW_MCP_TOOLS.map(tool => ({
     },
 }));
 
+export const MCP_SCHEMA_TOKENS_EST = Math.ceil(Buffer.byteLength(JSON.stringify(MCP_TOOLS), 'utf8') / 4);
+
+const MAX_PENDING_ANNOTATIONS_PIGGYBACK = 12;
+const MAX_PENDING_ANNOTATION_CHARS = 240;
+
 export class SlateMcpServer {
     private rl?: readline.Interface;
     private bridge?: SlateMcpBridge;
@@ -1299,6 +674,7 @@ export class SlateMcpServer {
     private readonly delegatedServers = new Map<string, SlateMcpServer>();
     private mutationQueue: Promise<unknown> = Promise.resolve();
     private streamQueue: Promise<void> = Promise.resolve();
+    private readonly mcpToolUsage = new Map<string, { calls: number; requestTokensEst: number; responseTokensEst: number }>();
 
     private async defaultProjectLanguage(): Promise<string> {
         const configText = await this.readTextIfExists(CONFIG_PATH);
@@ -1463,7 +839,7 @@ export class SlateMcpServer {
             }
             const merged: SlateLayout = {
                 ...latest,
-                notes: layout.notes,
+                notes: mergeBoardNotes(latest.notes, baseLayout.notes, layout.notes),
                 refs: layout.refs,
                 placeholders: layout.placeholders,
                 positions: applyPointDelta(latest.positions, baseLayout.positions, layout.positions),
@@ -1545,16 +921,33 @@ export class SlateMcpServer {
     }
 
     /** Tool: slate_find */
-    async toolFind(args: { query?: string; scope?: string; signature?: string }): Promise<Record<string, unknown>> {
+    async toolFind(args: {
+        query?: string;
+        scope?: string;
+        signature?: string;
+        limit?: number;
+        compact?: boolean;
+        openNotesOnly?: boolean;
+    }): Promise<Record<string, unknown>> {
         const q = (args.query ?? '').toLowerCase().trim();
         const scope = (args.scope ?? 'all').toLowerCase().trim();
         const sigFilter = (args.signature ?? '').toLowerCase().trim();
+        let limit: number | undefined;
+        if (args.limit !== undefined) {
+            if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1) {
+                throw new Error('slate_find "limit" must be a positive integer.');
+            }
+            limit = args.limit;
+        }
+        const compact = args.compact === true;
+        const openNotesOnly = args.openNotesOnly === true;
 
         const matchNodes = scope === 'all' || scope === 'nodes' || (!['flows', 'notes'].includes(scope) && scope.length > 0);
         const matchFlows = scope === 'all' || scope === 'flows';
         const matchNotes = scope === 'all' || scope === 'notes';
 
         const nodes: Array<Record<string, unknown>> = [];
+        let totalNodes = 0;
         if (matchNodes) {
             const configText = await this.readTextIfExists(CONFIG_PATH);
             const defaultLanguage = configText ? parseConfig(configText).language : 'python';
@@ -1599,15 +992,26 @@ export class SlateMcpServer {
                         matched = sig.toLowerCase().includes(sigFilter);
                     }
                     if (matched) {
-                        nodes.push({
-                            id,
-                            name: node.name,
-                            path: file,
-                            signature: sig,
-                            intent: node.intent,
-                            contract: node.contract,
-                            locked: node.locked,
-                        });
+                        totalNodes++;
+                        if (!limit || nodes.length < limit) {
+                            nodes.push(compact
+                                ? {
+                                    id,
+                                    signature: sig,
+                                    ...(node.intent ? { intent: node.intent } : {}),
+                                    ...(node.contract ? { contract: node.contract } : {}),
+                                    ...(node.locked ? { locked: true } : {}),
+                                }
+                                : {
+                                    id,
+                                    name: node.name,
+                                    path: file,
+                                    signature: sig,
+                                    intent: node.intent,
+                                    contract: node.contract,
+                                    locked: node.locked,
+                                });
+                        }
                     }
                 } catch {
                     // skip unreadable
@@ -1616,6 +1020,7 @@ export class SlateMcpServer {
         }
 
         const flows: Array<Record<string, unknown>> = [];
+        let totalFlows = 0;
         if (matchFlows) {
             const flowFiles = await this.findFlowFiles();
             for (const file of flowFiles) {
@@ -1632,15 +1037,26 @@ export class SlateMcpServer {
                             || flow.wires.some(w => w.from.toLowerCase().includes(q) || w.to.toLowerCase().includes(q));
                     }
                     if (matched) {
-                        flows.push({
-                            id,
-                            name: flow.name,
-                            path: file,
-                            inputs: flow.inputs.map(i => i.name),
-                            outputs: flow.outputs.map(o => o.name),
-                            instanceCount: flow.instances.length,
-                            wireCount: flow.wires.length,
-                        });
+                        totalFlows++;
+                        if (!limit || flows.length < limit) {
+                            flows.push(compact
+                                ? {
+                                    id,
+                                    ...(flow.inputs.length ? { inputs: flow.inputs.map(i => i.name) } : {}),
+                                    ...(flow.outputs.length ? { outputs: flow.outputs.map(o => o.name) } : {}),
+                                    instanceCount: flow.instances.length,
+                                    wireCount: flow.wires.length,
+                                }
+                                : {
+                                    id,
+                                    name: flow.name,
+                                    path: file,
+                                    inputs: flow.inputs.map(i => i.name),
+                                    outputs: flow.outputs.map(o => o.name),
+                                    instanceCount: flow.instances.length,
+                                    wireCount: flow.wires.length,
+                                });
+                        }
                     }
                 } catch {
                     // skip unreadable
@@ -1649,33 +1065,47 @@ export class SlateMcpServer {
         }
 
         const notes: Array<Record<string, unknown>> = [];
+        let totalNotes = 0;
         if (matchNotes) {
             const layout = await this.readLayout();
             for (const note of layout.notes) {
+                if (openNotesOnly && (note.status ?? 'open') !== 'open') continue;
                 let matched = !q;
                 if (q) {
                     matched = note.id.toLowerCase().includes(q)
                         || note.title.toLowerCase().includes(q)
                         || note.body.toLowerCase().includes(q)
-                        || (Boolean(note.attachedTo) && note.attachedTo!.toLowerCase().includes(q));
+                        || (Boolean(note.attachedTo) && note.attachedTo!.toLowerCase().includes(q))
+                        || (Boolean(note.tag) && note.tag!.toLowerCase().includes(q));
                 }
                 if (matched) {
-                    notes.push({
-                        id: note.id,
-                        title: note.title,
-                        body: note.body,
-                        attachedTo: note.attachedTo,
-                        position: layout.positions[note.id] ?? null,
-                    });
+                    totalNotes++;
+                    if (!limit || notes.length < limit) {
+                        const pos = layout.positions[note.id] ?? null;
+                        notes.push({
+                            id: note.id,
+                            title: note.title,
+                            body: note.body,
+                            attachedTo: note.attachedTo,
+                            ...(!compact ? { position: pos } : (pos ? { position: pos } : {})),
+                            ...(note.mode ? { mode: note.mode } : {}),
+                            ...(note.author ? { author: note.author } : {}),
+                            ...(note.status ? { status: note.status } : {}),
+                            ...(note.tag ? { tag: note.tag } : {}),
+                            ...(note.replies?.length ? { replies: note.replies } : {}),
+                        });
+                    }
                 }
             }
         }
 
+        const truncated = Boolean(limit && (totalNodes > nodes.length || totalFlows > flows.length || totalNotes > notes.length));
         return {
             ok: true,
             nodes,
             flows,
             notes,
+            ...(truncated ? { truncated: true, totals: { nodes: totalNodes, flows: totalFlows, notes: totalNotes } } : {}),
         };
     }
 
@@ -1744,59 +1174,411 @@ export class SlateMcpServer {
         };
     }
 
+    /** Emit a best-effort live activity pulse to the active Slate webview (never throws). */
+    private async emitActivity(event: AgentActivityEvent): Promise<void> {
+        const payload: AgentActivityEvent = { ...event, timestamp: event.timestamp ?? Date.now() };
+        try {
+            if (this.bridge?.reportActivity) {
+                await this.bridge.reportActivity(payload);
+                return;
+            }
+            const record = await readValidatedLiveBridgeRecord(this.workspaceRoot, this.options?.bridgeDir);
+            if (!record) return;
+            await new Promise<void>(resolve => {
+                const req = http.request({
+                    hostname: '127.0.0.1',
+                    port: record.port,
+                    path: '/activity',
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Host: `127.0.0.1:${record.port}`,
+                        [LIVE_BRIDGE_TOKEN_HEADER]: record.token,
+                    },
+                    timeout: 400,
+                }, res => {
+                    res.resume();
+                    resolve();
+                });
+                req.on('error', () => resolve());
+                req.on('timeout', () => { req.destroy(); resolve(); });
+                req.write(JSON.stringify(payload));
+                req.end();
+            });
+        } catch {
+            // Live activity is best-effort only.
+        }
+    }
+
+    /** Collect compact open human annotations so the frontier agent sees canvas feedback without extra turns. */
+    private async collectPendingHumanAnnotations(touchedNodeIds: ReadonlySet<string>): Promise<{
+        items: Array<Record<string, unknown>>;
+        overflow: number;
+    }> {
+        try {
+            const layout = await this.readLayout();
+            const openHuman = layout.notes.filter(note =>
+                note.author === 'human' && (note.status ?? 'open') === 'open',
+            );
+            if (openHuman.length === 0) return { items: [], overflow: 0 };
+            const prioritized = [...openHuman].sort((a, b) => {
+                const aHit = a.attachedTo && touchedNodeIds.has(a.attachedTo) ? 1 : 0;
+                const bHit = b.attachedTo && touchedNodeIds.has(b.attachedTo) ? 1 : 0;
+                return bHit - aHit;
+            });
+            const capped = prioritized.slice(0, MAX_PENDING_ANNOTATIONS_PIGGYBACK);
+            const items = capped.map(note => {
+                const rawBody = (note.body || note.title).trim();
+                const text = rawBody.length > MAX_PENDING_ANNOTATION_CHARS
+                    ? `${rawBody.slice(0, MAX_PENDING_ANNOTATION_CHARS - 1)}…`
+                    : rawBody;
+                return {
+                    id: note.id,
+                    ...(note.attachedTo ? { target: note.attachedTo } : {}),
+                    ...(note.tag ? { tag: note.tag } : {}),
+                    text,
+                };
+            });
+            return { items, overflow: Math.max(0, openHuman.length - capped.length) };
+        } catch {
+            return { items: [], overflow: 0 };
+        }
+    }
+
+    private extractTouchedNodeIds(toolName: string, args: Record<string, unknown>, result: Record<string, unknown>): Set<string> {
+        const ids = new Set<string>();
+        const pushStr = (v: unknown) => { if (typeof v === 'string' && v.trim()) ids.add(v.trim()); };
+        const pushArr = (v: unknown) => { if (Array.isArray(v)) for (const item of v) pushStr(item); };
+        const pushCombinedStub = (rawName: unknown, rawModule: unknown) => {
+            if (typeof rawName !== 'string' || !rawName.trim()) return;
+            const name = rawName.trim().replace(/\\/g, '/');
+            const mod = typeof rawModule === 'string'
+                ? rawModule.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+                : '';
+            ids.add(mod && !name.includes('/') ? `${mod}/${name}` : name);
+        };
+        if (toolName === 'slate_define_stub') {
+            pushCombinedStub(args.name, args.module);
+        } else {
+            pushStr(args.name);
+        }
+        pushStr(args.nodeId);
+        pushStr(args.target);
+        pushStr(args.attachedTo);
+        pushArr(args.nodeIds);
+        if (Array.isArray(args.stubs)) {
+            for (const stub of args.stubs) {
+                if (stub && typeof stub === 'object') {
+                    const s = stub as Record<string, unknown>;
+                    pushCombinedStub(s.name, s.module);
+                }
+            }
+        }
+        if (toolName === 'slate_define_stub') {
+            if (Array.isArray(result.created)) {
+                for (const item of result.created) {
+                    if (typeof item === 'string') pushStr(item);
+                    else if (item && typeof item === 'object') pushStr((item as Record<string, unknown>).id);
+                }
+            }
+            if (Array.isArray(result.stubs)) {
+                for (const stub of result.stubs) {
+                    if (typeof stub === 'string') pushStr(stub);
+                    else if (stub && typeof stub === 'object') pushStr((stub as Record<string, unknown>).id);
+                }
+            }
+        }
+        if (toolName === 'slate_wire_flow') {
+            const flowId = (typeof args.flow === 'string' && args.flow.trim()) ? args.flow.trim() : MAIN_FLOW;
+            ids.add(flowId);
+            ids.add(`flow:${flowId}`);
+            if (Array.isArray(args.instances)) {
+                for (const inst of args.instances) {
+                    if (inst && typeof inst === 'object') {
+                        pushStr((inst as Record<string, unknown>).node);
+                    }
+                }
+            }
+        }
+        if (toolName === 'slate_place_notes') {
+            if (Array.isArray(args.notes)) {
+                for (const note of args.notes) {
+                    if (note && typeof note === 'object') {
+                        pushStr((note as Record<string, unknown>).attachedTo);
+                    }
+                }
+            }
+            if (Array.isArray(result.notes)) {
+                for (const note of result.notes) {
+                    if (note && typeof note === 'object') {
+                        pushStr((note as Record<string, unknown>).attachedTo);
+                    }
+                }
+            }
+        }
+        if (toolName === 'slate_forge_batch' && Array.isArray(result.results)) {
+            for (const item of result.results) {
+                if (item && typeof item === 'object') pushStr((item as Record<string, unknown>).nodeId);
+            }
+        }
+        return ids;
+    }
+
+    private activityForToolStart(toolName: string, args: Record<string, unknown>): AgentActivityEvent | null {
+        const ids = [...this.extractTouchedNodeIds(toolName, args, {})];
+        const rawFlow = typeof args.flow === 'string' && args.flow.trim() ? args.flow.trim() : undefined;
+        const flowId = toolName === 'slate_wire_flow' ? (rawFlow ?? MAIN_FLOW) : rawFlow;
+        switch (toolName) {
+            case 'slate_define_stub':
+            case 'slate_define_class':
+                return { nodeIds: ids, phase: 'stubbing', label: ids.length === 1 ? `Stubbing ${ids[0]}` : `Stubbing ${ids.length || ''} node(s)`.trim(), ttlMs: 8000 };
+            case 'slate_forge_batch':
+            case 'slate_forge_submit':
+                return { nodeIds: ids, phase: 'forging', label: ids.length ? `Forging ${ids.length} node(s)` : 'Forging stubs', ttlMs: 30000 };
+            case 'slate_wire_flow':
+            case 'slate_lift_to_flow':
+            case 'slate_scratchpad':
+                return { nodeIds: ids, flowId, phase: 'wiring', label: flowId ? `Wiring ${flowId}` : 'Updating graph', ttlMs: 8000 };
+            case 'slate_run_flow':
+            case 'slate_verify_flow':
+            case 'slate_verify_ci':
+                return { nodeIds: ids, flowId, phase: 'verifying', label: flowId ? `Verifying ${flowId}` : 'Verifying workspace', ttlMs: 12000 };
+            case 'slate_compile':
+                return { nodeIds: ids, phase: 'compiling', label: 'Compiling project', ttlMs: 8000 };
+            case 'slate_place_notes':
+                return { nodeIds: ids, phase: 'noting', label: 'Updating annotations', ttlMs: 5000 };
+            default:
+                return null;
+        }
+    }
+
+    private recordMcpUsage(tool: string, reqBytes: number, respBytes: number): void {
+        const reqTok = Math.ceil(reqBytes / 4);
+        const respTok = Math.ceil(respBytes / 4);
+        const prev = this.mcpToolUsage.get(tool) ?? { calls: 0, requestTokensEst: 0, responseTokensEst: 0 };
+        prev.calls += 1;
+        prev.requestTokensEst += reqTok;
+        prev.responseTokensEst += respTok;
+        this.mcpToolUsage.set(tool, prev);
+    }
+
+    getMcpUsageSnapshot(): McpUsageSnapshot {
+        let calls = 0;
+        let requestTokensEst = 0;
+        let responseTokensEst = 0;
+        const byTool = [...this.mcpToolUsage.entries()]
+            .map(([tool, row]) => {
+                calls += row.calls;
+                requestTokensEst += row.requestTokensEst;
+                responseTokensEst += row.responseTokensEst;
+                return { tool, ...row };
+            })
+            .sort((a, b) => (b.requestTokensEst + b.responseTokensEst) - (a.requestTokensEst + a.responseTokensEst));
+        return {
+            calls,
+            requestTokensEst,
+            responseTokensEst,
+            totalTokensEst: requestTokensEst + responseTokensEst,
+            schemaTokensEst: MCP_SCHEMA_TOKENS_EST,
+            byTool,
+        };
+    }
+
     /** Tool: slate_place_notes */
     async toolPlaceNotes(args: {
         id?: string;
         title?: string;
         body?: string;
         attachedTo?: string | null;
+        mode?: NoteMode;
+        author?: NoteAuthor;
+        status?: NoteStatus;
+        tag?: NoteTag;
         position?: { x: number; y: number };
+        replyTo?: string;
+        resolveIds?: string[];
         notes?: Array<{
             id?: string;
             title: string;
-            body: string;
+            body?: string;
             attachedTo?: string | null;
+            mode?: NoteMode;
+            author?: NoteAuthor;
+            status?: NoteStatus;
+            tag?: NoteTag;
             position?: { x: number; y: number };
         }>;
     }): Promise<Record<string, unknown>> {
+        // Strict upfront validation of top-level scalar fields and enums
+        const topMode = validateOptionalNoteEnum<NoteMode>(args.mode, NOTE_MODE_SET, 'mode');
+        const topAuthor = validateOptionalNoteEnum<NoteAuthor>(args.author, NOTE_AUTHOR_SET, 'author');
+        const topStatus = validateOptionalNoteEnum<NoteStatus>(args.status, NOTE_STATUS_SET, 'status');
+        const topTag = validateOptionalNoteEnum<NoteTag>(args.tag, NOTE_TAG_SET, 'tag');
+        if (args.id !== undefined && typeof args.id !== 'string') {
+            throw new Error('Note "id" must be a string.');
+        }
+        if (args.title !== undefined && typeof args.title !== 'string') {
+            throw new Error('Note "title" must be a non-empty string.');
+        }
+        if (args.body !== undefined && typeof args.body !== 'string') {
+            throw new Error('Note "body" must be a string.');
+        }
+        if (args.attachedTo !== undefined && args.attachedTo !== null && typeof args.attachedTo !== 'string') {
+            throw new Error('Note "attachedTo" must be a string or null.');
+        }
+        if (args.notes !== undefined && !Array.isArray(args.notes)) {
+            throw new Error('slate_place_notes "notes" must be an array.');
+        }
+        if (args.replyTo !== undefined) {
+            if (typeof args.replyTo !== 'string' || !args.replyTo.trim()) {
+                throw new Error('slate_place_notes "replyTo" must be a non-empty string.');
+            }
+        }
+        if (args.resolveIds !== undefined) {
+            if (!Array.isArray(args.resolveIds)) {
+                throw new Error('slate_place_notes "resolveIds" must be an array of strings.');
+            }
+            for (const entry of args.resolveIds) {
+                if (typeof entry !== 'string' || !entry.trim()) {
+                    throw new Error('slate_place_notes "resolveIds" entries must be non-empty strings.');
+                }
+            }
+        }
+
         const layout = await this.readLayout();
         const baseLayout: SlateLayout = structuredClone(layout);
-        const incoming = args.notes && args.notes.length > 0
-            ? args.notes
-            : (args.title ? [{
+        const nowIso = new Date().toISOString();
+        const updatedById = new Map<string, BoardNote>();
+        const notFound: string[] = [];
+
+        // 1. Create / update notes
+        const incoming: Array<Record<string, unknown>> = args.notes && args.notes.length > 0
+            ? (args.notes as Array<Record<string, unknown>>)
+            : (args.title !== undefined && args.replyTo === undefined ? [{
                 id: args.id,
                 title: args.title,
-                body: args.body ?? '',
-                attachedTo: args.attachedTo ?? null,
+                body: args.body,
+                attachedTo: args.attachedTo,
+                mode: topMode,
+                author: topAuthor,
+                status: topStatus,
+                tag: topTag,
                 position: args.position,
             }] : []);
 
-        if (incoming.length === 0) {
-            throw new Error('Must provide at least one note with title and body.');
+        for (const rawItem of incoming) {
+            if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+                throw new Error('Each note entry must be an object.');
+            }
+            if (rawItem.id !== undefined && typeof rawItem.id !== 'string') {
+                throw new Error('Note "id" must be a string.');
+            }
+            if (typeof rawItem.title !== 'string' || !rawItem.title.trim()) {
+                throw new Error('Note "title" must be a non-empty string.');
+            }
+            if (rawItem.body !== undefined && typeof rawItem.body !== 'string') {
+                throw new Error('Note "body" must be a string.');
+            }
+            if (rawItem.attachedTo !== undefined && rawItem.attachedTo !== null && typeof rawItem.attachedTo !== 'string') {
+                throw new Error('Note "attachedTo" must be a string or null.');
+            }
+            const itemMode = validateOptionalNoteEnum<NoteMode>(rawItem.mode, NOTE_MODE_SET, 'mode');
+            const itemAuthor = validateOptionalNoteEnum<NoteAuthor>(rawItem.author, NOTE_AUTHOR_SET, 'author');
+            const itemStatus = validateOptionalNoteEnum<NoteStatus>(rawItem.status, NOTE_STATUS_SET, 'status');
+            const itemTag = validateOptionalNoteEnum<NoteTag>(rawItem.tag, NOTE_TAG_SET, 'tag');
+
+            const title = rawItem.title.trim();
+            const noteBody = rawItem.body !== undefined ? rawItem.body : '';
+            const rawId = typeof rawItem.id === 'string' && rawItem.id.trim() ? rawItem.id.trim() : undefined;
+
+            const existingIndex = rawId ? layout.notes.findIndex(n => n.id === rawId) : -1;
+            const prev = existingIndex >= 0 ? layout.notes[existingIndex] : undefined;
+            const attachedTo: string | null = rawItem.attachedTo !== undefined
+                ? rawItem.attachedTo
+                : (prev ? prev.attachedTo : null);
+            const mode = itemMode ?? prev?.mode;
+            const author = itemAuthor ?? prev?.author;
+            const status = itemStatus ?? prev?.status;
+            const tag = itemTag ?? prev?.tag;
+
+            const built: BoardNote = {
+                id: prev ? prev.id : (rawId || `note-${randomUUID().slice(0, 8)}`),
+                title,
+                body: noteBody,
+                attachedTo,
+                ...(mode ? { mode } : {}),
+                ...(author ? { author } : {}),
+                ...(status ? { status } : {}),
+                ...(tag ? { tag } : {}),
+                ...(prev?.replies?.length ? { replies: prev.replies } : {}),
+                ...(prev?.createdAt ? { createdAt: prev.createdAt } : (mode === 'overlay' || author ? { createdAt: nowIso } : {})),
+                ...(mode === 'overlay' || author || status || prev?.updatedAt ? { updatedAt: nowIso } : {}),
+            };
+            const noteId = built.id;
+
+            if (existingIndex >= 0) {
+                layout.notes[existingIndex] = built;
+            } else {
+                layout.notes.push(built);
+            }
+            updatedById.set(noteId, built);
+
+            const pos = rawItem.position as { x?: unknown; y?: unknown } | undefined;
+            if (pos && typeof pos === 'object' && typeof pos.x === 'number' && typeof pos.y === 'number' && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+                layout.positions[noteId] = { x: pos.x, y: pos.y };
+            }
         }
 
-        const updatedNotes: BoardNote[] = [];
-        for (const item of incoming) {
-            const title = (item.title ?? '').trim();
-            if (!title) throw new Error('Note title cannot be empty.');
-            const noteBody = item.body ?? '';
-            const attachedTo = item.attachedTo ?? null;
-
-            let existingIndex = item.id ? layout.notes.findIndex(n => n.id === item.id) : -1;
-            let noteId = item.id;
-            if (existingIndex >= 0 && noteId) {
-                layout.notes[existingIndex] = { id: noteId, title, body: noteBody, attachedTo };
-                updatedNotes.push(layout.notes[existingIndex]);
-            } else {
-                noteId = noteId || `note-${randomUUID().slice(0, 8)}`;
-                const newNote: BoardNote = { id: noteId, title, body: noteBody, attachedTo };
-                layout.notes.push(newNote);
-                updatedNotes.push(newNote);
+        // 2. Append an inline reply to an existing note thread (applied BEFORE resolveIds so explicit resolution wins)
+        const hasReplyOp = args.replyTo !== undefined;
+        if (hasReplyOp) {
+            const replyTargetId = args.replyTo!.trim();
+            const idx = layout.notes.findIndex(n => n.id === replyTargetId);
+            if (idx < 0) throw new Error(`Note "${replyTargetId}" not found.`);
+            if (typeof args.body !== 'string' || !args.body.trim()) {
+                throw new Error('Reply body must be a non-empty string.');
             }
+            const replyBody = args.body.trim();
+            const replyAuthor: NoteAuthor = topAuthor ?? 'agent';
+            const reply: NoteReply = {
+                id: `reply-${randomUUID().slice(0, 8)}`,
+                author: replyAuthor,
+                body: replyBody,
+                createdAt: nowIso,
+            };
+            const existing = layout.notes[idx];
+            const nextStatus: NoteStatus = topStatus ?? (replyAuthor === 'agent' ? 'addressed' : 'open');
+            layout.notes[idx] = {
+                ...existing,
+                status: nextStatus,
+                replies: [...(existing.replies ?? []), reply],
+                updatedAt: nowIso,
+            };
+            updatedById.set(existing.id, layout.notes[idx]);
+        }
 
-            if (item.position && Number.isFinite(item.position.x) && Number.isFinite(item.position.y)) {
-                layout.positions[noteId] = { x: item.position.x, y: item.position.y };
+        // 3. Batch resolve / status update by IDs
+        const hasResolveOp = Array.isArray(args.resolveIds) && args.resolveIds.length > 0;
+        if (hasResolveOp) {
+            const nextStatus: NoteStatus = topStatus ?? 'resolved';
+            for (const rawTargetId of args.resolveIds!) {
+                const targetId = rawTargetId.trim();
+                const idx = layout.notes.findIndex(n => n.id === targetId);
+                if (idx < 0) {
+                    if (!notFound.includes(targetId)) notFound.push(targetId);
+                    continue;
+                }
+                layout.notes[idx] = { ...layout.notes[idx], status: nextStatus, updatedAt: nowIso };
+                updatedById.set(targetId, layout.notes[idx]);
             }
+        }
+
+        const updatedNotes = [...updatedById.values()];
+        if (hasResolveOp && incoming.length === 0 && !hasReplyOp && updatedNotes.length === 0) {
+            throw new Error(`Notes not found: ${notFound.join(', ')}`);
+        }
+        if (incoming.length === 0 && updatedNotes.length === 0) {
+            throw new Error('Must provide at least one note with title and body, or replyTo/resolveIds.');
         }
 
         await this.writeLayout(layout, baseLayout);
@@ -1805,6 +1587,7 @@ export class SlateMcpServer {
         return {
             ok: true,
             notes: updatedNotes,
+            ...(notFound.length > 0 ? { notFound } : {}),
         };
     }
 
@@ -3140,7 +2923,7 @@ export class SlateMcpServer {
             ...(typeof args.recentLimit === 'number' ? { recentLimit: args.recentLimit } : {}),
             ...(typeof args.nodeLimit === 'number' ? { nodeLimit: args.nodeLimit } : {}),
         });
-        return { ok: !summary.error, ...summary };
+        return { ok: !summary.error, ...summary, mcp: this.getMcpUsageSnapshot() };
     }
 
     /** Shared workspace graph/index loader for slate_references, slate_blast_radius, and slate_hotspots. */
@@ -4586,7 +4369,10 @@ export class SlateMcpServer {
 
     /** Call a tool directly by name and arguments */
     async callTool(name: string, rawArgs: Record<string, unknown>): Promise<McpToolCallResult> {
+        let reqBytes = 0;
+        let startActivity: AgentActivityEvent | null = null;
         try {
+            reqBytes = Buffer.byteLength(JSON.stringify(rawArgs ?? {}), 'utf8');
             const { server, args } = await this.resolveTargetServer(rawArgs);
             if (server !== this) {
                 return await server.callTool(name, args);
@@ -4598,6 +4384,11 @@ export class SlateMcpServer {
                 || (name === 'slate_compile' && ((args as { dryRun?: unknown; check?: unknown }).dryRun === true || (args as { check?: unknown }).check === true));
             if (!isReadOnlyOrExplicitMigration) {
                 await this.ensurePairedMigration();
+            }
+            reqBytes = Buffer.byteLength(JSON.stringify(args ?? {}), 'utf8');
+            startActivity = this.activityForToolStart(name, args);
+            if (startActivity) {
+                void this.emitActivity(startActivity);
             }
             let result: Record<string, unknown>;
             switch (name) {
@@ -4698,19 +4489,49 @@ export class SlateMcpServer {
                         dryRun: (args as { dryRun?: unknown }).dryRun === true,
                     }) as unknown as Promise<Record<string, unknown>>);
                     break;
-                default:
+                default: {
+                    const unknownMsg = `Unknown tool: "${name}"`;
+                    this.recordMcpUsage(name, reqBytes, Buffer.byteLength(unknownMsg, 'utf8'));
                     return {
-                        content: [{ type: 'text', text: `Unknown tool: "${name}"` }],
+                        content: [{ type: 'text', text: unknownMsg }],
                         isError: true,
                     };
+                }
             }
+            const touchedIds = this.extractTouchedNodeIds(name, args, result);
+            if (startActivity) {
+                void this.emitActivity({
+                    nodeIds: [...touchedIds],
+                    flowId: startActivity.flowId,
+                    phase: startActivity.phase,
+                    label: startActivity.label,
+                    ttlMs: 3500,
+                });
+            }
+            if (name !== 'slate_check_updates') {
+                const pending = await this.collectPendingHumanAnnotations(touchedIds);
+                if (pending.items.length > 0) {
+                    result = {
+                        ...result,
+                        _pendingAnnotations: pending.items,
+                        ...(pending.overflow > 0 ? { _pendingAnnotationsOverflow: pending.overflow } : {}),
+                    };
+                }
+            }
+            const compactJson = JSON.stringify(result);
+            this.recordMcpUsage(name, reqBytes, Buffer.byteLength(compactJson, 'utf8'));
             return {
-                content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+                content: [{ type: 'text', text: compactJson }],
                 isError: false,
             };
         } catch (error) {
+            if (startActivity) {
+                void this.emitActivity({ phase: 'idle' });
+            }
+            const errMsg = error instanceof Error ? error.message : String(error);
+            this.recordMcpUsage(name, reqBytes, Buffer.byteLength(errMsg, 'utf8'));
             return {
-                content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
+                content: [{ type: 'text', text: errMsg }],
                 isError: true,
             };
         }

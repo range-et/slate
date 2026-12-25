@@ -6,6 +6,17 @@ Chronological engineering log of Slate milestones, architecture shifts, field-ru
 
 ---
 
+## 2026-12-24 — Interactive On-Node Annotation Overlays, Live Agent Activity Halo & MCP Token Efficiency Pass
+
+- **What shipped:**
+  - **On-Node Annotation Overlays (`harness_protocol.ts`, `slate_model.ts`, `src/harness/graph.ts`, `src/harness/main.tsx`, `src/harness/styles.css`, `harness_panel.ts`):** Extended `BoardNote` backwards-compatibly with optional overlay metadata (`mode: 'overlay'`, `author`, `status`, `tag`, `replies`, `createdAt`, `updatedAt`) and three-way ID-based `mergeBoardNotes` in `writeLayout` so concurrent MCP writes never clobber human canvas notes. Added **`C` quick-annotate** (opens an inline composer directly on the selected node, or toggles Annotate Mode banner to click any node), one-click tags (`fix`, `change`, `question`, `keep`, `split`), inline replies & resolve/reopen (`✓`/`↺`) without leaving the canvas, **`O` overlay visibility cycle** (`expanded` → `badges` → `hidden`), and a topbar **`Copy Notes (N)`** compact prompt exporter. Legacy board notes (`mode` unset/`'board'`) stay untouched.
+  - **Two-Way Agent Pickup & Live Activity Halo (`slate_mcp_server.ts`, `harness_panel.ts`, `slate_instructions.ts`):** Open human annotations automatically piggyback as compact `_pendingAnnotations` on MCP tool responses (prioritizing touched nodes, capped at 12 with overflow count) so the frontier agent picks up mid-session human feedback without extra turns; `slate_place_notes` now supports `replyTo` (marking `addressed`) and batch `resolveIds`. Added authenticated `POST /activity` on the local live bridge so active nodes display a Monad-styled `AGENT · <phase>` halo and topbar indicator while MCP tools run.
+  - **MCP Token Efficiency Pass (`slate_mcp_server.ts`):** Deduplicated and slimmed `RAW_MCP_TOOLS` schemas across all 30 tools down to **18,112 bytes (~4,528 est. tokens, ~59% reduction)** while keeping full JSON Schema property validity (`stubs.items.properties`, nullable `attachedTo`), switched MCP tool responses from pretty-printed to compact single-line JSON (~25–35% response token savings), added strict `limit` validation, `compact`, and `openNotesOnly` to `slate_find`, and added per-session `mcp` payload token telemetry (including failed/unknown calls) to `slate_usage` without touching Tier-2 `byOperation`.
+- **Verification:**
+  - `npm run verify:launch` green (TypeScript + ESLint 0 warnings, Vitest **78/78 files / 1,307 tests** including `test/annotation_overlay_and_efficiency.test.ts` with adversarial PR-review regressions, Stryker **100.00%** mutation score, Vite build, extension compile, contracts, Python round-trips, Playwright **126/126**, Extension Host **78/78** including authenticated `/activity` live bridge assertions, Workbench QA).
+
+---
+
 ## 2026-12-20 — Forced 1:1 Paired Atom Files, `codeHash` Handshake, `NamedTuple` Flows, `ruff` Formatter, `compile --check`, Pytest Hook & Swarm Concurrency
 
 - **PR:** [#106](https://github.com/range-et/slate/pull/106)

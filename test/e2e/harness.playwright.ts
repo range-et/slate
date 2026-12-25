@@ -527,3 +527,140 @@ test('MCP frontier architect live camera sync centers and selects target on focu
     // Canvas pane remains visible and responsive
     await expect(page.locator('.react-flow__pane')).toBeVisible();
 });
+
+test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Notes) and live agent activity halo', async ({ page }) => {
+    await page.goto('/harness.html?demo');
+    const clampNode = page.locator('.react-flow__node[data-id="clamp"]');
+    const refClampNode = page.locator('.react-flow__node[data-id="ref-clamp"]');
+    await expect(clampNode).toBeVisible();
+    await expect(refClampNode).toBeVisible();
+
+    // 1. Press C with no node selected -> enters Annotate Mode banner; clicking a node opens on-node inline composer.
+    await page.keyboard.press('c');
+    await expect(page.getByTestId('annotate-mode-banner')).toBeVisible();
+    await expect(page.getByTestId('annotate-mode-toggle')).toHaveAttribute('aria-pressed', 'true');
+
+    await clampNode.locator('strong').click();
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    // Only the clicked node opens the composer (not its ref aliases), with unique data-testids.
+    const composer = page.getByTestId('node-annotation-composer-clamp');
+    await expect(composer).toHaveCount(1);
+    await expect(composer).toBeVisible();
+    await expect(page.getByTestId('node-annotation-composer-ref-clamp')).toHaveCount(0);
+
+    // Selecting a tag chip + typing draft then pressing Escape (with focus on tag chip) resets both on next open.
+    const changeTagBtn = composer.getByRole('button', { name: 'change', exact: true });
+    await composer.getByTestId('node-annotation-input').fill('Transient draft to cancel');
+    await changeTagBtn.click();
+    await expect(changeTagBtn).toHaveAttribute('aria-pressed', 'true');
+    await changeTagBtn.focus();
+    await page.keyboard.press('Escape');
+    await expect(composer).toHaveCount(0);
+
+    // Reopen composer on selected clamp node with C -> draft and tag chip must both be reset.
+    await page.keyboard.press('c');
+    await expect(composer).toBeVisible();
+    await expect(composer.getByTestId('node-annotation-input')).toHaveValue('');
+    await expect(composer.getByRole('button', { name: 'change', exact: true })).toHaveAttribute('aria-pressed', 'false');
+
+    // Pick 'fix' tag, type comment, press Enter -> overlay pins directly on top of clamp node.
+    await composer.getByRole('button', { name: 'fix', exact: true }).click();
+    const input = composer.getByTestId('node-annotation-input');
+    await input.fill('Handle lower > upper edge case');
+    await input.press('Enter');
+
+    // data-testids are unique between definition node (`clamp`) and ref alias (`ref-clamp`).
+    const overlay = page.getByTestId('node-annotation-overlay-clamp');
+    const refOverlay = page.getByTestId('node-annotation-overlay-ref-clamp');
+    await expect(overlay).toHaveCount(1);
+    await expect(overlay).toBeVisible();
+    await expect(refOverlay).toHaveCount(1);
+    await expect(refOverlay).toBeVisible();
+    await expect(overlay).toContainText('Handle lower > upper edge case');
+    await expect(overlay).toContainText('fix');
+    await expect(overlay).toContainText('OPEN');
+    await expect(page.getByTestId('node-annotation-badge-clamp')).toHaveCount(1);
+    await expect(page.getByTestId('node-annotation-badge-clamp')).toContainText('1');
+    await expect(page.getByTestId('node-annotation-badge-ref-clamp')).toHaveCount(1);
+    await expect(page.getByTestId('node-annotation-badge-ref-clamp')).toContainText('1');
+    await expect(page.getByTestId('node-annotate-btn-clamp')).toHaveCount(1);
+    await expect(page.getByTestId('node-annotate-btn-ref-clamp')).toHaveCount(1);
+
+    // Clicking clamp's badge in expanded mode collapses ONLY clamp without flipping global Overlays: expanded.
+    await page.getByTestId('node-annotation-badge-clamp').click();
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');
+    await expect(overlay).toHaveCount(0);
+    await expect(refOverlay).toBeVisible();
+
+    // Clicking clamp's badge again expands clamp back.
+    await page.getByTestId('node-annotation-badge-clamp').click();
+    await expect(overlay).toBeVisible();
+
+    // Topbar Copy Notes button appears with count (1) and exports prompt digest without unhandled rejection.
+    const copyBtn = page.getByTestId('copy-open-notes-btn');
+    await expect(copyBtn).toContainText('Copy Notes (1)');
+    await copyBtn.click();
+
+    // 2. Reply inline & resolve/reopen right on the node overlay.
+    await overlay.getByRole('button', { name: 'Reply to annotation' }).click();
+    const replyInput = overlay.getByPlaceholder('Reply to thread…');
+    await replyInput.fill('Also test equal bounds');
+    await replyInput.press('Enter');
+    await expect(overlay).toContainText('Also test equal bounds');
+
+    await overlay.getByRole('button', { name: 'Resolve annotation' }).click();
+    await expect(overlay).toContainText('RESOLVED');
+    await expect(page.getByTestId('copy-open-notes-btn')).toHaveCount(0);
+
+    await overlay.getByRole('button', { name: 'Reopen annotation' }).click();
+    await expect(overlay).toContainText('OPEN');
+    await expect(page.getByTestId('copy-open-notes-btn')).toContainText('Copy Notes (1)');
+
+    // 3. Cycle overlay visibility with O hotkey: expanded -> badges -> hidden -> expanded.
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
+    await expect(overlay).toHaveCount(0);
+    await expect(page.getByTestId('node-annotation-badge-clamp')).toBeVisible();
+
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('hidden');
+    await expect(page.getByTestId('node-annotation-badge-clamp')).toHaveCount(0);
+
+    // Pinning a new note while Overlays: hidden auto-switches to Overlays: expanded so the new note is visible.
+    await page.keyboard.press('c');
+    await expect(composer).toBeVisible();
+    await composer.getByTestId('node-annotation-input').fill('Pinned from hidden mode');
+    await composer.getByTestId('node-annotation-input').press('Enter');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');
+    await expect(overlay).toBeVisible();
+    await expect(overlay).toContainText('Pinned from hidden mode');
+
+    // Cycle full loop back to expanded via O to confirm clean state reset.
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('hidden');
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');
+    await expect(overlay).toBeVisible();
+
+    // 4. Live agent activity halo appears on active node & topbar with unique data-testids, then clears on idle.
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { nodeIds: ['clamp'], phase: 'forging', label: 'Forging clamp', ttlMs: 10000 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-clamp')).toHaveCount(1);
+    await expect(page.getByTestId('agent-activity-node-clamp')).toContainText('AGENT · forging');
+    await expect(page.getByTestId('agent-activity-node-ref-clamp')).toHaveCount(1);
+    await expect(page.getByTestId('agent-activity-node-ref-clamp')).toContainText('AGENT · forging');
+    await expect(page.getByTestId('status-agent-activity')).toContainText('Forging clamp');
+
+    await page.evaluate(() => {
+        window.postMessage({ type: 'agentActivity', activity: { phase: 'idle' } }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-clamp')).toHaveCount(0);
+    await expect(page.getByTestId('agent-activity-node-ref-clamp')).toHaveCount(0);
+    await expect(page.getByTestId('status-agent-activity')).toHaveCount(0);
+});
