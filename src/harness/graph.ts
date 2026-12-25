@@ -1358,10 +1358,10 @@ export function resolveFocusTarget(
         const parsed = parseFlowItemTarget(target);
         if (parsed) {
             if (scope.view === 'compose' && parsed.flowId === (scope.flow ?? MAIN_FLOW)) {
-                const itemNode = nodes.find(node => isFlowLocalNodeKind(node.data?.kind) && node.id === parsed.itemId);
-                if (itemNode) return itemNode;
+                return nodes.find(node => isFlowLocalNodeKind(node.data?.kind) && node.id === parsed.itemId)
+                    ?? nodes.find(node => node.data?.kind === 'note' && node.id === target);
             }
-            return nodes.find(node => node.data?.kind === 'note' && node.id === target);
+            return undefined;
         }
     }
     const exact = nodes.find(node => node.id === target);

@@ -488,24 +488,24 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             fc.assert(
                 fc.property(flowPositionsArb, flowPositionsArb, flowPositionsArb, (latest, base, next) => {
                     const merged = mergeFlowPositions(latest, base, next);
-                    // 1. Delete-wins for flow scopes and inner keys.
-                    for (const flowKey of Object.keys(base)) {
-                        if (!(flowKey in latest) || !(flowKey in next)) {
-                            expect(flowKey in merged).toBe(false);
-                        } else {
-                            for (const innerKey of Object.keys(base[flowKey])) {
-                                if (!(innerKey in latest[flowKey]) || !(innerKey in next[flowKey])) {
-                                    expect(merged[flowKey]?.[innerKey]).toBeUndefined();
-                                }
+                    const allFlowKeys = new Set([...Object.keys(latest), ...Object.keys(base), ...Object.keys(next)]);
+                    for (const flowKey of allFlowKeys) {
+                        const baseEntries = base[flowKey] ?? {};
+                        const latestEntries = latest[flowKey] ?? {};
+                        const nextEntries = next[flowKey] ?? {};
+                        // 1. Per-key delete-wins over concurrent edits.
+                        for (const innerKey of Object.keys(baseEntries)) {
+                            if (!(innerKey in latestEntries) || !(innerKey in nextEntries)) {
+                                expect(merged[flowKey]?.[innerKey]).toBeUndefined();
                             }
                         }
-                    }
-                    // 2. Concurrent additions of new flow scopes are preserved.
-                    for (const flowKey of Object.keys(latest)) {
-                        if (!(flowKey in base)) expect(flowKey in merged).toBe(true);
-                    }
-                    for (const flowKey of Object.keys(next)) {
-                        if (!(flowKey in base)) expect(flowKey in merged).toBe(true);
+                        // 2. Concurrent additions of new keys are preserved even when the other side emptied the scope.
+                        for (const innerKey of Object.keys(latestEntries)) {
+                            if (!(innerKey in baseEntries)) expect(merged[flowKey]?.[innerKey]).toBeDefined();
+                        }
+                        for (const innerKey of Object.keys(nextEntries)) {
+                            if (!(innerKey in baseEntries)) expect(merged[flowKey]?.[innerKey]).toEqual(nextEntries[innerKey]);
+                        }
                     }
                     // 3. No empty flow scope entries are emitted.
                     for (const entries of Object.values(merged)) {
@@ -516,6 +516,14 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 }),
                 { seed: 20261225, numRuns: 100 },
             );
+
+            // Explicit regression: removing the last saved position `a` from `pipe` on disk
+            // (dropping `pipe` from `latest`) still preserves a concurrently added `b` in `next`.
+            expect(mergeFlowPositions(
+                {},
+                { pipe: { a: { x: 1, y: 1 } } },
+                { pipe: { a: { x: 1, y: 1 }, b: { x: 2, y: 3 } } },
+            )).toEqual({ pipe: { b: { x: 2, y: 3 } } });
 
             const layoutArb = fc.record({
                 positions: pointMapArb,
@@ -1736,6 +1744,7 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 ],
                 notes: [
                     { id: 'flow-item:main:review', title: 'Literal note', body: 'Board note with flow-item ID', attachedTo: null },
+                    { id: 'flow-item:review:step', title: 'Out-of-scope literal note', body: 'Should not match from root', attachedTo: null },
                 ],
                 layout: {},
             };

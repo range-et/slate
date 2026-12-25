@@ -8,6 +8,7 @@ import type { HarnessSnapshot } from '../../harness_protocol';
 import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../../live_bridge';
 import { computeCodeHash } from '../../node_storage';
 import { compileSlateFolder } from '../../port_compile_host';
+import { PythonAdapter } from '../../python_adapter';
 import { SlateFolderHost } from '../../slate_folder_host';
 
 const candidate = 'def normalize(score: int, maximum: int) -> int:\n    return score * 100 // maximum';
@@ -2940,12 +2941,24 @@ suite('Slate native persistence and proposal QA', () => {
             }
 
             // 7. HarnessPanel.reportActivity returns true while active and false after panel disposal.
-            const activePanel = HarnessPanel.current;
-            assert.ok(activePanel, 'expected active HarnessPanel');
-            assert.equal(await activePanel.reportActivity({ phase: 'forging', nodeIds: ['normalize'] }), true);
-            await vscode.commands.executeCommand('workbench.action.closeAllEditors');
-            await eventually(async () => HarnessPanel.current === undefined, 'HarnessPanel disposed');
-            assert.equal(await activePanel.reportActivity({ phase: 'forging', nodeIds: ['normalize'] }), false);
+            const panelContext = {
+                extensionUri: vscode.Uri.file(path.resolve(__dirname, '../../..')),
+                extensionMode: vscode.ExtensionMode.Test,
+            } as unknown as vscode.ExtensionContext;
+            const webviewPanel = vscode.window.createWebviewPanel(
+                'slate.harness.activityTest',
+                'Slate Activity Test',
+                vscode.ViewColumn.One,
+                { enableScripts: true },
+            );
+            const configDoc = { uri: uri('slate', 'slate.json') } as unknown as vscode.TextDocument;
+            const createdPanel = HarnessPanel.attachToFolder(panelContext, new PythonAdapter(), webviewPanel, configDoc);
+            try {
+                assert.equal(await createdPanel.reportActivity({ phase: 'forging', nodeIds: ['normalize'] }), true);
+            } finally {
+                createdPanel.dispose();
+            }
+            assert.equal(await createdPanel.reportActivity({ phase: 'forging', nodeIds: ['normalize'] }), false);
         } finally {
             try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'pipe.json')); } catch {}
             try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'sub_body.json')); } catch {}

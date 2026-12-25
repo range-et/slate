@@ -815,30 +815,26 @@ export function applyPointDelta(
     return merged;
 }
 
-/** Three-way merge of per-flow position scopes with delete-wins over concurrent edits. */
+/** Three-way merge of per-flow position scopes with per-key delete-wins over concurrent edits. */
 export function mergeFlowPositions(
     latestFlows: SlateLayout['flowPositions'],
     baseFlows: SlateLayout['flowPositions'],
     nextFlows: SlateLayout['flowPositions'],
 ): SlateLayout['flowPositions'] {
     const mergedFlowPositions: SlateLayout['flowPositions'] = {};
-    for (const [flowKey, entries] of Object.entries(latestFlows)) {
-        mergedFlowPositions[flowKey] = { ...entries };
-    }
-    for (const flowKey of Object.keys(baseFlows)) {
-        if (!(flowKey in nextFlows)) delete mergedFlowPositions[flowKey];
-    }
-    for (const [flowKey, nextEntries] of Object.entries(nextFlows)) {
-        if (flowKey in baseFlows && !(flowKey in latestFlows)) continue;
+    const allFlowKeys = new Set([
+        ...Object.keys(latestFlows),
+        ...Object.keys(baseFlows),
+        ...Object.keys(nextFlows),
+    ]);
+    for (const flowKey of allFlowKeys) {
         const mergedEntries = applyPointDelta(
             latestFlows[flowKey] ?? {},
             baseFlows[flowKey] ?? {},
-            nextEntries,
+            nextFlows[flowKey] ?? {},
         );
         if (Object.keys(mergedEntries).length > 0) {
             mergedFlowPositions[flowKey] = mergedEntries;
-        } else {
-            delete mergedFlowPositions[flowKey];
         }
     }
     return mergedFlowPositions;

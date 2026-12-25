@@ -536,7 +536,15 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(clampNode).toBeVisible();
     await expect(refClampNode).toBeVisible();
 
-    // 1. Press C with no node selected -> enters Annotate Mode banner; clicking a node opens on-node inline composer.
+    // 1. Press C with no node selected -> enters Annotate Mode banner; clicking Exit [Esc] exits cleanly.
+    await page.keyboard.press('c');
+    await expect(page.getByTestId('annotate-mode-banner')).toBeVisible();
+    await expect(page.getByTestId('annotate-mode-toggle')).toHaveAttribute('aria-pressed', 'true');
+    await page.getByTestId('annotate-mode-banner').getByRole('button', { name: /Exit/i }).click();
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    await expect(page.getByTestId('annotate-mode-toggle')).toHaveAttribute('aria-pressed', 'false');
+
+    // Re-enter Annotate Mode; clicking a node opens on-node inline composer.
     await page.keyboard.press('c');
     await expect(page.getByTestId('annotate-mode-banner')).toBeVisible();
     await expect(page.getByTestId('annotate-mode-toggle')).toHaveAttribute('aria-pressed', 'true');
@@ -642,7 +650,7 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await overlay.getByRole('button', { name: 'Reply to annotation' }).click();
     await expect(replyInput).toHaveValue('');
     await replyInput.fill('Also test equal bounds');
-    await replyInput.press('Enter');
+    await overlay.getByRole('button', { name: 'Send', exact: true }).click();
     await expect(overlay).toContainText('Also test equal bounds');
 
     await copyBtn.click();
@@ -719,12 +727,20 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(overlay).not.toContainText('Pinned from hidden mode');
     await expect(page.getByTestId('node-annotation-badge-clamp')).toContainText('1');
 
-    // Right-click context menu "Pin overlay note (C)" opens composer on both definition and ref nodes.
+    // Right-click context menu "Pin overlay note (C)" opens composer on definition, ref, and flow-card nodes.
     await clampNode.click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Pin overlay note (C)' }).click();
     await expect(composer).toBeVisible();
     await composer.getByRole('button', { name: 'Esc', exact: true }).click();
     await expect(composer).toHaveCount(0);
+
+    const reportFlowCard = page.locator('.react-flow__node[data-id="flow:report"]');
+    await reportFlowCard.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Pin overlay note (C)' }).click();
+    const reportComposer = page.getByTestId('node-annotation-composer-flow:report');
+    await expect(reportComposer).toBeVisible();
+    await reportComposer.getByRole('button', { name: 'Esc', exact: true }).click();
+    await expect(reportComposer).toHaveCount(0);
 
     await refClampNode.click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Pin overlay note (C)' }).click();
