@@ -3,6 +3,7 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fc from 'fast-check';
 
 import { buildGraph, isNodeActiveForActivity, resolveFocusTarget, ROOT_SCOPE } from '../src/harness/graph';
 import type { AgentActivityEvent, BoardNote, HarnessSnapshot } from '../vscode-extension/src/harness_protocol';
@@ -364,6 +365,92 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             ]);
 
             expect(parsed.notes[3].replies).toBeUndefined();
+        });
+
+        it('satisfies algebraic 3-way merge invariants for mergeBoardNotes (seeded fast-check)', () => {
+            const isoArb = fc.integer({ min: 0, max: 50 }).map(n => `2026-12-25T00:00:${String(n).padStart(2, '0')}.000Z`);
+            const replyArb = fc.record({
+                id: fc.constantFrom('r1', 'r2', 'r3', 'r4', 'r5'),
+                author: fc.constantFrom<'human' | 'agent'>('human', 'agent'),
+                body: fc.string({ minLength: 1, maxLength: 16 }),
+                createdAt: isoArb,
+            });
+            const noteArb = (idArb: fc.Arbitrary<string>): fc.Arbitrary<BoardNote> => fc.record({
+                id: idArb,
+                title: fc.string({ minLength: 1, maxLength: 12 }),
+                body: fc.string({ minLength: 0, maxLength: 20 }),
+                attachedTo: fc.option(fc.constantFrom('clamp', 'scale', 'flow-card:pipe'), { nil: null }),
+                mode: fc.option(fc.constantFrom<'board' | 'overlay'>('board', 'overlay'), { nil: undefined }),
+                author: fc.option(fc.constantFrom<'human' | 'agent'>('human', 'agent'), { nil: undefined }),
+                status: fc.option(fc.constantFrom<'open' | 'addressed' | 'resolved'>('open', 'addressed', 'resolved'), { nil: undefined }),
+                tag: fc.option(fc.constantFrom<'fix' | 'change' | 'question' | 'keep' | 'split'>('fix', 'change', 'question', 'keep', 'split'), { nil: undefined }),
+                replies: fc.option(fc.uniqueArray(replyArb, { selector: r => r.id, maxLength: 4 }), { nil: undefined }),
+                updatedAt: fc.option(isoArb, { nil: undefined }),
+            }).map(n => {
+                const clean: BoardNote = { id: n.id, title: n.title, body: n.body, attachedTo: n.attachedTo };
+                if (n.mode !== undefined) clean.mode = n.mode;
+                if (n.author !== undefined) clean.author = n.author;
+                if (n.status !== undefined) clean.status = n.status;
+                if (n.tag !== undefined) clean.tag = n.tag;
+                if (n.replies && n.replies.length > 0) clean.replies = n.replies;
+                if (n.updatedAt !== undefined) clean.updatedAt = n.updatedAt;
+                return clean;
+            });
+            const noteListArb = fc.uniqueArray(noteArb(fc.constantFrom('n1', 'n2', 'n3', 'n4', 'n5')), {
+                selector: n => n.id,
+                maxLength: 5,
+            });
+
+            fc.assert(
+                fc.property(noteListArb, noteListArb, noteListArb, (latest, base, next) => {
+                    const merged = mergeBoardNotes(latest, base, next);
+                    const mergedIds = merged.map(n => n.id);
+                    // 1. No duplicate note IDs.
+                    expect(new Set(mergedIds).size).toBe(mergedIds.length);
+
+                    const baseIds = new Set(base.map(n => n.id));
+                    const latestById = new Map(latest.map(n => [n.id, n]));
+                    const nextById = new Map(next.map(n => [n.id, n]));
+                    const mergedById = new Map(merged.map(n => [n.id, n]));
+
+                    // 2. Delete wins over concurrent edit.
+                    for (const id of baseIds) {
+                        if (!latestById.has(id) || !nextById.has(id)) {
+                            expect(mergedById.has(id)).toBe(false);
+                        }
+                    }
+
+                    // 3. Concurrent additions absent from base are always preserved.
+                    for (const id of [...latestById.keys(), ...nextById.keys()]) {
+                        if (!baseIds.has(id)) {
+                            expect(mergedById.has(id)).toBe(true);
+                        }
+                    }
+
+                    // 4. Surviving diverged notes preserve union of reply IDs in monotonic timestamp order.
+                    for (const [id, note] of mergedById) {
+                        const l = latestById.get(id);
+                        const r = nextById.get(id);
+                        const b = base.find(item => item.id === id);
+                        const bothDiverged = Boolean(l && r && (!b || (JSON.stringify(l) !== JSON.stringify(b) && JSON.stringify(r) !== JSON.stringify(b))));
+                        if (bothDiverged && l && r) {
+                            const expectedReplyIds = new Set([
+                                ...(l.replies ?? []).map(x => x.id),
+                                ...(r.replies ?? []).map(x => x.id),
+                            ]);
+                            const actualReplies = note.replies ?? [];
+                            expect(new Set(actualReplies.map(x => x.id))).toEqual(expectedReplyIds);
+                            for (let i = 1; i < actualReplies.length; i++) {
+                                expect(actualReplies[i - 1].createdAt <= actualReplies[i].createdAt).toBe(true);
+                            }
+                        }
+                    }
+
+                    // 5. Identity when neither side diverged from base.
+                    expect(mergeBoardNotes(base, base, base)).toEqual(base);
+                }),
+                { seed: 20261225, numRuns: 100 },
+            );
         });
     });
 
@@ -1608,12 +1695,13 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(resolveFocusTarget(composeRoot.nodes, 'placeholder:ph-valid', ROOT_SCOPE)?.id).toBe('ph-valid');
             expect(resolveFocusTarget(composeRoot.nodes, 'placeholder:missing', ROOT_SCOPE)).toBeUndefined();
 
-            // flow-item: resolves flow-local item in Compose, falls back to same-scope literal ID when
-            // itemId is absent (`flow-item:main:missing`), does NOT select same-named callable in Map view,
-            // does NOT fall back to an unrelated main-flow value when out of scope, and falls through to normal
-            // lookup when the target has no second separator (e.g. valid flow name `flow-item:review`).
+            // flow-item: resolves flow-local item in Compose, never hijacks a literal value named
+            // `flow-item:main:missing` on stale `flow-item:main:missing` (canonical address resolves it),
+            // does NOT select same-named callable in Map view, does NOT fall back when out of scope,
+            // and falls through to normal lookup when there is no second separator (`flow-item:review`).
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:threshold_val', ROOT_SCOPE)?.id).toBe('threshold_val');
-            expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:missing', ROOT_SCOPE)?.id).toBe('flow-item:main:missing');
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:missing', ROOT_SCOPE)).toBeUndefined();
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:flow-item%3Amain%3Amissing', ROOT_SCOPE)?.id).toBe('flow-item:main:missing');
             expect(resolveFocusTarget(mapRoot.nodes, 'flow-item:main:threshold', { view: 'map', flow: null })).toBeUndefined();
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:review:step', ROOT_SCOPE)).toBeUndefined();
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:review', ROOT_SCOPE)?.id).toBe('call_prefixed');
@@ -1698,6 +1786,23 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect((await server.callTool('slate_place_notes', { notes: ['not-an-object' as any] })).isError).toBe(true);
             expect((await server.callTool('slate_place_notes', { notes: [{ body: 'missing title' } as any] })).isError).toBe(true);
             expect((await server.callTool('slate_place_notes', { notes: [], resolveIds: [] })).isError).toBe(true);
+
+            // Invalid/malformed/non-finite position coordinates in slate_place_notes are ignored cleanly.
+            const invalidPosNotes = [
+                { id: 'pos-str', title: 'Str pos', body: 'x', position: 'bad' as any },
+                { id: 'pos-null', title: 'Null pos', body: 'x', position: null as any },
+                { id: 'pos-nonnum', title: 'Non-num pos', body: 'x', position: { x: '10', y: 20 } as any },
+                { id: 'pos-nan', title: 'NaN pos', body: 'x', position: { x: Number.NaN, y: 0 } },
+                { id: 'pos-inf', title: 'Inf pos', body: 'x', position: { x: 10, y: Number.POSITIVE_INFINITY } },
+                { id: 'pos-valid', title: 'Valid pos', body: 'x', position: { x: 45, y: 65 } },
+            ];
+            const posRes = await server.callTool('slate_place_notes', { notes: invalidPosNotes });
+            expect(posRes.isError).toBe(false);
+            const savedPosLayout = JSON.parse(await fs.readFile(path.join(tmpDir, 'slate', 'layout.json'), 'utf8'));
+            expect(savedPosLayout.positions['pos-valid']).toEqual({ x: 45, y: 65 });
+            for (const badId of ['pos-str', 'pos-null', 'pos-nonnum', 'pos-nan', 'pos-inf']) {
+                expect(savedPosLayout.positions[badId]).toBeUndefined();
+            }
 
             // Concurrent deletion error: note exists at pre-lock read, deleted before updateLayout mutator runs
             await server.callTool('slate_place_notes', { id: 'race-del', title: 'Will vanish', body: 'x', attachedTo: 'clamp' });

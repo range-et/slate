@@ -633,9 +633,14 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     const copiedInitial = await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts[0]);
     expect(copiedInitial).toContain('@clamp [fix]: Handle lower > upper edge case');
 
-    // 2. Reply inline -> Copy Notes includes follow-up, and clipboard failure reports honest error.
+    // 2. Reply inline: Escape cancels and clears draft, Enter submits -> Copy Notes includes follow-up, and clipboard failure reports honest error.
     await overlay.getByRole('button', { name: 'Reply to annotation' }).click();
     const replyInput = overlay.getByPlaceholder('Reply to thread…');
+    await replyInput.fill('Transient reply draft');
+    await replyInput.press('Escape');
+    await expect(replyInput).toHaveCount(0);
+    await overlay.getByRole('button', { name: 'Reply to annotation' }).click();
+    await expect(replyInput).toHaveValue('');
     await replyInput.fill('Also test equal bounds');
     await replyInput.press('Enter');
     await expect(overlay).toContainText('Also test equal bounds');
