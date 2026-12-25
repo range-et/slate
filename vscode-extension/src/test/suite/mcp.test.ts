@@ -331,7 +331,7 @@ suite('Slate Frontier Architect MCP Suite', () => {
             const http = await import('http');
             const record = await readValidatedLiveBridgeRecord(projectRoot);
             assert.ok(record, 'expected active live bridge record for folder_project');
-            const postActivity = (tokenHeader: string | undefined, payload: Record<string, unknown>) =>
+            const postActivity = (tokenHeader: string | undefined, payload: unknown) =>
                 new Promise<number>((resolve, reject) => {
                     const req = http.request({
                         hostname: '127.0.0.1',
@@ -352,8 +352,25 @@ suite('Slate Frontier Architect MCP Suite', () => {
                     req.end();
                 });
             assert.equal(await postActivity(undefined, { phase: 'forging', nodeIds: ['clamp'] }), 401);
+            assert.equal(await postActivity(record.token, null), 400);
+            assert.equal(await postActivity(record.token, ['forging']), 400);
             assert.equal(await postActivity(record.token, { phase: 'invalid_phase' }), 400);
-            assert.equal(await postActivity(record.token, { phase: 'forging', nodeIds: ['clamp'], label: 'Forging clamp', ttlMs: 1000 }), 200);
+            assert.equal(await postActivity(record.token, { phase: 'forging', nodeIds: 'clamp' }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', nodeIds: [123] }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', flowId: 42 }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', label: 99 }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', ttlMs: -1 }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', ttlMs: 'soon' }), 400);
+            // Boundary caps: >64 nodeIds, >120-char label, >60000ms ttlMs are accepted and clamped cleanly
+            const manyNodes = Array.from({ length: 70 }, (_, i) => `n_${i}`);
+            assert.equal(await postActivity(record.token, {
+                phase: 'forging',
+                nodeIds: manyNodes,
+                flowId: 'main',
+                label: 'x'.repeat(150),
+                ttlMs: 120000,
+                timestamp: Date.now(),
+            }), 200);
             assert.equal(await postActivity(record.token, { phase: 'idle' }), 200);
         } finally {
             fs.writeFileSync(layoutPath, originalLayout, 'utf8');

@@ -1636,6 +1636,17 @@ export class SlateMcpServer {
         const updatedById = new Map<string, BoardNote>();
         const notFound: string[] = [];
 
+        // Capture pre-lock note state so an explicit-ID upsert cannot recreate a note deleted
+        // concurrently while waiting for the lock, and an agent reply cannot hide a human
+        // follow-up that arrived while waiting for the lock.
+        let preLockNotesById = new Map<string, BoardNote>();
+        try {
+            const preLock = await this.readLayout();
+            preLockNotesById = new Map(preLock.notes.map(n => [n.id, n]));
+        } catch {
+            // Missing layout will be handled cleanly inside updateLayout.
+        }
+
         // Perform read + mutate + write atomically under `.slate/.layout.lock` so a concurrent
         // canvas deletion can never be silently dropped while reporting ok:true.
         await this.updateLayout(layout => {
@@ -1644,6 +1655,9 @@ export class SlateMcpServer {
 
             for (const item of parsedIncoming) {
                 const existingIndex = item.rawId ? layout.notes.findIndex(n => n.id === item.rawId) : -1;
+                if (existingIndex < 0 && item.rawId && preLockNotesById.has(item.rawId)) {
+                    throw new Error(`Note "${item.rawId}" was deleted concurrently.`);
+                }
                 const prev = existingIndex >= 0 ? layout.notes[existingIndex] : undefined;
                 const attachedTo: string | null = item.attachedTo !== undefined
                     ? item.attachedTo
@@ -1694,7 +1708,15 @@ export class SlateMcpServer {
                     createdAt: nowIso,
                 };
                 const existing = layout.notes[idx];
-                const nextStatus: NoteStatus = topStatus ?? (replyAuthor === 'agent' ? 'addressed' : 'open');
+                const preLockNote = preLockNotesById.get(existing.id);
+                const preLockReplyIds = new Set((preLockNote?.replies ?? []).map(r => r.id));
+                const hasConcurrentHumanFollowUp = (existing.replies ?? []).some(
+                    r => r.author === 'human' && !preLockReplyIds.has(r.id),
+                );
+                const nextStatus: NoteStatus = topStatus
+                    ?? (replyAuthor === 'agent'
+                        ? (hasConcurrentHumanFollowUp ? 'open' : 'addressed')
+                        : 'open');
                 layout.notes[idx] = {
                     ...existing,
                     status: nextStatus,
@@ -4657,17 +4679,54 @@ export class SlateMcpServer {
                 clearInterval(heartbeatTimer);
                 heartbeatTimer = undefined;
             }
-            const emitIdleOrActiveJob = () => {
-                if (this.activeForgeJobs.size > 0) {
-                    const combinedNodes = new Set<string>();
-                    const labels: string[] = [];
-                    for (const info of this.activeForgeJobs.values()) {
-                        for (const nid of info.nodeIds) combinedNodes.add(nid);
-                        labels.push(info.label);
+            const isTerminalForgeStatus = (res: Record<string, unknown>): boolean => {
+                const s = typeof res.status === 'string' ? res.status.toLowerCase() : '';
+                return res.done === true
+                    || res.active === false
+                    || s === 'completed'
+                    || s === 'partial'
+                    || s === 'failed'
+                    || s === 'cancelled'
+                    || s === 'done';
+            };
+            const pruneCompletedForgeJobs = () => {
+                if (!this.forgeJobsInstance || this.activeForgeJobs.size === 0) return;
+                for (const trackedId of [...this.activeForgeJobs.keys()]) {
+                    try {
+                        const live = this.forgeJobsInstance.status(trackedId) as unknown as Record<string, unknown>;
+                        if (isTerminalForgeStatus(live)) {
+                            this.activeForgeJobs.delete(trackedId);
+                        }
+                    } catch {
+                        this.activeForgeJobs.delete(trackedId);
                     }
+                }
+            };
+            const emitIdleOrActiveJob = () => {
+                pruneCompletedForgeJobs();
+                if (this.activeForgeJobs.size > 0) {
+                    // Round-robin interleave nodeIds across active jobs (newest first) up to the
+                    // 64-node bridge cap so a large earlier job never starves later jobs' halos.
+                    const entries = [...this.activeForgeJobs.values()].reverse();
+                    const combinedNodes: string[] = [];
+                    const seenNodes = new Set<string>();
+                    const maxLen = entries.reduce((m, e) => Math.max(m, e.nodeIds.length), 0);
+                    for (let i = 0; i < maxLen && combinedNodes.length < 64; i++) {
+                        for (const info of entries) {
+                            if (i < info.nodeIds.length) {
+                                const nid = info.nodeIds[i];
+                                if (!seenNodes.has(nid)) {
+                                    seenNodes.add(nid);
+                                    combinedNodes.push(nid);
+                                    if (combinedNodes.length >= 64) break;
+                                }
+                            }
+                        }
+                    }
+                    const labels = entries.map(e => e.label);
                     void this.emitActivity({
                         phase: 'forging',
-                        nodeIds: [...combinedNodes],
+                        nodeIds: combinedNodes,
                         label: labels.length === 1 ? labels[0] : `${labels.length} forge jobs running`,
                         ttlMs: 30000,
                     });
@@ -4679,6 +4738,7 @@ export class SlateMcpServer {
             if (name === 'slate_forge_submit') {
                 if (result.ok === true) {
                     const jobId = typeof result.jobId === 'string' && result.jobId.trim() ? result.jobId.trim() : `job-${Date.now()}`;
+                    this.activeForgeJobs.delete(jobId);
                     this.activeForgeJobs.set(jobId, {
                         nodeIds: [...touchedIds],
                         label: `Job ${jobId} running`,
@@ -4687,23 +4747,19 @@ export class SlateMcpServer {
                 } else {
                     emitIdleOrActiveJob();
                 }
-            } else if (name === 'slate_forge_status') {
+            } else if (name === 'slate_forge_status' || name === 'slate_forge_results') {
                 const status = typeof result.status === 'string' ? result.status.toLowerCase() : '';
                 const jobId = typeof result.jobId === 'string' && result.jobId.trim()
                     ? result.jobId.trim()
                     : (typeof args.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : undefined);
-                const isTerminal = result.done === true
-                    || status === 'completed'
-                    || status === 'partial'
-                    || status === 'failed'
-                    || status === 'cancelled'
-                    || status === 'done';
+                const isTerminal = isTerminalForgeStatus(result);
                 const isActive = !isTerminal && (status === 'running' || status === 'queued' || status === 'forging');
                 if (isTerminal) {
                     if (jobId) this.activeForgeJobs.delete(jobId);
                     emitIdleOrActiveJob();
                 } else if (isActive) {
                     if (jobId) {
+                        this.activeForgeJobs.delete(jobId);
                         this.activeForgeJobs.set(jobId, {
                             nodeIds: [...touchedIds],
                             label: `Job ${jobId} ${status}`,
@@ -4738,16 +4794,40 @@ export class SlateMcpServer {
             };
         } catch (error) {
             if (startActivity) {
-                if (this.activeForgeJobs.size > 0) {
-                    const combinedNodes = new Set<string>();
-                    const labels: string[] = [];
-                    for (const info of this.activeForgeJobs.values()) {
-                        for (const nid of info.nodeIds) combinedNodes.add(nid);
-                        labels.push(info.label);
+                if (this.forgeJobsInstance && this.activeForgeJobs.size > 0) {
+                    for (const trackedId of [...this.activeForgeJobs.keys()]) {
+                        try {
+                            const live = this.forgeJobsInstance.status(trackedId) as unknown as Record<string, unknown>;
+                            const s = typeof live.status === 'string' ? live.status.toLowerCase() : '';
+                            if (live.done === true || live.active === false || ['completed', 'partial', 'failed', 'cancelled', 'done'].includes(s)) {
+                                this.activeForgeJobs.delete(trackedId);
+                            }
+                        } catch {
+                            this.activeForgeJobs.delete(trackedId);
+                        }
                     }
+                }
+                if (this.activeForgeJobs.size > 0) {
+                    const entries = [...this.activeForgeJobs.values()].reverse();
+                    const combinedNodes: string[] = [];
+                    const seenNodes = new Set<string>();
+                    const maxLen = entries.reduce((m, e) => Math.max(m, e.nodeIds.length), 0);
+                    for (let i = 0; i < maxLen && combinedNodes.length < 64; i++) {
+                        for (const info of entries) {
+                            if (i < info.nodeIds.length) {
+                                const nid = info.nodeIds[i];
+                                if (!seenNodes.has(nid)) {
+                                    seenNodes.add(nid);
+                                    combinedNodes.push(nid);
+                                    if (combinedNodes.length >= 64) break;
+                                }
+                            }
+                        }
+                    }
+                    const labels = entries.map(e => e.label);
                     void this.emitActivity({
                         phase: 'forging',
-                        nodeIds: [...combinedNodes],
+                        nodeIds: combinedNodes,
                         label: labels.length === 1 ? labels[0] : `${labels.length} forge jobs running`,
                         ttlMs: 30000,
                     });

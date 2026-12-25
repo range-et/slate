@@ -1089,7 +1089,13 @@ function attachOverlayAnnotations(
                 matchKeys.add(`flow:${node.data.flowId}`);
             }
         }
-        const matched = overlays.filter(note => note.attachedTo && matchKeys.has(note.attachedTo));
+        const matched = overlays.filter(note => {
+            if (!note.attachedTo || !matchKeys.has(note.attachedTo)) return false;
+            // Subflow pins (e.g. `flow:main:daily:threshold` for `threshold` in `main:daily`)
+            // must not alias onto an unrelated main-flow item (`daily:threshold` in `main`).
+            if (!flowScope && isPinnedInSubflow(snapshot, note.attachedTo)) return false;
+            return true;
+        });
         if (matched.length > 0) {
             node.data.annotations = matched;
             for (const item of matched) attachedIds.add(item.id);

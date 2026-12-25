@@ -739,7 +739,7 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
             )}
             {annotatable && overlayCtx && (
                 <NodeAnnotationOverlay
-                    resetKey={`${overlayCtx.scopeKey}:${id}`}
+                    resetKey={`${overlayCtx.scopeKey}:${id}:${data.target ?? data.unit?.id ?? ''}`}
                     nodeId={id}
                     targetId={targetId}
                     annotations={annotations}

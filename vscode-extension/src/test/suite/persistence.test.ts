@@ -2745,6 +2745,46 @@ suite('Slate native persistence and proposal QA', () => {
             assert.equal(repliedNote?.replies?.[0]?.author, 'human');
             assert.equal(repliedNote?.replies?.[0]?.body, 'Also guard negative scores');
 
+            // Invalid noteReply inputs (blank body / unknown noteId) are rejected without mutating layout.json.
+            await post({ type: 'noteReply', noteId: unitNote.id, body: '   ' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('invalid note reply')), JSON.stringify(out));
+            await post({ type: 'noteReply', noteId: 'missing-note-id', body: 'Hello' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('invalid note reply')), JSON.stringify(out));
+
+            // noteUpdate updates tag/status, clears tag on null, and preserves unchanged attachedTo.
+            await post({
+                type: 'noteUpdate',
+                noteId: unitNote.id,
+                title: 'Updated title',
+                body: 'Updated overlay body',
+                attachedTo: unitNote.attachedTo,
+                tag: 'change',
+                status: 'addressed',
+            });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            let updatedNote = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id);
+            assert.equal(updatedNote?.title, 'Updated title');
+            assert.equal(updatedNote?.tag, 'change');
+            assert.equal(updatedNote?.status, 'addressed');
+            assert.equal(updatedNote?.attachedTo, unitNote.attachedTo);
+
+            await post({
+                type: 'noteUpdate',
+                noteId: unitNote.id,
+                title: 'Cleared tag title',
+                body: 'Cleared tag body',
+                attachedTo: unitNote.attachedTo,
+                tag: null,
+            });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            updatedNote = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id);
+            assert.equal(updatedNote?.tag, undefined);
+            assert.equal(updatedNote?.attachedTo, unitNote.attachedTo);
+
             // 4. noteDelete cleans up all created overlay notes cleanly.
             for (const noteId of createdIds) {
                 await post({ type: 'noteDelete', noteId });

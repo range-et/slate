@@ -2868,6 +2868,17 @@ export class HarnessPanel implements vscode.Disposable {
             if (mainEntry.flow.instances.some(inst => inst.id === id || inst.node === id)) return true;
             if (mainEntry.flow.regions?.some(region => region.id === id)) return true;
         }
+        // Accept an unambiguous bare subflow instance/region ID owned by exactly one subflow
+        // (matching graph.ts `uniqueSubflowLocalIdOwner`) so editing notes never detaches them.
+        let subflowOwnerCount = 0;
+        for (const entry of flows) {
+            if (entry.id === MAIN_FLOW || !entry.flow) continue;
+            if (entry.flow.instances.some(inst => inst.id === id)
+                || (entry.flow.regions?.some(region => region.id === id) ?? false)) {
+                subflowOwnerCount += 1;
+            }
+        }
+        if (subflowOwnerCount === 1) return true;
         const docs = this.snapshot?.documents ?? [];
         if (docs.some(doc => doc.path === id || doc.id === id || nodeIdForPath(doc.path) === id)) return true;
         return false;
@@ -2939,7 +2950,9 @@ export class HarnessPanel implements vscode.Disposable {
                     id: prev.id,
                     title: message.title.trim(),
                     body: message.body,
-                    attachedTo: message.attachedTo === undefined ? prev.attachedTo : attachment,
+                    attachedTo: message.attachedTo === undefined || message.attachedTo === prev.attachedTo
+                        ? prev.attachedTo
+                        : attachment,
                     ...(tag ? { tag } : {}),
                     ...(status ? { status } : {}),
                     ...(prev.mode === 'overlay' || prev.updatedAt ? { updatedAt: nowIso } : {}),

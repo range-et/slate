@@ -1055,6 +1055,44 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             const subGraph = buildGraph(snapshot, { view: 'compose', flow: 'jobs:daily' });
             const subValNode = subGraph.nodes.find(n => n.id === 'sub_val');
             expect(subValNode?.data.annotations?.map(a => a.id).sort()).toEqual(['colon-sub', 'plain-sub']);
+
+            // Subflow pin `flow:main:daily:threshold` (for `threshold` in `main:daily`) must NOT
+            // alias onto an unrelated `daily:threshold` item in `main`.
+            const collisionSnap: HarnessSnapshot = {
+                projectName: 'demo',
+                revision: 1,
+                documents: [],
+                flows: [
+                    {
+                        id: 'main',
+                        flow: {
+                            name: 'main',
+                            inputs: [],
+                            outputs: [],
+                            instances: [{ id: 'daily:threshold', kind: 'value', value: '99' }],
+                            wires: [],
+                        },
+                    },
+                    {
+                        id: 'main:daily',
+                        flow: {
+                            name: 'main:daily',
+                            inputs: [],
+                            outputs: [],
+                            instances: [{ id: 'threshold', kind: 'value', value: '1' }],
+                            wires: [],
+                        },
+                    },
+                ],
+                notes: [
+                    { id: 'sub-pin', title: 'Subflow pin', body: 'Only in main:daily', attachedTo: 'flow:main:daily:threshold', mode: 'overlay', author: 'human', status: 'open' },
+                ],
+                layout: {},
+            };
+            const collisionRoot = buildGraph(collisionSnap);
+            expect(collisionRoot.nodes.find(n => n.id === 'daily:threshold')?.data.annotations).toBeUndefined();
+            const collisionSub = buildGraph(collisionSnap, { view: 'compose', flow: 'main:daily' });
+            expect(collisionSub.nodes.find(n => n.id === 'threshold')?.data.annotations?.map(a => a.id)).toEqual(['sub-pin']);
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {
@@ -1116,6 +1154,42 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 events.length = 0;
                 const cancelB = JSON.parse((await jobServer.callTool('slate_forge_cancel', { jobId: subB.jobId })).content[0].text);
                 expect(cancelB.ok).toBe(true);
+                expect(events[events.length - 1]?.phase).toBe('idle');
+
+                // Fair round-robin interleaving: even if an older job holds 70 nodeIds, a newer
+                // job's nodeIds are included within the 64-node cap instead of being starved.
+                const internalJobs = (jobServer as unknown as { activeForgeJobs: Map<string, { nodeIds: string[]; label: string }> }).activeForgeJobs;
+                internalJobs.set('big-job', {
+                    nodeIds: Array.from({ length: 70 }, (_, i) => `big_${i}`),
+                    label: 'Job big-job running',
+                });
+                internalJobs.set('small-job', {
+                    nodeIds: ['small_target'],
+                    label: 'Job small-job running',
+                });
+                // Stub status so pruning treats synthetic jobs as active
+                const fj = (jobServer as unknown as { forgeJobsInstance?: { status: (id: string) => unknown } }).forgeJobsInstance;
+                const origStatus = fj?.status.bind(fj);
+                if (fj) {
+                    fj.status = (id: string) => (id === 'big-job' || id === 'small-job'
+                        ? { ok: true, jobId: id, status: 'running', active: true, done: false }
+                        : origStatus!(id));
+                }
+                events.length = 0;
+                await jobServer.callTool('slate_place_notes', { id: 'sync-note', title: 'Note', body: 'Updated' });
+                const interleaved = events[events.length - 1];
+                expect(interleaved?.phase).toBe('forging');
+                expect(interleaved?.nodeIds?.length).toBeLessThanOrEqual(64);
+                expect(interleaved?.nodeIds).toContain('small_target');
+                expect(interleaved?.nodeIds).toContain('big_0');
+
+                // Once a job finishes on its own (status becomes completed), subsequent tool calls
+                // prune it so finished jobs never regain their halo.
+                if (fj) {
+                    fj.status = (id: string) => ({ ok: true, jobId: id, status: 'completed', active: false, done: true });
+                }
+                events.length = 0;
+                await jobServer.callTool('slate_place_notes', { id: 'sync-note', title: 'Note', body: 'Done' });
                 expect(events[events.length - 1]?.phase).toBe('idle');
             } finally {
                 for (const res of pendingResponses) {
