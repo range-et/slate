@@ -114,6 +114,10 @@ function isAnnotatableNodeKind(kind: SlateNodeData['kind']): boolean {
     return kind !== 'note' && kind !== 'folder' && kind !== 'group';
 }
 
+function formatFlowTarget(flowId: string): string {
+    return `flow:${encodeURIComponent(flowId)}`;
+}
+
 function formatFlowItemTarget(flowId: string, itemId: string): string {
     return `flow-item:${encodeURIComponent(flowId)}:${encodeURIComponent(itemId)}`;
 }
@@ -127,7 +131,7 @@ function annotationTargetForNode(id: string, data: SlateNodeData, flowScope: str
         return scopedId;
     }
     if (data.unit?.id) return data.unit.id;
-    if (data.flowId) return `flow:${data.flowId}`;
+    if (data.flowId) return formatFlowTarget(data.flowId);
     if (data.target) return data.target;
     return flowScope ? scopedId : id;
 }

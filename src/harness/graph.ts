@@ -1046,6 +1046,18 @@ function formatFlowItemTarget(flowId: string, itemId: string): string {
     return `flow-item:${encodeURIComponent(flowId)}:${encodeURIComponent(itemId)}`;
 }
 
+function parseFlowTarget(attachedTo: string): string | null {
+    if (!attachedTo.startsWith('flow:')) return null;
+    const rest = attachedTo.slice('flow:'.length);
+    if (!rest || rest.includes(':')) return null;
+    try {
+        const flowId = decodeURIComponent(rest);
+        return flowId || null;
+    } catch {
+        return null;
+    }
+}
+
 function parseFlowItemTarget(attachedTo: string): { flowId: string; itemId: string } | null {
     if (!attachedTo.startsWith('flow-item:')) return null;
     const rest = attachedTo.slice('flow-item:'.length);
@@ -1109,7 +1121,9 @@ function attachOverlayAnnotations(
             if (node.data.unit?.id) matchKeys.add(node.data.unit.id);
             if (node.data.placeholder?.id) matchKeys.add(node.data.placeholder.id);
             if (node.data.flowId) {
-                matchKeys.add(node.data.flowId);
+                if (!node.data.flowId.startsWith('flow:') && !node.data.flowId.startsWith('flow-item:')) {
+                    matchKeys.add(node.data.flowId);
+                }
                 matchKeys.add(`flow:${node.data.flowId}`);
             }
         }
@@ -1119,6 +1133,10 @@ function attachOverlayAnnotations(
             const parsedItem = parseFlowItemTarget(note.attachedTo);
             if (parsedItem) {
                 return isFlowLocalKind && parsedItem.flowId === effectiveFlow && parsedItem.itemId === node.id;
+            }
+            const parsedFlow = parseFlowTarget(note.attachedTo);
+            if (parsedFlow) {
+                return Boolean(node.data.flowId && !node.data.broken && node.data.flowId === parsedFlow);
             }
             if (!matchKeys.has(note.attachedTo)) return false;
             // Subflow item pins (e.g. `flow:main:daily:threshold` for `threshold` in `main:daily`)
@@ -1147,6 +1165,7 @@ function isPinnedInSubflow(snapshot: HarnessSnapshot, attachedTo: string | null 
     }
     if (attachedTo.startsWith('flow:')) {
         const rest = attachedTo.slice('flow:'.length);
+        if (!rest.includes(':')) return false;
         // If `rest` itself is an exact flow ID (e.g. flow card `jobs:daily`), it targets that
         // flow card on root, not an item named `daily` inside another flow `jobs`.
         if ((snapshot.flows ?? []).some(entry => entry.id === rest)) return false;

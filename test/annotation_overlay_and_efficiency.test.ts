@@ -1304,6 +1304,47 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(encRoot.nodes.some(n => n.id === 'bad-hex')).toBe(true);
             const encSub = buildGraph(encSnap, { view: 'compose', flow: 'jobs:daily' });
             expect(encSub.nodes.find(n => n.id === 'threshold')?.data.annotations?.map(a => a.id)).toEqual(['lower-hex']);
+
+            // Flow card canonical targets (`flow:<encFlowId>`) prevent `flow:report` from
+            // aliasing onto another flow literally named `flow:report`, and prevent an orphaned
+            // `flow:jobs%3Adaily` pin from leaking onto item `daily` inside `jobs` after deletion.
+            const flowCardIsolationSnap: HarnessSnapshot = {
+                projectName: 'demo',
+                revision: 1,
+                documents: [],
+                flows: [
+                    {
+                        id: 'report',
+                        flow: { name: 'report', inputs: [], outputs: [], instances: [], wires: [] },
+                    },
+                    {
+                        id: 'flow:report',
+                        flow: { name: 'flow:report', inputs: [], outputs: [], instances: [], wires: [] },
+                    },
+                    {
+                        id: 'jobs',
+                        flow: {
+                            name: 'jobs',
+                            inputs: [],
+                            outputs: [],
+                            instances: [{ id: 'daily', kind: 'value', value: '1' }],
+                            wires: [],
+                        },
+                    },
+                ],
+                notes: [
+                    { id: 'pin-report', title: 'Report', body: 'On report', attachedTo: 'flow:report', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-flow-report', title: 'Flow:Report', body: 'On flow:report', attachedTo: 'flow:flow%3Areport', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-deleted-jobs-daily', title: 'Deleted card', body: 'Deleted jobs:daily', attachedTo: 'flow:jobs%3Adaily', mode: 'overlay', author: 'human', status: 'open' },
+                ],
+                layout: {},
+            };
+            const isoRoot = buildGraph(flowCardIsolationSnap);
+            expect(isoRoot.nodes.find(n => n.id === 'flow:report')?.data.annotations?.map(a => a.id)).toEqual(['pin-report']);
+            expect(isoRoot.nodes.find(n => n.id === 'flow:flow:report')?.data.annotations?.map(a => a.id)).toEqual(['pin-flow-report']);
+            expect(isoRoot.nodes.some(n => n.id === 'pin-deleted-jobs-daily')).toBe(true);
+            const isoJobs = buildGraph(flowCardIsolationSnap, { view: 'compose', flow: 'jobs' });
+            expect(isoJobs.nodes.find(n => n.id === 'daily')?.data.annotations).toBeUndefined();
         });
 
         it('covers remaining mergeBoardNotes conflict, tie-break, and reply-order branches', () => {
@@ -1464,6 +1505,24 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 instances: [{ id: 'val_0', kind: 'value', value: '42' }],
             })).content[0].text);
             expect(reportsFlowRes._pendingAnnotations[0].id).toBe('bare-flow-reports');
+
+            // Encoded canonical flow card pin (`flow:sub%2Fdaily`) also ranks ahead of 12+ unrelated notes.
+            await server.callTool('slate_place_notes', {
+                notes: [{
+                    id: 'enc-nested-flow',
+                    title: 'Nested flow note',
+                    body: 'Check nested flow',
+                    attachedTo: 'flow:sub%2Fdaily',
+                    mode: 'overlay',
+                    author: 'human',
+                    status: 'open',
+                }],
+            });
+            const nestedFlowRes = JSON.parse((await server.callTool('slate_wire_flow', {
+                flow: 'sub/daily',
+                instances: [{ id: 'step_a', kind: 'value', value: '9' }],
+            })).content[0].text);
+            expect(nestedFlowRes._pendingAnnotations[0].id).toBe('enc-nested-flow');
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {

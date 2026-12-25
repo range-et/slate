@@ -874,11 +874,13 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
             postMessage(message: unknown) {
                 const msg = message as Record<string, unknown>;
                 messages.push(msg);
-                const pushSnap = () => {
-                    snap = { ...snap, revision: (snap.revision ?? 0) + 1 };
+                const pushSnap = (bumpRevision = true) => {
+                    if (bumpRevision) snap = { ...snap, revision: (snap.revision ?? 0) + 1 };
                     window.setTimeout(() => window.postMessage({ type: 'snapshot', snapshot: snap }, '*'), 0);
                 };
-                if (msg.type === 'noteCreate') {
+                if (msg.type === 'ready') {
+                    pushSnap(false);
+                } else if (msg.type === 'noteCreate') {
                     const id = `host-note-${nextNoteSeq++}`;
                     const nowIso = '2026-12-25T00:00:00.000Z';
                     snap = {
@@ -937,7 +939,9 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     }, hostSnapshot);
 
     await page.goto('/harness.html?demo');
-    await page.evaluate(s => window.postMessage({ type: 'snapshot', snapshot: s }, '*'), hostSnapshot);
+    await expect.poll(() => page.evaluate(() =>
+        (window as unknown as { __slateHostMessages: Array<{ type?: string }> }).__slateHostMessages.some(m => m.type === 'ready'),
+    )).toBe(true);
     const clampNode = page.locator('.react-flow__node[data-id="clamp"]');
     await expect(clampNode).toBeVisible();
 
@@ -984,7 +988,7 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     await expect(page.getByTestId('node-annotation-overlay-clamp')).toContainText('Untagged follow-up');
 
     // 6. Pinning on a flow card literally named `flow-item:jobs:daily` posts canonical
-    // `attachedTo: "flow:flow-item:jobs:daily"` and attaches visibly back onto that flow card.
+    // `attachedTo: "flow:flow-item%3Ajobs%3Adaily"` and attaches visibly back onto that flow card.
     const trickyFlowNode = page.locator('.react-flow__node[data-id="flow:flow-item:jobs:daily"]');
     await expect(trickyFlowNode).toBeVisible();
     await trickyFlowNode.locator('strong').click();
@@ -1022,7 +1026,7 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
         type: 'noteCreate',
         revision: demoSnapshot.revision + 6,
         mode: 'overlay',
-        attachedTo: 'flow:flow-item:jobs:daily',
+        attachedTo: 'flow:flow-item%3Ajobs%3Adaily',
         title: 'Flow card pin check',
         body: 'Flow card pin check',
     });

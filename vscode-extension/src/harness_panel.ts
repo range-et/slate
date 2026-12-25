@@ -2865,6 +2865,14 @@ export class HarnessPanel implements vscode.Disposable {
         if (id.startsWith('flow:')) {
             const rest = id.slice('flow:'.length);
             if (flows.some(f => f.id === rest)) return true;
+            if (!rest.includes(':')) {
+                try {
+                    const decoded = decodeURIComponent(rest);
+                    if (decoded && flows.some(f => f.id === decoded)) return true;
+                } catch {
+                    // Malformed percent-encoding
+                }
+            }
             for (const entry of flows) {
                 if (!entry.flow) continue;
                 const prefix = `${entry.id}:`;
