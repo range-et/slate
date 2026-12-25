@@ -728,11 +728,35 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(overlayToggle).toContainText('expanded');
     await expect(overlay).toBeVisible();
 
-    // 4. Live agent activity halo appears on active node & topbar with unique data-testids, then clears on idle.
+    // 4. Live agent activity halo: auto-expiry (ttlMs > 0), persistent (ttlMs === 0), default 5000ms ttl, and idle clear.
     await page.evaluate(() => {
         window.postMessage({
             type: 'agentActivity',
-            activity: { nodeIds: ['clamp'], phase: 'forging', label: 'Forging clamp', ttlMs: 10000 },
+            activity: { nodeIds: ['clamp'], phase: 'forging', label: 'Quick pulse', ttlMs: 120 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-clamp')).toContainText('AGENT · forging');
+    await expect(page.getByTestId('status-agent-activity')).toContainText('Quick pulse');
+    // Without sending idle, the 120ms timer expires and clears the activity halo.
+    await expect(page.getByTestId('agent-activity-node-clamp')).toHaveCount(0);
+    await expect(page.getByTestId('status-agent-activity')).toHaveCount(0);
+
+    // ttlMs: 0 exercises the ttl > 0 false branch (does not auto-expire until idle).
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { nodeIds: ['clamp'], phase: 'wiring', label: 'Pinned halo', ttlMs: 0 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-clamp')).toContainText('AGENT · wiring');
+    await page.waitForTimeout(200);
+    await expect(page.getByTestId('agent-activity-node-clamp')).toBeVisible();
+
+    // Omitting ttlMs uses default 5000ms timer (stays active briefly, then clears on idle).
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { nodeIds: ['clamp'], phase: 'forging', label: 'Forging clamp' },
         }, '*');
     });
     await expect(page.getByTestId('agent-activity-node-clamp')).toHaveCount(1);

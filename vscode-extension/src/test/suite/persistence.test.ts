@@ -2679,20 +2679,54 @@ suite('Slate native persistence and proposal QA', () => {
                 createdIds.push(note.id);
             }
 
-            // 2. Reject invalid attachedTo and whitespace-only body without mutating layout.json.
+            // 2. Cover remaining validAnnotationTarget branches: flow-item:, plain flow ID,
+            // unambiguous subflow item, document path, placeholder, ref, and malformed encoding.
+            const extraLayout = await read('slate', 'layout.json');
+            extraLayout.placeholders = [{ id: 'ph-valid', name: 'future_fn' }];
+            extraLayout.refs = [{ id: 'ref-valid', target: 'normalize' }];
+            await vscode.workspace.fs.writeFile(uri('slate', 'layout.json'), encode(extraLayout));
+            await act({ kind: 'refreshIndex' });
             await messages();
-            await post({
-                type: 'noteCreate',
-                mode: 'overlay',
-                attachedTo: 'nonexistent_target',
-                body: 'Should not persist',
-            });
-            out = await messages();
-            assert.ok(
-                out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('invalid overlay annotation target')),
-                JSON.stringify(out),
-            );
-            assert.equal((await read('slate', 'layout.json')).notes.length, 4);
+            for (const extraTarget of [
+                'flow-item:pipe:norm_step',
+                'flow-item:pipe:repeat_1',
+                'pipe',
+                'norm_step',
+                'slate/nodes/normalize.json',
+                'ph-valid',
+                'ref-valid',
+            ]) {
+                await post({ type: 'noteCreate', mode: 'overlay', attachedTo: extraTarget, body: `Extra ${extraTarget}` });
+                out = await messages();
+                assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), `expected noteCreate success for ${extraTarget}: ${JSON.stringify(out)}`);
+                const foundExtra = (await read('slate', 'layout.json')).notes.find((n: any) => n.attachedTo === extraTarget && n.body === `Extra ${extraTarget}`);
+                assert.ok(foundExtra, `persisted overlay note for ${extraTarget}`);
+                createdIds.push(foundExtra.id);
+            }
+            const countBeforeInvalid = (await read('slate', 'layout.json')).notes.length;
+
+            // Reject invalid attachedTo, malformed flow-item percent-encoding, and whitespace-only body.
+            await messages();
+            for (const badTarget of ['nonexistent_target', 'flow-item:%ZZ:bad', 'flow-item:pipe:missing']) {
+                await post({
+                    type: 'noteCreate',
+                    mode: 'overlay',
+                    attachedTo: badTarget,
+                    body: 'Should not persist',
+                });
+                out = await messages();
+                assert.ok(
+                    out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('invalid overlay annotation target')),
+                    `expected rejection for ${badTarget}: ${JSON.stringify(out)}`,
+                );
+                assert.equal((await read('slate', 'layout.json')).notes.length, countBeforeInvalid);
+            }
+            const cleanedPlaceholders = await read('slate', 'layout.json');
+            delete cleanedPlaceholders.placeholders;
+            delete cleanedPlaceholders.refs;
+            await vscode.workspace.fs.writeFile(uri('slate', 'layout.json'), encode(cleanedPlaceholders));
+            await act({ kind: 'refreshIndex' });
+            await messages();
 
             await post({
                 type: 'noteCreate',
@@ -2705,7 +2739,7 @@ suite('Slate native persistence and proposal QA', () => {
                 out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('empty')),
                 JSON.stringify(out),
             );
-            assert.equal((await read('slate', 'layout.json')).notes.length, 4);
+            assert.equal((await read('slate', 'layout.json')).notes.length, countBeforeInvalid);
 
             // 3. noteStatus: resolved -> invalid rejected -> open -> resolved, then noteReply reopens to open.
             await post({ type: 'noteStatus', noteId: unitNote.id, status: 'resolved' });

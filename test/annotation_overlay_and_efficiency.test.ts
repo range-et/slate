@@ -1154,6 +1154,172 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             // Inside flow `jobs`, item `daily` shows ONLY `item-pin`, never `card-pin` from flow card `jobs:daily`.
             const jobsSub = buildGraph(flowCardSnap, { view: 'compose', flow: 'jobs' });
             expect(jobsSub.nodes.find(n => n.id === 'daily')?.data.annotations?.map(a => a.id)).toEqual(['item-pin']);
+
+            // Lowercase hex percent-encoding (`%3a`), malformed encoding (`%ZZ`), and root items
+            // literally named `flow-item:jobs:daily` are handled deterministically without loss.
+            const encSnap: HarnessSnapshot = {
+                projectName: 'demo',
+                revision: 1,
+                documents: [],
+                flows: [
+                    {
+                        id: 'main',
+                        flow: {
+                            name: 'main',
+                            inputs: [],
+                            outputs: [],
+                            instances: [{ id: 'flow-item:jobs:daily', kind: 'value', value: '7' }],
+                            wires: [],
+                        },
+                    },
+                    {
+                        id: 'jobs:daily',
+                        flow: {
+                            name: 'jobs:daily',
+                            inputs: [],
+                            outputs: [],
+                            instances: [{ id: 'threshold', kind: 'value', value: '5' }],
+                            wires: [],
+                        },
+                    },
+                ],
+                notes: [
+                    { id: 'lower-hex', title: 'Lower hex', body: 'Encoded with %3a', attachedTo: 'flow-item:jobs%3adaily:threshold', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'bad-hex', title: 'Bad hex', body: 'Malformed percent', attachedTo: 'flow-item:%ZZ:threshold', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'root-tricky', title: 'Root tricky', body: 'Main item named flow-item', attachedTo: 'flow-item:main:flow-item%3Ajobs%3Adaily', mode: 'overlay', author: 'human', status: 'open' },
+                ],
+                layout: {},
+            };
+            const encRoot = buildGraph(encSnap);
+            expect(encRoot.nodes.find(n => n.id === 'flow-item:jobs:daily')?.data.annotations?.map(a => a.id)).toEqual(['root-tricky']);
+            expect(encRoot.nodes.some(n => n.id === 'lower-hex')).toBe(false);
+            // Malformed flow-item encoding falls back visibly to an unattached board card instead of vanishing.
+            expect(encRoot.nodes.some(n => n.id === 'bad-hex')).toBe(true);
+            const encSub = buildGraph(encSnap, { view: 'compose', flow: 'jobs:daily' });
+            expect(encSub.nodes.find(n => n.id === 'threshold')?.data.annotations?.map(a => a.id)).toEqual(['lower-hex']);
+        });
+
+        it('covers remaining mergeBoardNotes conflict, tie-break, and reply-order branches', () => {
+            // 1. !baseNote (same new ID present in both latest and next, absent from base)
+            const latestNew: BoardNote = { id: 'both-new', title: 'Latest', body: 'L', attachedTo: 'clamp', updatedAt: '2026-12-24T01:00:00.000Z' };
+            const nextNew: BoardNote = { id: 'both-new', title: 'Next', body: 'N', attachedTo: 'clamp', updatedAt: '2026-12-24T02:00:00.000Z' };
+            const mergedBothNew = mergeBoardNotes([latestNew], [], [nextNew]);
+            expect(mergedBothNew).toHaveLength(1);
+            expect(mergedBothNew[0].title).toBe('Next');
+
+            // 2. Same-field conflicts with latestIsNewer = true vs latestIsNewer = false, equal status,
+            // nextAddedHumanReopen, and equal reply timestamps.
+            const base: BoardNote = {
+                id: 'c1',
+                title: 'Base',
+                body: 'Base body',
+                attachedTo: 'clamp',
+                status: 'addressed',
+                tag: 'fix',
+                replies: [{ id: 'r0', author: 'agent', body: 'Initial', createdAt: '2026-12-24T00:00:00.000Z' }],
+                updatedAt: '2026-12-24T00:00:00.000Z',
+            };
+            const latestNewer: BoardNote = {
+                ...base,
+                title: 'Latest Title',
+                body: 'Latest Body',
+                status: 'resolved',
+                tag: 'keep',
+                replies: [
+                    ...base.replies!,
+                    { id: 'r1', author: 'agent', body: 'Same ts A', createdAt: '2026-12-24T03:00:00.000Z' },
+                ],
+                updatedAt: '2026-12-24T05:00:00.000Z',
+            };
+            const nextOlder: BoardNote = {
+                ...base,
+                title: 'Next Title',
+                body: 'Next Body',
+                status: 'open',
+                tag: 'split',
+                replies: [
+                    ...base.replies!,
+                    { id: 'r2', author: 'human', body: 'Next human reopen', createdAt: '2026-12-24T03:00:00.000Z' },
+                ],
+                updatedAt: '2026-12-24T04:00:00.000Z',
+            };
+            // latestIsNewer wins on title/body/tag, while nextAddedHumanReopen reopens status to 'open',
+            // and equal-timestamp replies preserve deterministic order.
+            const m1 = mergeBoardNotes([latestNewer], [base], [nextOlder]);
+            expect(m1[0].title).toBe('Latest Title');
+            expect(m1[0].body).toBe('Latest Body');
+            expect(m1[0].tag).toBe('keep');
+            expect(m1[0].status).toBe('open');
+            expect(m1[0].replies?.map(r => r.id)).toEqual(['r0', 'r1', 'r2']);
+
+            // latestIsNewer = false: next wins on same-field scalar conflict, equal status preserved.
+            const nextEvenNewer: BoardNote = {
+                ...base,
+                title: 'Newest Title',
+                status: 'resolved',
+                updatedAt: '2026-12-24T06:00:00.000Z',
+            };
+            const m2 = mergeBoardNotes([latestNewer], [base], [nextEvenNewer]);
+            expect(m2[0].title).toBe('Newest Title');
+            expect(m2[0].status).toBe('resolved');
+        });
+
+        it('covers remaining slate_place_notes error paths and callable-vs-flow _pendingAnnotations ranking', async () => {
+            // Invalid scalar/container input error paths
+            expect((await server.callTool('slate_place_notes', { id: 123 as any, title: 'T', body: 'B' })).isError).toBe(true);
+            expect((await server.callTool('slate_place_notes', { notes: 'not-array' as any })).isError).toBe(true);
+            expect((await server.callTool('slate_place_notes', { replyTo: '   ', body: 'hi' })).isError).toBe(true);
+            expect((await server.callTool('slate_place_notes', { replyTo: 99 as any, body: 'hi' })).isError).toBe(true);
+            expect((await server.callTool('slate_place_notes', { notes: ['not-an-object' as any] })).isError).toBe(true);
+            expect((await server.callTool('slate_place_notes', { notes: [{ body: 'missing title' } as any] })).isError).toBe(true);
+            expect((await server.callTool('slate_place_notes', { notes: [], resolveIds: [] })).isError).toBe(true);
+
+            // Concurrent deletion error: note exists at pre-lock read, deleted before updateLayout mutator runs
+            await server.callTool('slate_place_notes', { id: 'race-del', title: 'Will vanish', body: 'x', attachedTo: 'clamp' });
+            const origUpdateLayout = (server as unknown as { updateLayout: (fn: (l: any) => void) => Promise<any> }).updateLayout.bind(server);
+            let interceptOnce = true;
+            (server as unknown as { updateLayout: (fn: (l: any) => void) => Promise<any> }).updateLayout = async fn => {
+                return origUpdateLayout(layout => {
+                    if (interceptOnce) {
+                        interceptOnce = false;
+                        layout.notes = layout.notes.filter((n: BoardNote) => n.id !== 'race-del');
+                    }
+                    fn(layout);
+                });
+            };
+            const raceRes = await server.callTool('slate_place_notes', { id: 'race-del', title: 'Updated', body: 'y' });
+            expect(raceRes.isError).toBe(true);
+            expect(raceRes.content[0].text).toContain('was deleted concurrently');
+            (server as unknown as { updateLayout: (fn: (l: any) => void) => Promise<any> }).updateLayout = origUpdateLayout;
+
+            // Callable `jobs` note outranks 12 unrelated `flow-item:jobs:*` notes when defining/finding callable `jobs`.
+            const manyNotes = [
+                ...Array.from({ length: 12 }, (_, i) => ({
+                    id: `flow-jobs-${i}`,
+                    title: `Flow item ${i}`,
+                    body: `Subflow pin ${i}`,
+                    attachedTo: `flow-item:jobs:step_${i}`,
+                    mode: 'overlay' as const,
+                    author: 'human' as const,
+                    status: 'open' as const,
+                })),
+                {
+                    id: 'callable-jobs',
+                    title: 'Callable jobs',
+                    body: 'Direct note on jobs callable',
+                    attachedTo: 'jobs',
+                    mode: 'overlay' as const,
+                    author: 'human' as const,
+                    status: 'open' as const,
+                },
+            ];
+            await server.callTool('slate_place_notes', { notes: manyNotes });
+            const stubRes = JSON.parse((await server.callTool('slate_define_stub', {
+                name: 'jobs',
+                signature: 'def jobs() -> list[str]',
+                intent: 'List jobs',
+            })).content[0].text);
+            expect(stubRes._pendingAnnotations[0].id).toBe('callable-jobs');
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {

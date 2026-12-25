@@ -119,7 +119,7 @@ function formatFlowItemTarget(flowId: string, itemId: string): string {
 }
 
 function annotationTargetForNode(id: string, data: SlateNodeData, flowScope: string | null): string {
-    const scopedId = flowScope ? formatFlowItemTarget(flowScope, id) : id;
+    const scopedId = formatFlowItemTarget(flowScope ?? 'main', id);
     if (data.kind === 'region' || data.kind === 'value' || data.kind === 'viewer') {
         return scopedId;
     }
@@ -129,7 +129,7 @@ function annotationTargetForNode(id: string, data: SlateNodeData, flowScope: str
     if (data.unit?.id) return data.unit.id;
     if (data.target) return data.target;
     if (data.flowId) return `flow:${data.flowId}`;
-    return scopedId;
+    return flowScope ? scopedId : id;
 }
 
 function isOpenHumanNote(note: BoardNote): boolean {

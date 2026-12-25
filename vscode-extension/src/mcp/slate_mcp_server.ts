@@ -1225,38 +1225,37 @@ export class SlateMcpServer {
                 return note.author === 'human' || lastReply?.author === 'human';
             });
             if (openHuman.length === 0) return { items: [], overflow: 0 };
-            const matchesTouched = (attachedTo: string | null | undefined): boolean => {
-                if (!attachedTo) return false;
-                if (touchedNodeIds.has(attachedTo)) return true;
+            const touchedRank = (attachedTo: string | null | undefined): number => {
+                if (!attachedTo) return 0;
+                if (touchedNodeIds.has(attachedTo)) return 2;
                 if (attachedTo.startsWith('flow-item:')) {
                     const rest = attachedTo.slice('flow-item:'.length);
                     const sep = rest.indexOf(':');
                     if (sep > 0 && sep < rest.length - 1) {
                         try {
                             const flowId = decodeURIComponent(rest.slice(0, sep));
-                            if (flowId && (touchedNodeIds.has(flowId) || touchedNodeIds.has(`flow:${flowId}`))) {
-                                return true;
+                            // Match only when the flow itself (`flow:<flowId>`) was touched, not a
+                            // same-named callable node.
+                            if (flowId && touchedNodeIds.has(`flow:${flowId}`)) {
+                                return 1;
                             }
                         } catch {
-                            return false;
+                            return 0;
                         }
                     }
                 }
                 if (attachedTo.startsWith('flow:')) {
                     const rest = attachedTo.slice('flow:'.length);
-                    if (rest && touchedNodeIds.has(rest)) return true;
+                    if (rest && touchedNodeIds.has(`flow:${rest}`)) return 2;
                     for (const touched of touchedNodeIds) {
-                        const normalized = touched.startsWith('flow:') ? touched.slice('flow:'.length) : touched;
-                        if (normalized && rest.startsWith(`${normalized}:`)) return true;
+                        if (!touched.startsWith('flow:')) continue;
+                        const flowId = touched.slice('flow:'.length);
+                        if (flowId && rest.startsWith(`${flowId}:`)) return 1;
                     }
                 }
-                return false;
+                return 0;
             };
-            const prioritized = [...openHuman].sort((a, b) => {
-                const aHit = matchesTouched(a.attachedTo) ? 1 : 0;
-                const bHit = matchesTouched(b.attachedTo) ? 1 : 0;
-                return bHit - aHit;
-            });
+            const prioritized = [...openHuman].sort((a, b) => touchedRank(b.attachedTo) - touchedRank(a.attachedTo));
             const capped = prioritized.slice(0, MAX_PENDING_ANNOTATIONS_PIGGYBACK);
             const truncate = (raw: string): string => (
                 raw.length > MAX_PENDING_ANNOTATION_CHARS

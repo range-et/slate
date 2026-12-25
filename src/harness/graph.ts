@@ -1113,8 +1113,14 @@ function attachOverlayAnnotations(
                 matchKeys.add(`flow:${node.data.flowId}`);
             }
         }
+        const isFlowLocalKind = node.data.kind === 'region' || node.data.kind === 'value' || node.data.kind === 'viewer' || node.data.kind === 'ref' || node.data.kind === 'instance';
         const matched = overlays.filter(note => {
-            if (!note.attachedTo || !matchKeys.has(note.attachedTo)) return false;
+            if (!note.attachedTo) return false;
+            const parsedItem = parseFlowItemTarget(note.attachedTo);
+            if (parsedItem) {
+                return isFlowLocalKind && parsedItem.flowId === effectiveFlow && parsedItem.itemId === node.id;
+            }
+            if (!matchKeys.has(note.attachedTo)) return false;
             // Subflow item pins (e.g. `flow:main:daily:threshold` for `threshold` in `main:daily`)
             // must not alias onto an unrelated main-flow item (`daily:threshold` in `main`), while
             // top-level flow cards (e.g. `flow:jobs:daily`) always keep their own flow pins.
