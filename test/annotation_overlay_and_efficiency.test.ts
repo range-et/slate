@@ -161,6 +161,108 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(replyIds).toContain('r-agent');
             expect(replyIds).toHaveLength(3);
         });
+
+        it('mergeBoardNotes lets delete win even when next edited and replied to the deleted note', () => {
+            const base: BoardNote[] = [
+                { id: 'n1', title: 'Keep', body: 'a', attachedTo: 'clamp' },
+                { id: 'n2', title: 'Deleted on canvas', body: 'orig', attachedTo: 'scale', mode: 'overlay', author: 'human', status: 'open' },
+            ];
+            const latest: BoardNote[] = [
+                { id: 'n1', title: 'Keep', body: 'a', attachedTo: 'clamp' },
+            ];
+            const next: BoardNote[] = [
+                { id: 'n1', title: 'Keep', body: 'a', attachedTo: 'clamp' },
+                {
+                    id: 'n2',
+                    title: 'Deleted on canvas (edited)',
+                    body: 'MCP edited body',
+                    attachedTo: 'scale',
+                    mode: 'overlay',
+                    author: 'human',
+                    status: 'addressed',
+                    replies: [{ id: 'r1', author: 'agent', body: 'Handled', createdAt: '2026-12-24T00:05:00.000Z' }],
+                    updatedAt: '2026-12-24T00:05:00.000Z',
+                },
+            ];
+            const merged = mergeBoardNotes(latest, base, next);
+            expect(merged.map(n => n.id)).toEqual(['n1']);
+        });
+
+        it('mergeBoardNotes performs per-field 3-way merge of simultaneous MCP body edit and canvas status resolution', () => {
+            const base: BoardNote[] = [
+                {
+                    id: 'n1',
+                    title: 'Bounds',
+                    body: 'Check lower',
+                    attachedTo: 'clamp',
+                    mode: 'overlay',
+                    author: 'human',
+                    status: 'open',
+                    tag: 'fix',
+                    updatedAt: '2026-12-24T00:00:00.000Z',
+                },
+            ];
+            // Canvas resolved status while MCP edited body and tag concurrently
+            const latest: BoardNote[] = [
+                {
+                    ...base[0],
+                    status: 'resolved',
+                    updatedAt: '2026-12-24T00:02:00.000Z',
+                },
+            ];
+            const next: BoardNote[] = [
+                {
+                    ...base[0],
+                    body: 'Check lower <= upper',
+                    tag: 'change',
+                    updatedAt: '2026-12-24T00:01:00.000Z',
+                },
+            ];
+            const merged = mergeBoardNotes(latest, base, next);
+            expect(merged).toHaveLength(1);
+            expect(merged[0].body).toBe('Check lower <= upper');
+            expect(merged[0].tag).toBe('change');
+            expect(merged[0].status).toBe('resolved');
+        });
+
+        it('mergeBoardNotes preserves human follow-up reopen status over concurrent agent reply', () => {
+            const seed = { id: 'r0', author: 'human' as const, body: 'Initial', createdAt: '2026-12-24T00:00:00.000Z' };
+            const base: BoardNote[] = [
+                {
+                    id: 'n1',
+                    title: 'Thread',
+                    body: 'Check bounds',
+                    attachedTo: 'clamp',
+                    mode: 'overlay',
+                    author: 'human',
+                    status: 'addressed',
+                    replies: [seed],
+                    updatedAt: '2026-12-24T00:01:00.000Z',
+                },
+            ];
+            // Human reopened with a follow-up reply on canvas
+            const latest: BoardNote[] = [
+                {
+                    ...base[0],
+                    status: 'open',
+                    replies: [seed, { id: 'r-human-2', author: 'human', body: 'Still fails on NaN', createdAt: '2026-12-24T00:02:00.000Z' }],
+                    updatedAt: '2026-12-24T00:02:00.000Z',
+                },
+            ];
+            // Concurrent agent reply with a later timestamp attempting to set status='addressed'
+            const next: BoardNote[] = [
+                {
+                    ...base[0],
+                    status: 'addressed',
+                    replies: [seed, { id: 'r-agent-2', author: 'agent', body: 'Added check', createdAt: '2026-12-24T00:03:00.000Z' }],
+                    updatedAt: '2026-12-24T00:03:00.000Z',
+                },
+            ];
+            const merged = mergeBoardNotes(latest, base, next);
+            expect(merged).toHaveLength(1);
+            expect(merged[0].status).toBe('open');
+            expect((merged[0].replies ?? []).map(r => r.id)).toEqual(['r0', 'r-human-2', 'r-agent-2']);
+        });
     });
 
     describe('buildGraph overlay attachment', () => {
@@ -566,6 +668,82 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(topTwoIds).toContain('target-inst-note');
         });
 
+        it('surfaces agent-authored threads reopened by a human reply with latestHumanReply, replyCount, and flow-scoped target priority', async () => {
+            // Seed 13 unrelated open human filler notes + 1 agent-authored note + 1 flow-scoped instance note
+            const fillerNotes: Array<Record<string, unknown>> = [];
+            for (let i = 0; i < 13; i++) {
+                fillerNotes.push({
+                    id: `filler-f-${i}`,
+                    title: `Filler ${i}`,
+                    body: `Unrelated ${i}`,
+                    attachedTo: `other_${i}`,
+                    mode: 'overlay',
+                    author: 'human',
+                    status: 'open',
+                });
+            }
+            fillerNotes.push({
+                id: 'agent-thread',
+                title: 'Agent design note',
+                body: 'Original agent explanation',
+                attachedTo: 'clamp',
+                mode: 'overlay',
+                author: 'agent',
+                status: 'open',
+            });
+            fillerNotes.push({
+                id: 'flow-item-note',
+                title: 'Instance pin',
+                body: 'Check input ordering on c1',
+                attachedTo: 'flow:pipeline:c1',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+                tag: 'change',
+            });
+            await server.callTool('slate_place_notes', { notes: fillerNotes });
+
+            // Before human replies, the agent-authored note is NOT surfaced even when clamp is touched
+            const beforeRes = await server.callTool('slate_references', { nodeId: 'clamp' });
+            expect(beforeRes.isError).toBe(false);
+            const beforeParsed = JSON.parse(beforeRes.content[0].text);
+            expect(beforeParsed._pendingAnnotations.some((a: any) => a.id === 'agent-thread')).toBe(false);
+
+            // Human replies with a long follow-up (>240 chars) reopening the agent-authored thread
+            const longFollowUp = `Please also handle negative infinity edge cases: ${'x'.repeat(260)}`;
+            const humanReplyRes = await server.callTool('slate_place_notes', {
+                replyTo: 'agent-thread',
+                author: 'human',
+                body: longFollowUp,
+            });
+            expect(humanReplyRes.isError).toBe(false);
+
+            // Now touching clamp prioritizes agent-thread with truncated latestHumanReply and replyCount
+            const afterRes = await server.callTool('slate_references', { nodeId: 'clamp' });
+            expect(afterRes.isError).toBe(false);
+            const afterParsed = JSON.parse(afterRes.content[0].text);
+            expect(afterParsed._pendingAnnotations[0].id).toBe('agent-thread');
+            expect(afterParsed._pendingAnnotations[0].replyCount).toBe(1);
+            expect(afterParsed._pendingAnnotations[0].latestHumanReply).toMatch(/^Please also handle negative infinity edge cases: x+…$/);
+            expect(afterParsed._pendingAnnotations[0].latestHumanReply.length).toBe(240);
+
+            // Wiring flow 'pipeline' prioritizes flow-scoped 'flow:pipeline:c1' into top slot despite >12 notes
+            const wireRes = await server.callTool('slate_wire_flow', {
+                flow: 'pipeline',
+                inputs: [{ name: 'x', annotation: 'int' }],
+                outputs: [{ name: 'y', annotation: 'int' }],
+                instances: [{ id: 'c1', node: 'double' }],
+                wires: [
+                    { from: 'input:x', to: 'c1.x' },
+                    { from: 'c1.return', to: 'output:y' },
+                ],
+            });
+            expect(wireRes.isError).toBe(false);
+            const wireParsed = JSON.parse(wireRes.content[0].text);
+            expect(wireParsed._pendingAnnotations[0].id).toBe('flow-item-note');
+            expect(wireParsed._pendingAnnotations[0].target).toBe('flow:pipeline:c1');
+        });
+
         it('emits live activity for module/name stubs, flow wiring, batch/reply notes, and clears to idle on errors', async () => {
             const received: AgentActivityEvent[] = [];
             const bridgeServer = new SlateMcpServer(tmpDir, {
@@ -624,6 +802,126 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(errRes.isError).toBe(true);
                 expect(received[0]?.phase).toBe('noting');
                 expect(received[received.length - 1]?.phase).toBe('idle');
+
+                // 5. Synchronous tool completion emits { phase: 'idle' } on BOTH ok:true and ok:false (no lingering 3.5s active halo)
+                received.length = 0;
+                const okStub = await bridgeServer.callTool('slate_define_stub', {
+                    name: 'quick',
+                    signature: 'def quick(x: int) -> int',
+                    intent: 'Quick stub',
+                });
+                expect(okStub.isError).toBe(false);
+                expect(received[0]?.phase).toBe('stubbing');
+                expect(received[received.length - 1]?.phase).toBe('idle');
+                expect(received.some(e => e.ttlMs === 3500)).toBe(false);
+
+                // Wire a main flow with a failing case to test slate_run_flow({}) -> 'main' and slate_verify_flow ok:false -> idle
+                await bridgeServer.callTool('slate_wire_flow', {
+                    flow: 'main',
+                    inputs: [{ name: 'x', annotation: 'int' }],
+                    outputs: [{ name: 'y', annotation: 'int' }],
+                    instances: [{ id: 'd1', node: 'double' }],
+                    wires: [
+                        { from: 'input:x', to: 'd1.x' },
+                        { from: 'd1.return', to: 'output:y' },
+                    ],
+                    cases: [{ id: 'bad-case', inputs: { x: 2 }, expected: 999 }],
+                });
+
+                received.length = 0;
+                const runMainRes = await bridgeServer.callTool('slate_run_flow', {});
+                expect(runMainRes.isError).toBe(false);
+                expect(received[0]?.phase).toBe('verifying');
+                expect(received[0]?.flowId).toBe('main');
+                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['main', 'flow:main']));
+                expect(received[received.length - 1]?.phase).toBe('idle');
+
+                received.length = 0;
+                const verifyFailRes = await bridgeServer.callTool('slate_verify_flow', { flow: 'main' });
+                expect(verifyFailRes.isError).toBe(false);
+                expect(JSON.parse(verifyFailRes.content[0].text).ok).toBe(false);
+                expect(received[0]?.phase).toBe('verifying');
+                expect(received[0]?.flowId).toBe('main');
+                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['main', 'flow:main']));
+                expect(received[received.length - 1]?.phase).toBe('idle');
+
+                // 6. slate_lift_to_flow targets args.flowId (and flow:<flowId>) and finishes idle
+                await fs.writeFile(
+                    path.join(tmpDir, 'slate', 'nodes', 'combo.json'),
+                    JSON.stringify({
+                        slate: 3,
+                        name: 'combo',
+                        intent: 'Double then scale',
+                        contract: '',
+                        locked: false,
+                        uses: ['double', 'scale'],
+                        code: [
+                            'def combo(x: int, factor: int) -> int:',
+                            '    doubled = double(x)',
+                            '    return scale(doubled, factor)',
+                        ],
+                    }, null, 2),
+                );
+                received.length = 0;
+                const liftRes = await bridgeServer.callTool('slate_lift_to_flow', {
+                    nodeId: 'combo',
+                    flowId: 'lifted_combo',
+                    dryRun: true,
+                });
+                expect(liftRes.isError).toBe(false);
+                expect(received[0]?.phase).toBe('wiring');
+                expect(received[0]?.flowId).toBe('lifted_combo');
+                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['combo', 'lifted_combo', 'flow:lifted_combo']));
+                expect(received[received.length - 1]?.phase).toBe('idle');
+
+                // 7. Async forge job lifecycle: slate_forge_submit stays forging, slate_forge_status refreshes/clears, slate_forge_cancel clears to idle
+                const openSockets = new Set<import('net').Socket>();
+                const hangingLlm = http.createServer((_req, _res) => {
+                    // Intentionally hold request open until cancelled so the job stays running
+                });
+                hangingLlm.on('connection', sock => {
+                    openSockets.add(sock);
+                    sock.on('close', () => openSockets.delete(sock));
+                });
+                await new Promise<void>(resolve => hangingLlm.listen(0, '127.0.0.1', resolve));
+                const llmPort = (hangingLlm.address() as { port: number }).port;
+                try {
+                    received.length = 0;
+                    const submitRes = await bridgeServer.callTool('slate_forge_submit', {
+                        nodeIds: ['quick'],
+                        endpoint: `http://127.0.0.1:${llmPort}`,
+                        model: 'local',
+                        verify: false,
+                    });
+                    expect(submitRes.isError).toBe(false);
+                    const submitted = JSON.parse(submitRes.content[0].text);
+                    expect(submitted.ok).toBe(true);
+                    const jobId = submitted.jobId as string;
+                    expect(received[received.length - 1]?.phase).toBe('forging');
+                    expect(received[received.length - 1]?.label).toBe(`Job ${jobId} running`);
+                    expect(received[received.length - 1]?.ttlMs).toBe(30000);
+                    expect(received[received.length - 1]?.nodeIds).toContain('quick');
+
+                    received.length = 0;
+                    const activeStatusRes = await bridgeServer.callTool('slate_forge_status', { jobId });
+                    expect(activeStatusRes.isError).toBe(false);
+                    expect(received[received.length - 1]?.phase).toBe('forging');
+                    expect(received[received.length - 1]?.ttlMs).toBe(30000);
+                    expect(received[received.length - 1]?.nodeIds).toContain('quick');
+
+                    received.length = 0;
+                    const cancelRes = await bridgeServer.callTool('slate_forge_cancel', { jobId });
+                    expect(cancelRes.isError).toBe(false);
+                    expect(received[received.length - 1]?.phase).toBe('idle');
+
+                    received.length = 0;
+                    const terminalStatusRes = await bridgeServer.callTool('slate_forge_status', { jobId });
+                    expect(terminalStatusRes.isError).toBe(false);
+                    expect(received[received.length - 1]?.phase).toBe('idle');
+                } finally {
+                    for (const sock of openSockets) sock.destroy();
+                    await new Promise<void>(resolve => hangingLlm.close(() => resolve()));
+                }
             } finally {
                 bridgeServer.close();
             }
@@ -644,18 +942,43 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 intent: 'Normalize scalar',
             });
             expect(received.some(e => e.phase === 'stubbing' && e.nodeIds?.includes('norm'))).toBe(true);
+            expect(received[received.length - 1]?.phase).toBe('idle');
             bridgeServer.close();
 
-            // Now verify authenticated HTTP POST /activity over live_bridge
+            // Now verify authenticated HTTP POST /activity over live_bridge (event-driven, zero fixed sleeps)
             const bridgeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-bridge-'));
             const token = generateBridgeToken();
             const httpEvents: AgentActivityEvent[] = [];
+            const eventWaiters = new Set<(evt: AgentActivityEvent) => void>();
+            const waitForHttpEvent = (
+                predicate: (evt: AgentActivityEvent) => boolean,
+                timeoutMs = 5000,
+            ): Promise<AgentActivityEvent> => {
+                const already = httpEvents.find(predicate);
+                if (already) return Promise.resolve(already);
+                return new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => {
+                        eventWaiters.delete(onEvent);
+                        reject(new Error(`Timed out after ${timeoutMs}ms waiting for /activity event`));
+                    }, timeoutMs);
+                    const onEvent = (evt: AgentActivityEvent) => {
+                        if (predicate(evt)) {
+                            clearTimeout(timer);
+                            eventWaiters.delete(onEvent);
+                            resolve(evt);
+                        }
+                    };
+                    eventWaiters.add(onEvent);
+                });
+            };
             const httpServer = http.createServer((req, res) => {
                 if (req.method === 'POST' && req.url === '/activity' && verifyBridgeToken(req.headers[LIVE_BRIDGE_TOKEN_HEADER], token)) {
                     let body = '';
                     req.on('data', chunk => { body += chunk; });
                     req.on('end', () => {
-                        httpEvents.push(JSON.parse(body));
+                        const parsed = JSON.parse(body) as AgentActivityEvent;
+                        httpEvents.push(parsed);
+                        for (const notify of [...eventWaiters]) notify(parsed);
                         res.writeHead(200, { 'Content-Type': 'application/json' });
                         res.end('{"ok":true}');
                     });
@@ -670,14 +993,17 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
 
             const httpClientServer = new SlateMcpServer(tmpDir, undefined, { isTrusted: true, bridgeDir });
             try {
+                const stubbingPromise = waitForHttpEvent(e => e.phase === 'stubbing' && Boolean(e.nodeIds?.includes('clip')));
+                const idlePromise = waitForHttpEvent(e => e.phase === 'idle');
                 await httpClientServer.callTool('slate_define_stub', {
                     name: 'clip',
                     signature: 'def clip(x: int) -> int',
                     intent: 'Clip value',
                 });
-                // Wait briefly for fire-and-forget HTTP POSTs
-                await new Promise(resolve => setTimeout(resolve, 150));
-                expect(httpEvents.some(e => e.phase === 'stubbing' && e.nodeIds?.includes('clip'))).toBe(true);
+                const [stubEvt, idleEvt] = await Promise.all([stubbingPromise, idlePromise]);
+                expect(stubEvt.phase).toBe('stubbing');
+                expect(stubEvt.nodeIds).toContain('clip');
+                expect(idleEvt.phase).toBe('idle');
             } finally {
                 httpClientServer.close();
                 await new Promise<void>(resolve => httpServer.close(() => resolve()));

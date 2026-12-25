@@ -666,6 +666,85 @@ function mergeNoteReplies(
     return combined.map(entry => entry.reply);
 }
 
+function mergeDivergedNote(
+    latestNote: BoardNote,
+    baseNote: BoardNote | undefined,
+    nextNote: BoardNote,
+): BoardNote {
+    const latestUpdatedAt = latestNote.updatedAt ?? '';
+    const nextUpdatedAt = nextNote.updatedAt ?? '';
+    const latestIsNewer = latestUpdatedAt > nextUpdatedAt;
+
+    const mergeScalar = <K extends 'title' | 'body' | 'attachedTo' | 'mode' | 'author' | 'tag'>(
+        field: K,
+    ): BoardNote[K] => {
+        if (!baseNote) {
+            return latestNote[field] === nextNote[field]
+                ? nextNote[field]
+                : (latestIsNewer ? latestNote[field] : nextNote[field]);
+        }
+        const latestChanged = latestNote[field] !== baseNote[field];
+        const nextChanged = nextNote[field] !== baseNote[field];
+        if (nextChanged && !latestChanged) return nextNote[field];
+        if (latestChanged && !nextChanged) return latestNote[field];
+        if (!latestChanged && !nextChanged) return latestNote[field];
+        if (latestNote[field] === nextNote[field]) return nextNote[field];
+        return latestIsNewer ? latestNote[field] : nextNote[field];
+    };
+
+    const baseReplyIds = new Set((baseNote?.replies ?? []).map(reply => reply.id));
+    const latestAddedHumanReopen = latestNote.status === 'open'
+        && (latestNote.replies ?? []).some(reply => reply.author === 'human' && !baseReplyIds.has(reply.id));
+    const nextAddedHumanReopen = nextNote.status === 'open'
+        && (nextNote.replies ?? []).some(reply => reply.author === 'human' && !baseReplyIds.has(reply.id));
+
+    let status: NoteStatus | undefined;
+    if (latestAddedHumanReopen || nextAddedHumanReopen) {
+        status = 'open';
+    } else if (!baseNote) {
+        status = latestNote.status === nextNote.status
+            ? nextNote.status
+            : (latestIsNewer ? latestNote.status : nextNote.status);
+    } else {
+        const latestStatusChanged = latestNote.status !== baseNote.status;
+        const nextStatusChanged = nextNote.status !== baseNote.status;
+        if (nextStatusChanged && !latestStatusChanged) {
+            status = nextNote.status;
+        } else if (latestStatusChanged && !nextStatusChanged) {
+            status = latestNote.status;
+        } else if (!latestStatusChanged && !nextStatusChanged) {
+            status = latestNote.status;
+        } else if (latestNote.status === nextNote.status) {
+            status = nextNote.status;
+        } else {
+            status = latestIsNewer ? latestNote.status : nextNote.status;
+        }
+    }
+
+    const merged: BoardNote = {
+        id: latestNote.id,
+        title: mergeScalar('title'),
+        body: mergeScalar('body'),
+        attachedTo: mergeScalar('attachedTo'),
+    };
+    const mode = mergeScalar('mode');
+    if (mode !== undefined) merged.mode = mode;
+    const author = mergeScalar('author');
+    if (author !== undefined) merged.author = author;
+    if (status !== undefined) merged.status = status;
+    const tag = mergeScalar('tag');
+    if (tag !== undefined) merged.tag = tag;
+    const replies = mergeNoteReplies(latestNote.replies, nextNote.replies);
+    if (replies !== undefined) merged.replies = replies;
+    const createdAt = latestNote.createdAt ?? nextNote.createdAt ?? baseNote?.createdAt;
+    if (createdAt !== undefined) merged.createdAt = createdAt;
+    const updatedAt = latestNote.updatedAt && nextNote.updatedAt
+        ? (latestNote.updatedAt >= nextNote.updatedAt ? latestNote.updatedAt : nextNote.updatedAt)
+        : (latestNote.updatedAt ?? nextNote.updatedAt);
+    if (updatedAt !== undefined) merged.updatedAt = updatedAt;
+    return merged;
+}
+
 /**
  * Three-way merge of layout notes by ID so concurrent human canvas annotations are never
  * clobbered when an MCP tool (e.g. auto-layout or stub placement) writes layout.json.
@@ -696,14 +775,7 @@ export function mergeBoardNotes(
             } else if (!latestChanged) {
                 result.push(nextNote);
             } else {
-                const mergedReplies = mergeNoteReplies(note.replies, nextNote.replies);
-                if (mergedReplies) {
-                    result.push({ ...nextNote, replies: mergedReplies });
-                } else {
-                    const mergedNote: BoardNote = { ...nextNote };
-                    delete mergedNote.replies;
-                    result.push(mergedNote);
-                }
+                result.push(mergeDivergedNote(note, baseNote, nextNote));
             }
         } else {
             // Added concurrently in latest after base was read: preserve it.
@@ -712,12 +784,9 @@ export function mergeBoardNotes(
         emitted.add(note.id);
     }
     for (const note of next) {
-        if (emitted.has(note.id)) continue;
-        const baseNote = baseById.get(note.id);
-        if (baseNote && JSON.stringify(baseNote) === JSON.stringify(note)) {
-            // Deleted in latest and unmodified in next: do not resurrect.
-            continue;
-        }
+        // Delete wins over concurrent edit: if a note existed in base and is absent from
+        // latest, it was deleted concurrently on disk and must never be resurrected.
+        if (emitted.has(note.id) || baseById.has(note.id)) continue;
         result.push(note);
         emitted.add(note.id);
     }

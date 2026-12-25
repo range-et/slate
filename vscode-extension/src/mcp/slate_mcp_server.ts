@@ -1217,26 +1217,59 @@ export class SlateMcpServer {
     }> {
         try {
             const layout = await this.readLayout();
-            const openHuman = layout.notes.filter(note =>
-                note.author === 'human' && (note.status ?? 'open') === 'open',
-            );
+            const openHuman = layout.notes.filter(note => {
+                if ((note.status ?? 'open') !== 'open') return false;
+                const replies = note.replies ?? [];
+                const lastReply = replies.length > 0 ? replies[replies.length - 1] : undefined;
+                return note.author === 'human' || lastReply?.author === 'human';
+            });
             if (openHuman.length === 0) return { items: [], overflow: 0 };
+            const matchesTouched = (attachedTo: string | null | undefined): boolean => {
+                if (!attachedTo) return false;
+                if (touchedNodeIds.has(attachedTo)) return true;
+                if (attachedTo.startsWith('flow:')) {
+                    const rest = attachedTo.slice('flow:'.length);
+                    const colonIdx = rest.indexOf(':');
+                    if (colonIdx > 0) {
+                        const flowId = rest.slice(0, colonIdx);
+                        if (touchedNodeIds.has(flowId) || touchedNodeIds.has(`flow:${flowId}`)) {
+                            return true;
+                        }
+                    } else if (rest && touchedNodeIds.has(rest)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             const prioritized = [...openHuman].sort((a, b) => {
-                const aHit = a.attachedTo && touchedNodeIds.has(a.attachedTo) ? 1 : 0;
-                const bHit = b.attachedTo && touchedNodeIds.has(b.attachedTo) ? 1 : 0;
+                const aHit = matchesTouched(a.attachedTo) ? 1 : 0;
+                const bHit = matchesTouched(b.attachedTo) ? 1 : 0;
                 return bHit - aHit;
             });
             const capped = prioritized.slice(0, MAX_PENDING_ANNOTATIONS_PIGGYBACK);
+            const truncate = (raw: string): string => (
+                raw.length > MAX_PENDING_ANNOTATION_CHARS
+                    ? `${raw.slice(0, MAX_PENDING_ANNOTATION_CHARS - 1)}…`
+                    : raw
+            );
             const items = capped.map(note => {
                 const rawBody = (note.body || note.title).trim();
-                const text = rawBody.length > MAX_PENDING_ANNOTATION_CHARS
-                    ? `${rawBody.slice(0, MAX_PENDING_ANNOTATION_CHARS - 1)}…`
-                    : rawBody;
+                const text = truncate(rawBody);
+                const replies = note.replies ?? [];
+                let latestHumanReply: string | undefined;
+                for (let i = replies.length - 1; i >= 0; i--) {
+                    if (replies[i].author === 'human' && replies[i].body.trim()) {
+                        latestHumanReply = truncate(replies[i].body.trim());
+                        break;
+                    }
+                }
                 return {
                     id: note.id,
                     ...(note.attachedTo ? { target: note.attachedTo } : {}),
                     ...(note.tag ? { tag: note.tag } : {}),
                     text,
+                    ...(latestHumanReply ? { latestHumanReply } : {}),
+                    ...(replies.length > 0 ? { replyCount: replies.length } : {}),
                 };
             });
             return { items, overflow: Math.max(0, openHuman.length - capped.length) };
@@ -1300,6 +1333,44 @@ export class SlateMcpServer {
                 }
             }
         }
+        if (toolName === 'slate_run_flow') {
+            const flowId = (typeof args.flow === 'string' && args.flow.trim())
+                ? args.flow.trim()
+                : (typeof result.flowId === 'string' && result.flowId.trim() ? result.flowId.trim() : MAIN_FLOW);
+            ids.add(flowId);
+            ids.add(`flow:${flowId}`);
+        }
+        if (toolName === 'slate_lift_to_flow') {
+            const resFlowId = typeof result.flowId === 'string' && result.flowId.trim() ? result.flowId.trim() : undefined;
+            const argFlowId = typeof args.flowId === 'string' && args.flowId.trim() ? args.flowId.trim() : undefined;
+            const flowId = resFlowId ?? argFlowId;
+            if (flowId) {
+                ids.add(flowId);
+                ids.add(`flow:${flowId}`);
+            }
+        }
+        if (toolName === 'slate_verify_flow') {
+            const argFlow = typeof args.flow === 'string' && args.flow.trim() ? args.flow.trim() : undefined;
+            const resFlow = typeof result.flow === 'string' && result.flow.trim()
+                ? result.flow.trim()
+                : (typeof result.flowId === 'string' && result.flowId.trim() ? result.flowId.trim() : undefined);
+            const flowId = argFlow ?? resFlow;
+            if (flowId) {
+                ids.add(flowId);
+                ids.add(`flow:${flowId}`);
+            }
+            if (Array.isArray(result.summaries)) {
+                for (const summary of result.summaries) {
+                    if (summary && typeof summary === 'object') {
+                        const sFlow = (summary as Record<string, unknown>).flowId;
+                        if (typeof sFlow === 'string' && sFlow.trim()) {
+                            ids.add(sFlow.trim());
+                            ids.add(`flow:${sFlow.trim()}`);
+                        }
+                    }
+                }
+            }
+        }
         if (toolName === 'slate_place_notes') {
             if (Array.isArray(args.notes)) {
                 for (const note of args.notes) {
@@ -1321,32 +1392,79 @@ export class SlateMcpServer {
                 if (item && typeof item === 'object') pushStr((item as Record<string, unknown>).nodeId);
             }
         }
+        if (toolName === 'slate_forge_submit' && Array.isArray(result.nodes)) {
+            for (const item of result.nodes) {
+                if (typeof item === 'string') pushStr(item);
+                else if (item && typeof item === 'object') pushStr((item as Record<string, unknown>).nodeId);
+            }
+        }
+        if (toolName === 'slate_forge_status' && Array.isArray(result.nodes)) {
+            for (const item of result.nodes) {
+                if (item && typeof item === 'object') pushStr((item as Record<string, unknown>).nodeId);
+            }
+        }
         return ids;
+    }
+
+    private async resolveNoteActivityTargets(args: Record<string, unknown>, existingIds: readonly string[]): Promise<string[]> {
+        const ids = new Set(existingIds);
+        const lookupNoteIds = new Set<string>();
+        if (typeof args.replyTo === 'string' && args.replyTo.trim()) {
+            lookupNoteIds.add(args.replyTo.trim());
+        }
+        if (Array.isArray(args.resolveIds)) {
+            for (const entry of args.resolveIds) {
+                if (typeof entry === 'string' && entry.trim()) lookupNoteIds.add(entry.trim());
+            }
+        }
+        if (typeof args.id === 'string' && args.id.trim() && args.attachedTo === undefined) {
+            lookupNoteIds.add(args.id.trim());
+        }
+        if (lookupNoteIds.size === 0) return [...ids];
+        try {
+            const layout = await this.readLayout();
+            for (const note of layout.notes) {
+                if (lookupNoteIds.has(note.id) && typeof note.attachedTo === 'string' && note.attachedTo.trim()) {
+                    ids.add(note.attachedTo.trim());
+                }
+            }
+        } catch {
+            // Best-effort only
+        }
+        return [...ids];
     }
 
     private activityForToolStart(toolName: string, args: Record<string, unknown>): AgentActivityEvent | null {
         const ids = [...this.extractTouchedNodeIds(toolName, args, {})];
         const rawFlow = typeof args.flow === 'string' && args.flow.trim() ? args.flow.trim() : undefined;
-        const flowId = toolName === 'slate_wire_flow' ? (rawFlow ?? MAIN_FLOW) : rawFlow;
+        const rawFlowId = typeof args.flowId === 'string' && args.flowId.trim() ? args.flowId.trim() : undefined;
+        let flowId: string | undefined;
+        if (toolName === 'slate_wire_flow' || toolName === 'slate_run_flow') {
+            flowId = rawFlow ?? MAIN_FLOW;
+        } else if (toolName === 'slate_lift_to_flow') {
+            flowId = rawFlowId;
+        } else {
+            flowId = rawFlow ?? rawFlowId;
+        }
         switch (toolName) {
             case 'slate_define_stub':
             case 'slate_define_class':
-                return { nodeIds: ids, phase: 'stubbing', label: ids.length === 1 ? `Stubbing ${ids[0]}` : `Stubbing ${ids.length || ''} node(s)`.trim(), ttlMs: 8000 };
+                return { nodeIds: ids, phase: 'stubbing', label: ids.length === 1 ? `Stubbing ${ids[0]}` : `Stubbing ${ids.length || ''} node(s)`.trim(), ttlMs: 20000 };
             case 'slate_forge_batch':
             case 'slate_forge_submit':
                 return { nodeIds: ids, phase: 'forging', label: ids.length ? `Forging ${ids.length} node(s)` : 'Forging stubs', ttlMs: 30000 };
             case 'slate_wire_flow':
             case 'slate_lift_to_flow':
             case 'slate_scratchpad':
-                return { nodeIds: ids, flowId, phase: 'wiring', label: flowId ? `Wiring ${flowId}` : 'Updating graph', ttlMs: 8000 };
+                return { nodeIds: ids, flowId, phase: 'wiring', label: flowId ? `Wiring ${flowId}` : 'Updating graph', ttlMs: 20000 };
             case 'slate_run_flow':
             case 'slate_verify_flow':
             case 'slate_verify_ci':
-                return { nodeIds: ids, flowId, phase: 'verifying', label: flowId ? `Verifying ${flowId}` : 'Verifying workspace', ttlMs: 12000 };
+                return { nodeIds: ids, flowId, phase: 'verifying', label: flowId ? `Verifying ${flowId}` : 'Verifying workspace', ttlMs: 20000 };
             case 'slate_compile':
-                return { nodeIds: ids, phase: 'compiling', label: 'Compiling project', ttlMs: 8000 };
+                return { nodeIds: ids, phase: 'compiling', label: 'Compiling project', ttlMs: 20000 };
             case 'slate_place_notes':
-                return { nodeIds: ids, phase: 'noting', label: 'Updating annotations', ttlMs: 5000 };
+                return { nodeIds: ids, phase: 'noting', label: 'Updating annotations', ttlMs: 20000 };
             default:
                 return null;
         }
@@ -4371,6 +4489,7 @@ export class SlateMcpServer {
     async callTool(name: string, rawArgs: Record<string, unknown>): Promise<McpToolCallResult> {
         let reqBytes = 0;
         let startActivity: AgentActivityEvent | null = null;
+        let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
         try {
             reqBytes = Buffer.byteLength(JSON.stringify(rawArgs ?? {}), 'utf8');
             const { server, args } = await this.resolveTargetServer(rawArgs);
@@ -4387,8 +4506,19 @@ export class SlateMcpServer {
             }
             reqBytes = Buffer.byteLength(JSON.stringify(args ?? {}), 'utf8');
             startActivity = this.activityForToolStart(name, args);
+            if (startActivity && name === 'slate_place_notes') {
+                const resolvedTargets = await this.resolveNoteActivityTargets(args, startActivity.nodeIds ?? []);
+                if (resolvedTargets.length > 0) {
+                    startActivity = { ...startActivity, nodeIds: resolvedTargets };
+                }
+            }
             if (startActivity) {
                 void this.emitActivity(startActivity);
+                const heartbeatPayload: AgentActivityEvent = { ...startActivity, ttlMs: 20000 };
+                heartbeatTimer = setInterval(() => {
+                    void this.emitActivity(heartbeatPayload);
+                }, 10_000);
+                heartbeatTimer.unref?.();
             }
             let result: Record<string, unknown>;
             switch (name) {
@@ -4498,15 +4628,49 @@ export class SlateMcpServer {
                     };
                 }
             }
+            if (heartbeatTimer) {
+                clearInterval(heartbeatTimer);
+                heartbeatTimer = undefined;
+            }
             const touchedIds = this.extractTouchedNodeIds(name, args, result);
-            if (startActivity) {
-                void this.emitActivity({
-                    nodeIds: [...touchedIds],
-                    flowId: startActivity.flowId,
-                    phase: startActivity.phase,
-                    label: startActivity.label,
-                    ttlMs: 3500,
-                });
+            if (name === 'slate_forge_submit') {
+                if (result.ok === true) {
+                    const jobId = typeof result.jobId === 'string' && result.jobId.trim() ? result.jobId.trim() : undefined;
+                    void this.emitActivity({
+                        phase: 'forging',
+                        nodeIds: [...touchedIds],
+                        label: jobId ? `Job ${jobId} running` : 'Forge job running',
+                        ttlMs: 30000,
+                    });
+                } else {
+                    void this.emitActivity({ phase: 'idle' });
+                }
+            } else if (name === 'slate_forge_status') {
+                const status = typeof result.status === 'string' ? result.status.toLowerCase() : '';
+                const jobId = typeof result.jobId === 'string' && result.jobId.trim()
+                    ? result.jobId.trim()
+                    : (typeof args.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : undefined);
+                const isTerminal = result.done === true
+                    || status === 'completed'
+                    || status === 'partial'
+                    || status === 'failed'
+                    || status === 'cancelled'
+                    || status === 'done';
+                const isActive = !isTerminal && (status === 'running' || status === 'queued' || status === 'forging');
+                if (isTerminal) {
+                    void this.emitActivity({ phase: 'idle' });
+                } else if (isActive) {
+                    void this.emitActivity({
+                        phase: 'forging',
+                        nodeIds: [...touchedIds],
+                        label: jobId ? `Job ${jobId} ${status}` : 'Forge job running',
+                        ttlMs: 30000,
+                    });
+                }
+            } else if (name === 'slate_forge_cancel') {
+                void this.emitActivity({ phase: 'idle' });
+            } else if (startActivity) {
+                void this.emitActivity({ phase: 'idle' });
             }
             if (name !== 'slate_check_updates') {
                 const pending = await this.collectPendingHumanAnnotations(touchedIds);
@@ -4534,6 +4698,10 @@ export class SlateMcpServer {
                 content: [{ type: 'text', text: errMsg }],
                 isError: true,
             };
+        } finally {
+            if (heartbeatTimer) {
+                clearInterval(heartbeatTimer);
+            }
         }
     }
 

@@ -933,26 +933,27 @@ button, input, textarea, select { font: inherit; }
     margin-left: 8px;
 }
 .harness-run-button {
-    background: color-mix(in srgb, var(--strata-success) 16%, transparent) !important;
-    border: 1px solid color-mix(in srgb, var(--strata-success) 16%, transparent) !important;
+    background: transparent !important;
+    border: 1px solid var(--strata-success) !important;
     color: var(--strata-success-text) !important;
     font-weight: 600;
     font-size: 11px;
     padding: 3px 10px !important;
     cursor: pointer;
-    transition: all var(--threshold-base);
+    transition: background-color var(--threshold-fast), color var(--threshold-fast), border-color var(--threshold-fast);
 }
 .harness-run-button:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--strata-success) 16%, transparent) !important;
-    border-color: var(--strata-success-text) !important;
+    background: var(--strata-success) !important;
+    color: var(--strata-on-success) !important;
+    border-color: var(--strata-success) !important;
 }
 .harness-run-button:disabled {
     opacity: 0.5;
     cursor: not-allowed;
 }
 .harness-stop-button {
-    background: color-mix(in srgb, var(--strata-warning) 16%, transparent) !important;
-    border: 1px solid color-mix(in srgb, var(--strata-warning) 16%, transparent) !important;
+    background: transparent !important;
+    border: 1px solid var(--strata-warning) !important;
     color: var(--strata-warning-text) !important;
     font-weight: 600;
     font-size: 11px;
@@ -1893,6 +1894,8 @@ button, input, textarea, select { font: inherit; }
 .slate-node__overlay {
     margin-top: 8px;
     padding: 7px 8px;
+    max-height: 220px;
+    overflow-y: auto;
     border: 1px solid var(--strata-warning);
     background: var(--strata-layer-02);
     color: var(--strata-text-primary);
@@ -1900,6 +1903,10 @@ button, input, textarea, select { font: inherit; }
     display: flex;
     flex-direction: column;
     gap: 6px;
+}
+.react-flow__node:has(.slate-node__overlay):hover,
+.react-flow__node:has(.slate-node__overlay):focus-within {
+    z-index: 25 !important;
 }
 .slate-node__overlay--addressed {
     border-color: var(--strata-info);

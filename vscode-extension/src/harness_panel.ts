@@ -2842,19 +2842,31 @@ export class HarnessPanel implements vscode.Disposable {
         if (this.validUnitId(id)) return true;
         const flows = this.snapshot?.flows ?? [];
         if (id.startsWith('flow:')) {
-            const flowId = id.slice('flow:'.length);
-            if (flows.some(f => f.id === flowId)) return true;
+            const rest = id.slice('flow:'.length);
+            if (flows.some(f => f.id === rest)) return true;
+            const sep = rest.indexOf(':');
+            if (sep > 0 && sep < rest.length - 1) {
+                const flowId = rest.slice(0, sep);
+                const itemId = rest.slice(sep + 1);
+                const entry = flows.find(f => f.id === flowId);
+                if (entry?.flow) {
+                    if (entry.flow.instances.some(inst => inst.id === itemId)) return true;
+                    if (entry.flow.regions?.some(region => region.id === itemId)) return true;
+                }
+            }
         }
         if (flows.some(f => f.id === id)) return true;
         if (this.folder.layout.placeholders.some(p => p.id === id)) return true;
         if (this.snapshot?.placeholders?.some(p => p.id === id)) return true;
+        if (this.folder.layout.refs.some(ref => ref.id === id || ref.target === id)) return true;
+        if (this.snapshot?.refs?.some(ref => ref.id === id || ref.target === id)) return true;
         const libraryDocs = this.snapshot?.library ?? [];
         if (libraryDocs.some(doc => doc.units.some(unit => unit.id === id || (id.startsWith('lib:') && `lib:${doc.path}:${unit.name}` === id)))) {
             return true;
         }
         for (const entry of flows) {
             if (!entry.flow) continue;
-            if (entry.flow.instances.some(inst => inst.id === id)) return true;
+            if (entry.flow.instances.some(inst => inst.id === id || (entry.id === MAIN_FLOW && inst.node === id))) return true;
             if (entry.flow.regions?.some(region => region.id === id)) return true;
         }
         const docs = this.snapshot?.documents ?? [];

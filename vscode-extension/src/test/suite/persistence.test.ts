@@ -2592,4 +2592,169 @@ suite('Slate native persistence and proposal QA', () => {
             try { await vscode.workspace.fs.delete(uri(...nodePath('conflict_stub'))); } catch {}
         }
     });
+
+    test('overlay noteCreate, noteReply, noteStatus, and noteDelete validate targets and persist to layout.json', async () => {
+        await vscode.workspace.fs.createDirectory(uri('slate', 'flows'));
+        await vscode.workspace.fs.writeFile(uri('slate', 'flows', 'sub_body.json'), encode({
+            slate: 3,
+            name: 'sub_body',
+            inputs: [{ name: 'x', annotation: 'int' }],
+            outputs: [{ name: 'y', annotation: 'int' }],
+            instances: [],
+            wires: [],
+        }));
+        await vscode.workspace.fs.writeFile(uri('slate', 'flows', 'pipe.json'), encode({
+            slate: 3,
+            name: 'pipe',
+            inputs: [{ name: 'scores', annotation: 'list[int]' }],
+            outputs: [{ name: 'result', annotation: 'list[int]' }],
+            instances: [{ id: 'norm_step', node: 'normalize' }],
+            wires: [],
+            regions: [{ id: 'repeat_1', kind: 'repeat', bodyFlow: 'sub_body', maxIterations: 3 }],
+        }));
+        await act({ kind: 'refreshIndex' });
+
+        const createdIds: string[] = [];
+        try {
+            // 1. Valid overlay annotations on unit, flow, flow-scoped instance, and flow-scoped region.
+            await messages();
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'normalize',
+                body: 'Guard division by zero',
+                tag: 'fix',
+            });
+            let out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'flow:pipe',
+                body: 'Document pipe contract',
+                tag: 'change',
+            });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'flow:pipe:norm_step',
+                body: 'Verify instance wiring',
+                tag: 'question',
+            });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'flow:pipe:repeat_1',
+                body: 'Check loop iteration bound',
+                tag: 'split',
+            });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+
+            const afterCreates = await read('slate', 'layout.json');
+            assert.equal(afterCreates.notes.length, 4);
+            const unitNote = afterCreates.notes.find((n: any) => n.attachedTo === 'normalize');
+            const flowNote = afterCreates.notes.find((n: any) => n.attachedTo === 'flow:pipe');
+            const instNote = afterCreates.notes.find((n: any) => n.attachedTo === 'flow:pipe:norm_step');
+            const regionNote = afterCreates.notes.find((n: any) => n.attachedTo === 'flow:pipe:repeat_1');
+            assert.ok(unitNote && flowNote && instNote && regionNote);
+            for (const [note, expectedTag] of [
+                [unitNote, 'fix'],
+                [flowNote, 'change'],
+                [instNote, 'question'],
+                [regionNote, 'split'],
+            ] as const) {
+                assert.equal(note.mode, 'overlay');
+                assert.equal(note.author, 'human');
+                assert.equal(note.status, 'open');
+                assert.equal(note.tag, expectedTag);
+                createdIds.push(note.id);
+            }
+
+            // 2. Reject invalid attachedTo and whitespace-only body without mutating layout.json.
+            await messages();
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'nonexistent_target',
+                body: 'Should not persist',
+            });
+            out = await messages();
+            assert.ok(
+                out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('invalid overlay annotation target')),
+                JSON.stringify(out),
+            );
+            assert.equal((await read('slate', 'layout.json')).notes.length, 4);
+
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'normalize',
+                body: '   ',
+            });
+            out = await messages();
+            assert.ok(
+                out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('empty')),
+                JSON.stringify(out),
+            );
+            assert.equal((await read('slate', 'layout.json')).notes.length, 4);
+
+            // 3. noteStatus: resolved -> invalid rejected -> open -> resolved, then noteReply reopens to open.
+            await post({ type: 'noteStatus', noteId: unitNote.id, status: 'resolved' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            assert.equal(
+                (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id)?.status,
+                'resolved',
+            );
+
+            await post({ type: 'noteStatus', noteId: unitNote.id, status: 'invalid_status' });
+            out = await messages();
+            assert.ok(
+                out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('invalid note status')),
+                JSON.stringify(out),
+            );
+            assert.equal(
+                (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id)?.status,
+                'resolved',
+            );
+
+            await post({ type: 'noteStatus', noteId: unitNote.id, status: 'open' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            assert.equal(
+                (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id)?.status,
+                'open',
+            );
+
+            await post({ type: 'noteStatus', noteId: unitNote.id, status: 'resolved' });
+            await messages();
+            await post({ type: 'noteReply', noteId: unitNote.id, body: 'Also guard negative scores' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            const repliedNote = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id);
+            assert.equal(repliedNote?.status, 'open');
+            assert.equal(repliedNote?.replies?.length, 1);
+            assert.equal(repliedNote?.replies?.[0]?.author, 'human');
+            assert.equal(repliedNote?.replies?.[0]?.body, 'Also guard negative scores');
+
+            // 4. noteDelete cleans up all created overlay notes cleanly.
+            for (const noteId of createdIds) {
+                await post({ type: 'noteDelete', noteId });
+                out = await messages();
+                assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            }
+            assert.deepEqual((await read('slate', 'layout.json')).notes, []);
+        } finally {
+            try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'pipe.json')); } catch {}
+            try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'sub_body.json')); } catch {}
+        }
+    });
 });

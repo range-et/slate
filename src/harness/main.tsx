@@ -92,6 +92,7 @@ type OverlayVisibility = 'expanded' | 'badges' | 'hidden';
 const OVERLAY_TAGS: readonly NoteTag[] = ['fix', 'change', 'question', 'keep', 'split'];
 
 interface OverlayContextValue {
+    scopeKey: string;
     annotateMode: boolean;
     overlayVisibility: OverlayVisibility;
     composerNodeId: string | null;
@@ -113,26 +114,42 @@ function isAnnotatableNodeKind(kind: SlateNodeData['kind']): boolean {
     return kind !== 'note' && kind !== 'folder' && kind !== 'group';
 }
 
-function annotationTargetForNode(id: string, data: SlateNodeData): string {
+function annotationTargetForNode(id: string, data: SlateNodeData, flowScope: string | null): string {
+    const scopedId = flowScope ? `flow:${flowScope}:${id}` : id;
+    if (data.kind === 'region' || data.kind === 'value' || data.kind === 'viewer') {
+        return scopedId;
+    }
+    if ((data.kind === 'ref' || data.kind === 'instance') && data.broken) {
+        return scopedId;
+    }
     if (data.unit?.id) return data.unit.id;
     if (data.target) return data.target;
     if (data.flowId) return `flow:${data.flowId}`;
-    return id;
+    return scopedId;
+}
+
+function isOpenHumanNote(note: BoardNote): boolean {
+    if ((note.status ?? 'open') !== 'open') return false;
+    return note.author === 'human' || note.replies?.at(-1)?.author === 'human';
 }
 
 function formatOpenNotesPrompt(notes: readonly BoardNote[]): string {
-    const open = notes.filter(n => n.author === 'human' && (n.status ?? 'open') === 'open');
+    const open = notes.filter(isOpenHumanNote);
     if (open.length === 0) return '';
     const lines = open.map(note => {
         const target = note.attachedTo ? `@${note.attachedTo}` : '@canvas';
         const tag = note.tag ? ` [${note.tag}]` : '';
         const text = (note.body || note.title).trim().replace(/\s+/g, ' ');
-        return `- ${target}${tag}: ${text}`;
+        const latestReply = note.replies?.at(-1);
+        const followUpBody = latestReply?.author === 'human' ? latestReply.body.trim().replace(/\s+/g, ' ') : '';
+        const followUp = followUpBody ? ` (follow-up: ${followUpBody})` : '';
+        return `- ${target}${tag}: ${text}${followUp}`;
     });
     return `Canvas annotations:\n${lines.join('\n')}`;
 }
 
 function NodeAnnotationOverlay({
+    resetKey,
     nodeId,
     targetId,
     annotations,
@@ -147,6 +164,7 @@ function NodeAnnotationOverlay({
     onSetStatus,
     onDelete,
 }: {
+    resetKey: string;
     nodeId: string;
     targetId: string;
     annotations: readonly BoardNote[];
@@ -165,6 +183,13 @@ function NodeAnnotationOverlay({
     const [tag, setTag] = useState<NoteTag | undefined>(undefined);
     const [replyingId, setReplyingId] = useState<string | null>(null);
     const [replyDraft, setReplyDraft] = useState('');
+
+    useEffect(() => {
+        setDraft('');
+        setTag(undefined);
+        setReplyingId(null);
+        setReplyDraft('');
+    }, [resetKey]);
 
     useEffect(() => {
         if (!composerOpen) {
@@ -548,12 +573,13 @@ function verificationTooltip(v: NodeVerificationResult): string {
 }
 
 function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
+    const flowScope = React.useContext(ScopeContext);
     const overlayCtx = React.useContext(OverlayContext);
     const colorStyle = { '--slate-group': data.groupColor } as React.CSSProperties;
     const plainHandles = data.kind === 'note';
     const kindLabel = data.kind === 'ref' ? 'reference' : data.kind === 'instance' ? (data.flowId ? 'flow' : 'node') : data.kind === 'region' ? (data.regionBadge ?? data.region?.kind.toUpperCase() ?? 'REGION') : data.kind.replace('_', ' ');
     const annotatable = isAnnotatableNodeKind(data.kind);
-    const targetId = annotationTargetForNode(id, data);
+    const targetId = annotationTargetForNode(id, data, flowScope);
     const activity = overlayCtx?.activeActivity;
     const isAgentActive = Boolean(
         activity
@@ -712,6 +738,7 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
             )}
             {annotatable && overlayCtx && (
                 <NodeAnnotationOverlay
+                    resetKey={`${overlayCtx.scopeKey}:${id}:${targetId}`}
                     nodeId={id}
                     targetId={targetId}
                     annotations={annotations}
@@ -2184,6 +2211,7 @@ function HarnessApp() {
     const [pendingCenter, setPendingCenter] = useState<string | null>(null);
     const pointer = useRef<{ x: number; y: number } | null>(null);
     const scope = useMemo<CanvasScope>(() => ({ view: flowStack.length ? 'compose' : view, flow: flowStack.at(-1) ?? null }), [view, flowStack]);
+    const scopeKey = scope.flow ? `flow:${scope.flow}` : scope.view;
     const flow = useRef<ReactFlowInstance<Node<SlateNodeData>, Edge> | null>(null);
     const [arrangeUndo, setArrangeUndo] = useState<{ scopeKey: string; positions: Record<string, { x: number; y: number }> } | null>(null);
     const [arranging, setArranging] = useState(false);
@@ -2678,11 +2706,20 @@ function HarnessApp() {
     };
 
     useEffect(() => {
+        setComposerNodeId(null);
+        setOpenThreadNodeId(null);
+        setCollapsedNodeIds(new Set());
+        setAnnotateMode(false);
+    }, [scopeKey]);
+
+    useEffect(() => {
         const onKey = (event: KeyboardEvent) => {
             const target = event.target as HTMLElement | null;
+            const inOverlayControls = Boolean(target?.closest('.slate-node__overlay, .slate-node__pin-bar'));
             if (
                 target?.matches('input, textarea, select, [contenteditable="true"]')
-                || target?.closest('.cm-editor')
+                || target?.closest('.cm-editor, .slate-node__overlay-composer')
+                || (inOverlayControls && (event.key === 'Tab' || event.key === 'Delete' || event.key === 'Backspace' || (event.key === 'A' && event.shiftKey)))
                 || paletteOpen
                 || adding
                 || healthOpen
@@ -2747,7 +2784,7 @@ function HarnessApp() {
             } else if (event.key.toLowerCase() === 'c' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
                 event.preventDefault();
                 if (selected && isAnnotatableNodeKind(selected.data.kind)) {
-                    const targetId = annotationTargetForNode(selected.id, selected.data);
+                    const targetId = annotationTargetForNode(selected.id, selected.data, scope.flow);
                     openOverlayComposer(selected.id);
                     setCommandResult(`Annotating ${targetId} — Enter to pin, Esc to cancel.`);
                 } else {
@@ -2801,7 +2838,6 @@ function HarnessApp() {
         setCommandResult(`Search: scanning for “${text}”…`);
     };
 
-    const scopeKey = scope.flow ? `flow:${scope.flow}` : scope.view;
     /** Persist positions as one layout write and mirror them locally so a rebuild never snaps nodes back. */
     const persistPositions = (positions: Record<string, { x: number; y: number }>) => {
         if (!Object.keys(positions).length) return;
@@ -3128,11 +3164,12 @@ function HarnessApp() {
     }, [adding, snapshot, scope, paletteQuery]);
 
     const openHumanNotesCount = useMemo(
-        () => (snapshot.notes ?? []).filter(n => n.author === 'human' && (n.status ?? 'open') === 'open').length,
+        () => (snapshot.notes ?? []).filter(isOpenHumanNote).length,
         [snapshot.notes],
     );
 
     const overlayContextValue = useMemo<OverlayContextValue>(() => ({
+        scopeKey,
         annotateMode,
         overlayVisibility,
         composerNodeId,
@@ -3227,7 +3264,7 @@ function HarnessApp() {
                 setSnapshot(cur => ({ ...cur, notes: (cur.notes ?? []).filter(n => n.id !== noteId) }));
             }
         },
-    }), [annotateMode, overlayVisibility, composerNodeId, openThreadNodeId, collapsedNodeIds, activeActivity, snapshot.revision]);
+    }), [scopeKey, annotateMode, overlayVisibility, composerNodeId, openThreadNodeId, collapsedNodeIds, activeActivity, snapshot.revision]);
 
     return (
         <main className="harness-shell" style={{ '--inspector-width': `${effectiveInspectorWidth}px` } as React.CSSProperties}>

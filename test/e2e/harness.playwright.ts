@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from './coverage-fixture';
 import { demoSnapshot } from '../../src/harness/demo';
 
@@ -548,11 +549,17 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(composer).toBeVisible();
     await expect(page.getByTestId('node-annotation-composer-ref-clamp')).toHaveCount(0);
 
-    // Selecting a tag chip + typing draft then pressing Escape (with focus on tag chip) resets both on next open.
+    // Selecting a tag chip + typing draft, pressing Tab stays inside overlay (does not open Add node),
+    // and pressing Escape (with focus on tag chip) resets both on next open.
     const changeTagBtn = composer.getByRole('button', { name: 'change', exact: true });
     await composer.getByTestId('node-annotation-input').fill('Transient draft to cancel');
     await changeTagBtn.click();
     await expect(changeTagBtn).toHaveAttribute('aria-pressed', 'true');
+    await changeTagBtn.focus();
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
     await changeTagBtn.focus();
     await page.keyboard.press('Escape');
     await expect(composer).toHaveCount(0);
@@ -616,6 +623,10 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(overlay).toContainText('OPEN');
     await expect(page.getByTestId('copy-open-notes-btn')).toContainText('Copy Notes (1)');
 
+    // Tab while focused on an overlay thread action button moves focus naturally without opening Add node.
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
+
     // 3. Cycle overlay visibility with O hotkey: expanded -> badges -> hidden -> expanded.
     await page.keyboard.press('o');
     await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
@@ -663,4 +674,70 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(page.getByTestId('agent-activity-node-clamp')).toHaveCount(0);
     await expect(page.getByTestId('agent-activity-node-ref-clamp')).toHaveCount(0);
     await expect(page.getByTestId('status-agent-activity')).toHaveCount(0);
+});
+
+test('annotation overlay & agent activity accessibility (dark/light themes, reduced motion, flow scope reset)', async ({ page }) => {
+    await page.goto('/harness.html?demo');
+    const clampNode = page.locator('.react-flow__node[data-id="clamp"]');
+    await expect(clampNode).toBeVisible();
+
+    // Pin an overlay note on clamp so .slate-node__overlay is open and visible.
+    await clampNode.locator('strong').click();
+    await page.keyboard.press('c');
+    const composer = page.getByTestId('node-annotation-composer-clamp');
+    await expect(composer).toBeVisible();
+    await composer.getByRole('button', { name: 'fix', exact: true }).click();
+    await composer.getByTestId('node-annotation-input').fill('Verify contrast in both themes');
+    await composer.getByTestId('node-annotation-input').press('Enter');
+    await expect(page.getByTestId('node-annotation-overlay-clamp')).toBeVisible();
+
+    // Clear selection and activate Annotate Mode so .harness-annotate-banner is simultaneously visible,
+    // and trigger live agent activity so .slate-node__activity-bar is also visible.
+    await page.locator('.react-flow__pane').click({ position: { x: 15, y: 15 } });
+    await page.keyboard.press('c');
+    await expect(page.getByTestId('annotate-mode-banner')).toBeVisible();
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { nodeIds: ['clamp'], phase: 'forging', label: 'Forging clamp', ttlMs: 30000 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-clamp')).toBeVisible();
+
+    const axeInclude = '.harness-topbar, .slate-node__overlay, .slate-node__activity-bar, .harness-annotate-banner';
+
+    // Dark theme: 0 axe accessibility violations.
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'dark');
+    const darkResults = await new AxeBuilder({ page }).include(axeInclude).analyze();
+    expect(darkResults.violations, JSON.stringify(darkResults.violations, null, 2)).toEqual([]);
+
+    // Toggle to light theme: 0 axe accessibility violations.
+    await page.getByTestId('harness-theme-toggle').click();
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'light');
+    const lightResults = await new AxeBuilder({ page }).include(axeInclude).analyze();
+    expect(lightResults.violations, JSON.stringify(lightResults.violations, null, 2)).toEqual([]);
+
+    // Toggle back to dark theme.
+    await page.getByTestId('harness-theme-toggle').click();
+    await expect(page.locator('html')).toHaveAttribute('data-strata', 'dark');
+
+    // Emulate prefers-reduced-motion: reduce and confirm overlay + activity halo render cleanly.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await expect(page.getByTestId('node-annotation-overlay-clamp')).toBeVisible();
+    await expect(page.getByTestId('agent-activity-node-clamp')).toBeVisible();
+    await expect(page.getByTestId('annotate-mode-banner')).toBeVisible();
+
+    // Switching flows resets annotate mode and any open composer/draft cleanly.
+    await page.getByTestId('annotate-mode-toggle').click();
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    await clampNode.locator('strong').click();
+    await page.keyboard.press('c');
+    await expect(composer).toBeVisible();
+    await composer.getByTestId('node-annotation-input').fill('Unfinished root draft');
+    await page.keyboard.press('Control+k');
+    await page.getByLabel('Command palette input').fill('Flow: report');
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('navigation', { name: 'Canvas path' }).getByRole('button', { name: 'report' })).toBeVisible();
+    await expect(page.locator('[data-testid^="node-annotation-composer-"]')).toHaveCount(0);
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
 });
