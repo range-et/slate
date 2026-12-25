@@ -1356,11 +1356,12 @@ export function resolveFocusTarget(
     }
     if (target.startsWith('flow-item:')) {
         const parsed = parseFlowItemTarget(target);
-        if (parsed && scope.view === 'compose' && parsed.flowId === (scope.flow ?? MAIN_FLOW)) {
-            const itemNode = nodes.find(node => isFlowLocalNodeKind(node.data?.kind) && node.id === parsed.itemId);
-            if (itemNode) return itemNode;
+        if (parsed) {
+            if (scope.view === 'compose' && parsed.flowId === (scope.flow ?? MAIN_FLOW)) {
+                return nodes.find(node => isFlowLocalNodeKind(node.data?.kind) && node.id === parsed.itemId);
+            }
+            return undefined;
         }
-        return nodes.find(node => node.id === target);
     }
     const exact = nodes.find(node => node.id === target);
     if (exact) return exact;
@@ -1369,6 +1370,7 @@ export function resolveFocusTarget(
         || node.data?.unit?.name === target
         || (node.data as unknown as { name?: string })?.name === target
         || node.data?.label === target
-        || node.data?.target === target,
+        || node.data?.target === target
+        || (node.data?.kind === 'flow' && node.data?.flowId === target),
     );
 }

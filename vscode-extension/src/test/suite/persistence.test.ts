@@ -2889,6 +2889,54 @@ suite('Slate native persistence and proposal QA', () => {
             // Clean up synthetic test notes so layout.json returns to clean state.
             folder.layout.notes = [];
             await folder.writeLayout();
+
+            // 6. Non-`file` scheme SlateFolderHost takes lockless write path and restores
+            // `lastLayoutText` cleanly if `writeFile` rejects.
+            const virtualRoot = vscode.Uri.from({ scheme: 'memfs', path: '/virtual-slate' });
+            const virtualFolder = new SlateFolderHost(virtualRoot);
+            const writtenVirtual: string[] = [];
+            let failVirtualWrite = false;
+            const origFs = vscode.workspace.fs;
+            replaceMethod(vscode.workspace, 'fs', new Proxy({} as vscode.FileSystem, {
+                get(_target, prop) {
+                    if (prop === 'createDirectory') {
+                        return async (targetUri: vscode.Uri) => {
+                            if (targetUri.scheme === 'memfs') return;
+                            return origFs.createDirectory(targetUri);
+                        };
+                    }
+                    if (prop === 'writeFile') {
+                        return async (targetUri: vscode.Uri, content: Uint8Array) => {
+                            if (targetUri.scheme === 'memfs') {
+                                if (failVirtualWrite) throw new Error('Simulated virtual write failure');
+                                writtenVirtual.push(new TextDecoder().decode(content));
+                                return;
+                            }
+                            return origFs.writeFile(targetUri, content);
+                        };
+                    }
+                    const value = Reflect.get(origFs, prop, origFs);
+                    return typeof value === 'function' ? value.bind(origFs) : value;
+                },
+            }));
+            try {
+                virtualFolder.layout.positions.clamp = { x: 10, y: 20 };
+                await virtualFolder.writeLayout();
+                assert.equal(writtenVirtual.length, 1);
+                const firstSavedText = (virtualFolder as unknown as { lastLayoutText?: string }).lastLayoutText;
+                assert.ok(firstSavedText && firstSavedText.includes('"clamp"'));
+
+                failVirtualWrite = true;
+                virtualFolder.layout.positions.clamp = { x: 99, y: 88 };
+                await assert.rejects(() => virtualFolder.writeLayout(), /Simulated virtual write failure/);
+                assert.equal(
+                    (virtualFolder as unknown as { lastLayoutText?: string }).lastLayoutText,
+                    firstSavedText,
+                    'lastLayoutText restored on failed non-file write',
+                );
+            } finally {
+                restores.pop()!();
+            }
         } finally {
             try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'pipe.json')); } catch {}
             try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'sub_body.json')); } catch {}

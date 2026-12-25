@@ -365,6 +365,8 @@ suite('Slate Frontier Architect MCP Suite', () => {
             assert.equal(await postActivity(record.token, { phase: 'forging', label: 99 }), 400);
             assert.equal(await postActivity(record.token, { phase: 'forging', ttlMs: -1 }), 400);
             assert.equal(await postActivity(record.token, { phase: 'forging', ttlMs: 'soon' }), 400);
+            // Non-number / non-finite timestamps are ignored gracefully (200 OK).
+            assert.equal(await postActivity(record.token, { phase: 'forging', timestamp: 'not-a-number' }), 200);
             // Boundary caps: >64 nodeIds, >120-char label, >60000ms ttlMs are accepted and clamped cleanly
             const manyNodes = Array.from({ length: 70 }, (_, i) => `n_${i}`);
             assert.equal(await postActivity(record.token, {

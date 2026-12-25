@@ -894,7 +894,7 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(received.some(e =>
                     e.phase === 'wiring'
                     && e.flowId === 'pipe'
-                    && e.nodeIds?.includes('flow:pipe')
+                    && e.nodeIds?.includes('flow-card:pipe')
                     && !e.nodeIds?.includes('pipe')
                     && e.nodeIds?.includes('clamp')
                 )).toBe(true);
@@ -953,7 +953,7 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(runMainRes.isError).toBe(false);
                 expect(received[0]?.phase).toBe('verifying');
                 expect(received[0]?.flowId).toBe('main');
-                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['flow:main']));
+                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['flow-card:main']));
                 expect(received[received.length - 1]?.phase).toBe('idle');
 
                 received.length = 0;
@@ -962,7 +962,7 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(JSON.parse(verifyFailRes.content[0].text).ok).toBe(false);
                 expect(received[0]?.phase).toBe('verifying');
                 expect(received[0]?.flowId).toBe('main');
-                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['flow:main']));
+                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['flow-card:main']));
                 expect(received[received.length - 1]?.phase).toBe('idle');
 
                 // 6. slate_lift_to_flow targets args.flowId (and flow:<flowId>) and finishes idle
@@ -991,7 +991,7 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(liftRes.isError).toBe(false);
                 expect(received[0]?.phase).toBe('wiring');
                 expect(received[0]?.flowId).toBe('lifted_combo');
-                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['combo', 'flow:lifted_combo']));
+                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['combo', 'flow-card:lifted_combo']));
                 expect(received[received.length - 1]?.phase).toBe('idle');
 
                 // 7. Async forge job lifecycle: slate_forge_submit stays forging, slate_forge_status refreshes/clears, slate_forge_cancel clears to idle
@@ -1448,7 +1448,9 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                             instances: [
                                 { id: 'threshold_val', kind: 'value', value: '5' },
                                 { id: 'flow-card:orphan', kind: 'value', value: '9' },
+                                { id: 'flow-item:review:step', kind: 'value', value: '3' },
                                 { id: 'call_report', node: 'report' },
+                                { id: 'call_prefixed', node: 'flow-item:review' },
                             ],
                             regions: [{ id: 'loop_report', kind: 'repeat', bodyFlow: 'report', maxIterations: 2 }],
                             wires: [],
@@ -1537,9 +1539,13 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(resolveFocusTarget(composeRoot.nodes, 'placeholder:ph-valid', ROOT_SCOPE)?.id).toBe('ph-valid');
             expect(resolveFocusTarget(composeRoot.nodes, 'placeholder:missing', ROOT_SCOPE)).toBeUndefined();
 
-            // flow-item: resolves flow-local item in Compose, does NOT select same-named callable in Map view
+            // flow-item: resolves flow-local item in Compose, does NOT select same-named callable in Map view,
+            // does NOT fall back to an unrelated main-flow value when out of scope, and falls through to normal
+            // lookup when the target has no second separator (e.g. valid flow name `flow-item:review`).
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:threshold_val', ROOT_SCOPE)?.id).toBe('threshold_val');
             expect(resolveFocusTarget(mapRoot.nodes, 'flow-item:main:threshold', { view: 'map', flow: null })).toBeUndefined();
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:review:step', ROOT_SCOPE)).toBeUndefined();
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:review', ROOT_SCOPE)?.id).toBe('call_prefixed');
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:%ZZ:bad', ROOT_SCOPE)).toBeUndefined();
 
             // untyped target: exact ID and unit/target fallback
@@ -1814,6 +1820,29 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 body: 'Addressed canonical placeholder note',
             })).content[0].text);
             expect(replyPhRes._pendingAnnotations[0].id).toBe('ph-old-bare');
+
+            // 3. Running/wiring flow `review` when placeholder `flow:review` exists STILL prioritizes
+            //    `flow-card:review` / `flow-item:review:step` ahead of placeholder `flow:review`.
+            const wireReviewRes = JSON.parse((await server.callTool('slate_wire_flow', {
+                flow: 'review',
+                instances: [{ id: 'step', kind: 'value', value: '1' }],
+            })).content[0].text);
+            expect(wireReviewRes._pendingAnnotations[0].id).toBe('review-step-note');
+            expect(wireReviewRes._pendingAnnotations.slice(0, 2).map((n: { id: string }) => n.id)).not.toContain('ph-flow-legacy');
+
+            // 4. Replying to one of two open notes on legacy `flow:review:step` prioritizes the
+            //    remaining `flow:review:step` note ahead of 12+ earlier unrelated notes.
+            await server.callTool('slate_place_notes', {
+                notes: [
+                    { id: 'legacy-sub-1', title: 'Legacy 1', body: 'First on flow:review:step', attachedTo: 'flow:review:step', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'legacy-sub-2', title: 'Legacy 2', body: 'Second on flow:review:step', attachedTo: 'flow:review:step', mode: 'overlay', author: 'human', status: 'open' },
+                ],
+            });
+            const replyLegacySubRes = JSON.parse((await server.callTool('slate_place_notes', {
+                replyTo: 'legacy-sub-1',
+                body: 'Addressed first legacy sub note',
+            })).content[0].text);
+            expect(replyLegacySubRes._pendingAnnotations[0].id).toBe('legacy-sub-2');
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {

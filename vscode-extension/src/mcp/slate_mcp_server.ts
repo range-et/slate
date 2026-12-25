@@ -1290,6 +1290,7 @@ export class SlateMcpServer {
                     if (placeholderIds.has(attachedTo)) {
                         return touchedPlaceholderIds.has(attachedTo) ? 2 : 0;
                     }
+                    if (touchedNodeIds.has(attachedTo)) return 2;
                     const rest = attachedTo.slice('flow:'.length);
                     if (rest && touchedFlowIds.has(rest)) return 2;
                     for (const flowId of touchedFlowIds) {
@@ -1382,7 +1383,7 @@ export class SlateMcpServer {
         }
         if (toolName === 'slate_wire_flow') {
             const flowId = (typeof args.flow === 'string' && args.flow.trim()) ? args.flow.trim() : MAIN_FLOW;
-            ids.add(`flow:${flowId}`);
+            ids.add(`flow-card:${flowId}`);
             if (Array.isArray(args.instances)) {
                 for (const inst of args.instances) {
                     if (inst && typeof inst === 'object') {
@@ -1395,14 +1396,14 @@ export class SlateMcpServer {
             const flowId = (typeof args.flow === 'string' && args.flow.trim())
                 ? args.flow.trim()
                 : (typeof result.flowId === 'string' && result.flowId.trim() ? result.flowId.trim() : MAIN_FLOW);
-            ids.add(`flow:${flowId}`);
+            ids.add(`flow-card:${flowId}`);
         }
         if (toolName === 'slate_lift_to_flow') {
             const resFlowId = typeof result.flowId === 'string' && result.flowId.trim() ? result.flowId.trim() : undefined;
             const argFlowId = typeof args.flowId === 'string' && args.flowId.trim() ? args.flowId.trim() : undefined;
             const flowId = resFlowId ?? argFlowId;
             if (flowId) {
-                ids.add(`flow:${flowId}`);
+                ids.add(`flow-card:${flowId}`);
             }
         }
         if (toolName === 'slate_verify_flow') {
@@ -1412,14 +1413,14 @@ export class SlateMcpServer {
                 : (typeof result.flowId === 'string' && result.flowId.trim() ? result.flowId.trim() : undefined);
             const flowId = argFlow ?? resFlow;
             if (flowId) {
-                ids.add(`flow:${flowId}`);
+                ids.add(`flow-card:${flowId}`);
             }
             if (Array.isArray(result.summaries)) {
                 for (const summary of result.summaries) {
                     if (summary && typeof summary === 'object') {
                         const sFlow = (summary as Record<string, unknown>).flowId;
                         if (typeof sFlow === 'string' && sFlow.trim()) {
-                            ids.add(`flow:${sFlow.trim()}`);
+                            ids.add(`flow-card:${sFlow.trim()}`);
                         }
                     }
                 }

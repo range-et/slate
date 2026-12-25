@@ -564,6 +564,13 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await page.keyboard.press('Escape');
     await expect(composer).toHaveCount(0);
 
+    // Reopen composer on selected clamp node via topbar Annotate button -> opens composer directly (no annotate mode).
+    await page.getByTestId('annotate-mode-toggle').click();
+    await expect(composer).toBeVisible();
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    await composer.getByRole('button', { name: 'Esc', exact: true }).click();
+    await expect(composer).toHaveCount(0);
+
     // Reopen composer on selected clamp node with C -> draft and tag chip must both be reset.
     await page.keyboard.press('c');
     await expect(composer).toBeVisible();
