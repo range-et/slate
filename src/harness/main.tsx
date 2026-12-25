@@ -15,6 +15,7 @@ import {
     ReactFlowInstance,
     useInternalNode,
     useNodesState,
+    useReactFlow,
     ViewportPortal,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
@@ -183,6 +184,7 @@ function NodeAnnotationOverlay({
     // The thread lives in the viewport portal, outside the card's tab order, so a keyboard-opened
     // thread takes focus itself; Escape hands focus back to the badge.
     const focusThreadOnOpen = useRef(false);
+    const { getViewport, setViewport } = useReactFlow();
 
     useEffect(() => {
         setDraft('');
@@ -206,7 +208,20 @@ function NodeAnnotationOverlay({
     useEffect(() => {
         if (!showBody || !focusThreadOnOpen.current) return;
         focusThreadOnOpen.current = false;
-        threadRef.current?.focus({ preventScroll: true });
+        const thread = threadRef.current;
+        const pane = thread?.closest('.react-flow');
+        if (!thread || !pane) return;
+        thread.focus({ preventScroll: true });
+        // The badge was on screen, so the thread can only spill past the pane's bottom or left edge
+        // (it hangs below the card at the card's width); pan just enough to bring it into view.
+        const margin = 12;
+        const t = thread.getBoundingClientRect();
+        const p = pane.getBoundingClientRect();
+        const dx = Math.min(0, t.left - (p.left + margin));
+        const dy = Math.max(0, t.bottom - (p.bottom - margin));
+        if (dx === 0 && dy === 0) return;
+        const viewport = getViewport();
+        void setViewport({ ...viewport, x: viewport.x - dx, y: viewport.y - dy });
     }, [showBody]);
 
     const submitNew = () => {
@@ -259,14 +274,15 @@ function NodeAnnotationOverlay({
                 // Threads render in React Flow's viewport portal layer, outside every `.react-flow__node`,
                 // so they stack against cards by their own tier (passive 50 < selected card 1000 < active
                 // thread 1100 < open editor 1200) without raising the owner card above its neighbours or
-                // a class frame above its own child methods.
+                // a class frame above its own child methods. `nokey` stops React Flow's node wrapper (still the
+                // React parent) from treating Enter/Space/Escape inside the thread as select/unselect the card.
                 <ViewportPortal>
                     <div
                         ref={threadRef}
                         tabIndex={-1}
                         role="group"
                         aria-label={`Annotations on ${targetId}`}
-                        className={`slate-node__overlay slate-node__overlay--${badgeVariant} ${composerOpen ? 'slate-node__overlay--composing' : isActiveThread || ownerSelected ? 'slate-node__overlay--active' : ''} nodrag nopan nowheel`}
+                        className={`slate-node__overlay slate-node__overlay--${badgeVariant} ${composerOpen ? 'slate-node__overlay--composing' : isActiveThread || ownerSelected ? 'slate-node__overlay--active' : ''} nodrag nopan nowheel nokey`}
                         data-testid={`node-annotation-overlay-${nodeId}`}
                         style={{ transform: `translate(${placement.x - 1}px, ${placement.y + placement.height + 6}px)`, width: placement.width + 2 }}
                         onMouseDown={e => { e.stopPropagation(); onActivateThread(); }}
@@ -274,10 +290,15 @@ function NodeAnnotationOverlay({
                         onDoubleClick={e => e.stopPropagation()}
                         onKeyDown={e => {
                             if (e.key !== 'Escape') return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            if (composerOpen) onCloseComposer();
-                            else badgeRef.current?.focus({ preventScroll: true });
+                            if (composerOpen) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onCloseComposer();
+                                return;
+                            }
+                            // Hand focus back to the badge, and let Escape reach the canvas so it still closes
+                            // another card's open editor or exits Annotate mode.
+                            badgeRef.current?.focus({ preventScroll: true });
                         }}
                     >
                         {annotations.map(note => {
@@ -2696,7 +2717,8 @@ function HarnessApp() {
     const openOverlayComposer = (nodeId: string) => {
         setAnnotateMode(false);
         setComposerNodeId(nodeId);
-        setOpenThreadNodeId(null);
+        // Composing opens the card's thread so it stays visible (badges mode) after Pin or Esc.
+        setOpenThreadNodeId(nodeId);
         setCollapsedNodeIds(cur => {
             if (!cur.has(nodeId)) return cur;
             const next = new Set(cur);
@@ -2705,8 +2727,10 @@ function HarnessApp() {
         });
     };
 
+    // A selection change drops another card's open thread back to its passive tier, but keeps the newly
+    // selected card's own thread open.
     useEffect(() => {
-        setOpenThreadNodeId(null);
+        setOpenThreadNodeId(cur => (cur === selected?.id ? cur : null));
     }, [selected?.id]);
 
     useEffect(() => {
@@ -2783,7 +2807,6 @@ function HarnessApp() {
             } else if (event.key === 'Escape' && (composerNodeId || annotateMode)) {
                 event.preventDefault();
                 setComposerNodeId(null);
-                setOpenThreadNodeId(null);
                 setAnnotateMode(false);
                 setCommandResult('Exited annotate mode.');
             } else if (event.key.toLowerCase() === 'c' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
@@ -3184,10 +3207,7 @@ function HarnessApp() {
         openComposer: (nodeId: string) => {
             openOverlayComposer(nodeId);
         },
-        closeComposer: () => {
-            setComposerNodeId(null);
-            setOpenThreadNodeId(null);
-        },
+        closeComposer: () => setComposerNodeId(null),
         activateThread: (nodeId: string) => setOpenThreadNodeId(nodeId),
         toggleThread: (nodeId: string) => {
             if (overlayVisibility === 'expanded') {
