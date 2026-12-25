@@ -793,6 +793,70 @@ export function mergeBoardNotes(
     return result;
 }
 
+/** Three-way merge of canvas position maps with delete-wins over concurrent edits. */
+export function applyPointDelta(
+    latestMap: Record<string, Point>,
+    baseMap: Record<string, Point>,
+    nextMap: Record<string, Point>,
+): Record<string, Point> {
+    const merged: Record<string, Point> = { ...latestMap };
+    for (const key of Object.keys(baseMap)) {
+        if (!(key in nextMap)) delete merged[key];
+    }
+    for (const [key, pt] of Object.entries(nextMap)) {
+        const prev = baseMap[key];
+        // Delete wins over concurrent edit: if key existed in base and was deleted in latest,
+        // do not resurrect it even if next moved its coordinates.
+        if (prev && !(key in latestMap)) continue;
+        if (!prev || prev.x !== pt.x || prev.y !== pt.y) {
+            merged[key] = pt;
+        }
+    }
+    return merged;
+}
+
+/** Three-way merge of per-flow position scopes with delete-wins over concurrent edits. */
+export function mergeFlowPositions(
+    latestFlows: SlateLayout['flowPositions'],
+    baseFlows: SlateLayout['flowPositions'],
+    nextFlows: SlateLayout['flowPositions'],
+): SlateLayout['flowPositions'] {
+    const mergedFlowPositions: SlateLayout['flowPositions'] = {};
+    for (const [flowKey, entries] of Object.entries(latestFlows)) {
+        mergedFlowPositions[flowKey] = { ...entries };
+    }
+    for (const flowKey of Object.keys(baseFlows)) {
+        if (!(flowKey in nextFlows)) delete mergedFlowPositions[flowKey];
+    }
+    for (const [flowKey, nextEntries] of Object.entries(nextFlows)) {
+        if (flowKey in baseFlows && !(flowKey in latestFlows)) continue;
+        const mergedEntries = applyPointDelta(
+            latestFlows[flowKey] ?? {},
+            baseFlows[flowKey] ?? {},
+            nextEntries,
+        );
+        if (Object.keys(mergedEntries).length > 0) {
+            mergedFlowPositions[flowKey] = mergedEntries;
+        } else {
+            delete mergedFlowPositions[flowKey];
+        }
+    }
+    return mergedFlowPositions;
+}
+
+/** Three-way merge of full SlateLayout records (notes + root/map/flow positions). */
+export function mergeLayouts(latest: SlateLayout, base: SlateLayout, next: SlateLayout): SlateLayout {
+    return {
+        ...latest,
+        notes: mergeBoardNotes(latest.notes, base.notes, next.notes),
+        refs: next.refs,
+        placeholders: next.placeholders,
+        positions: applyPointDelta(latest.positions, base.positions, next.positions),
+        mapPositions: applyPointDelta(latest.mapPositions, base.mapPositions, next.mapPositions),
+        flowPositions: mergeFlowPositions(latest.flowPositions, base.flowPositions, next.flowPositions),
+    };
+}
+
 export function parseLayout(text: string | undefined): SlateLayout {
     if (text === undefined || !text.trim()) return emptyLayout();
     const value: unknown = JSON.parse(text);

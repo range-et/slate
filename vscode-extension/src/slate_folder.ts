@@ -12,12 +12,15 @@ import {
 } from './language_types';
 import { hydratePairedNode } from './node_storage';
 import {
+    applyPointDelta,
     assertSafeNodeId,
     CONFIG_PATH,
     DEFAULT_NODE_LANGUAGE,
     emptyLayout,
     LAYOUT_PATH,
     mergeBoardNotes,
+    mergeFlowPositions,
+    mergeLayouts,
     nodeIdForPath,
     NODES_DIR,
     parseConfig,
@@ -40,6 +43,7 @@ import {
 } from './slate_model';
 
 export {
+    applyPointDelta,
     assertSafeNodeId,
     codeLines,
     codeText,
@@ -49,6 +53,8 @@ export {
     FORMAT_VERSION,
     LAYOUT_PATH,
     mergeBoardNotes,
+    mergeFlowPositions,
+    mergeLayouts,
     nodeIdForPath,
     NODES_DIR,
     parseConfig,

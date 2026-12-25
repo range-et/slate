@@ -4,7 +4,7 @@ import * as vscode from 'vscode';
 
 import { withFileLock } from './atomic_fs';
 import { FLOWS_DIR, flowIdForPath, MAIN_FLOW, migrateRootOccurrences, parseFlow, pathForFlowId, serializeFlow, unitSignature, type CallableSignature } from './flow';
-import type { CanvasRef, HarnessDocument, HarnessFlow, LibraryDocument, Point, SlateFlow } from './harness_protocol';
+import type { CanvasRef, HarnessDocument, HarnessFlow, LibraryDocument, SlateFlow } from './harness_protocol';
 import { getLanguageAdapter } from './language_adapter';
 import { computeContentHash, getUserCacheStorageDir, IncrementalWorkspaceCache, SLATE_CACHE_LOGIC_VERSION } from './incremental_cache';
 import { inferLanguageFromPath, tryNormalizeLanguage, type CanonicalLanguage } from './language_types';
@@ -17,69 +17,12 @@ import {
     serializePairedNode,
 } from './node_storage';
 import {
-    assertSafeNodeId, CONFIG_PATH, emptyLayout, indexNode, LAYOUT_PATH, mergeBoardNotes, NODES_DIR, nodeIdForPath, parseConfig, parseLayout, parseNode, pathForNodeId,
+    applyPointDelta, assertSafeNodeId, CONFIG_PATH, emptyLayout, indexNode, LAYOUT_PATH, mergeFlowPositions, mergeLayouts, NODES_DIR, nodeIdForPath, parseConfig, parseLayout, parseNode, pathForNodeId,
     serializeLayout, SlateConfig, SlateLayout, SlateNode,
 } from './slate_folder';
 
 function cloneLayout(layout: SlateLayout): SlateLayout {
     return JSON.parse(JSON.stringify(layout)) as SlateLayout;
-}
-
-function applyPointDelta(
-    latestMap: Record<string, Point>,
-    baseMap: Record<string, Point>,
-    nextMap: Record<string, Point>,
-): Record<string, Point> {
-    const merged: Record<string, Point> = { ...latestMap };
-    for (const key of Object.keys(baseMap)) {
-        if (!(key in nextMap)) delete merged[key];
-    }
-    for (const [key, pt] of Object.entries(nextMap)) {
-        const prev = baseMap[key];
-        if (!prev || prev.x !== pt.x || prev.y !== pt.y) {
-            merged[key] = pt;
-        }
-    }
-    return merged;
-}
-
-function mergeFlowPositions(
-    latestFlows: SlateLayout['flowPositions'],
-    baseFlows: SlateLayout['flowPositions'],
-    nextFlows: SlateLayout['flowPositions'],
-): SlateLayout['flowPositions'] {
-    const mergedFlowPositions: SlateLayout['flowPositions'] = {};
-    for (const [flowKey, entries] of Object.entries(latestFlows)) {
-        mergedFlowPositions[flowKey] = { ...entries };
-    }
-    for (const flowKey of Object.keys(baseFlows)) {
-        if (!(flowKey in nextFlows)) delete mergedFlowPositions[flowKey];
-    }
-    for (const [flowKey, nextEntries] of Object.entries(nextFlows)) {
-        const mergedEntries = applyPointDelta(
-            latestFlows[flowKey] ?? {},
-            baseFlows[flowKey] ?? {},
-            nextEntries,
-        );
-        if (Object.keys(mergedEntries).length > 0) {
-            mergedFlowPositions[flowKey] = mergedEntries;
-        } else {
-            delete mergedFlowPositions[flowKey];
-        }
-    }
-    return mergedFlowPositions;
-}
-
-function mergeLayouts(latest: SlateLayout, base: SlateLayout, next: SlateLayout): SlateLayout {
-    return {
-        ...latest,
-        notes: mergeBoardNotes(latest.notes, base.notes, next.notes),
-        refs: next.refs,
-        placeholders: next.placeholders,
-        positions: applyPointDelta(latest.positions, base.positions, next.positions),
-        mapPositions: applyPointDelta(latest.mapPositions, base.mapPositions, next.mapPositions),
-        flowPositions: mergeFlowPositions(latest.flowPositions, base.flowPositions, next.flowPositions),
-    };
 }
 
 export interface FolderIndex {

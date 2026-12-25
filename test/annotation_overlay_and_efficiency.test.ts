@@ -14,7 +14,7 @@ import {
     writeLiveBridgeRecord,
 } from '../vscode-extension/src/live_bridge';
 import { MCP_SCHEMA_TOKENS_EST, MCP_TOOLS, SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
-import { mergeBoardNotes, parseLayout, serializeLayout } from '../vscode-extension/src/slate_model';
+import { applyPointDelta, mergeBoardNotes, mergeFlowPositions, mergeLayouts, parseLayout, serializeLayout, type SlateLayout } from '../vscode-extension/src/slate_model';
 
 describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
     let tmpDir: string;
@@ -448,6 +448,113 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
 
                     // 5. Identity when neither side diverged from base.
                     expect(mergeBoardNotes(base, base, base)).toEqual(base);
+                }),
+                { seed: 20261225, numRuns: 100 },
+            );
+        });
+
+        it('satisfies algebraic 3-way merge invariants for applyPointDelta, mergeFlowPositions, and mergeLayouts (seeded fast-check)', () => {
+            const keyArb = fc.constantFrom('a', 'b', 'c', 'd');
+            const flowKeyArb = fc.constantFrom('f1', 'f2', 'f3');
+            const pointArb = fc.record({
+                x: fc.integer({ min: -500, max: 500 }),
+                y: fc.integer({ min: -500, max: 500 }),
+            });
+            const pointMapArb = fc.dictionary(keyArb, pointArb);
+            const flowPositionsArb = fc.dictionary(flowKeyArb, fc.dictionary(keyArb, pointArb, { minKeys: 1 }));
+
+            fc.assert(
+                fc.property(pointMapArb, pointMapArb, pointMapArb, (latest, base, next) => {
+                    const merged = applyPointDelta(latest, base, next);
+                    // 1. Delete-wins over concurrent edit (either side deleting a base key keeps it deleted).
+                    for (const key of Object.keys(base)) {
+                        if (!(key in latest) || !(key in next)) {
+                            expect(key in merged).toBe(false);
+                        }
+                    }
+                    // 2. Concurrent additions absent from base are always preserved (union of concurrent additions).
+                    for (const key of Object.keys(latest)) {
+                        if (!(key in base)) expect(key in merged).toBe(true);
+                    }
+                    for (const key of Object.keys(next)) {
+                        if (!(key in base)) expect(merged[key]).toEqual(next[key]);
+                    }
+                    // 3. Idempotence / identity when neither side diverged.
+                    expect(applyPointDelta(base, base, base)).toEqual(base);
+                }),
+                { seed: 20261225, numRuns: 100 },
+            );
+
+            fc.assert(
+                fc.property(flowPositionsArb, flowPositionsArb, flowPositionsArb, (latest, base, next) => {
+                    const merged = mergeFlowPositions(latest, base, next);
+                    // 1. Delete-wins for flow scopes and inner keys.
+                    for (const flowKey of Object.keys(base)) {
+                        if (!(flowKey in latest) || !(flowKey in next)) {
+                            expect(flowKey in merged).toBe(false);
+                        } else {
+                            for (const innerKey of Object.keys(base[flowKey])) {
+                                if (!(innerKey in latest[flowKey]) || !(innerKey in next[flowKey])) {
+                                    expect(merged[flowKey]?.[innerKey]).toBeUndefined();
+                                }
+                            }
+                        }
+                    }
+                    // 2. Concurrent additions of new flow scopes are preserved.
+                    for (const flowKey of Object.keys(latest)) {
+                        if (!(flowKey in base)) expect(flowKey in merged).toBe(true);
+                    }
+                    for (const flowKey of Object.keys(next)) {
+                        if (!(flowKey in base)) expect(flowKey in merged).toBe(true);
+                    }
+                    // 3. No empty flow scope entries are emitted.
+                    for (const entries of Object.values(merged)) {
+                        expect(Object.keys(entries).length).toBeGreaterThan(0);
+                    }
+                    // 4. Idempotence / identity when neither side diverged.
+                    expect(mergeFlowPositions(base, base, base)).toEqual(base);
+                }),
+                { seed: 20261225, numRuns: 100 },
+            );
+
+            const layoutArb = fc.record({
+                positions: pointMapArb,
+                mapPositions: pointMapArb,
+                flowPositions: flowPositionsArb,
+                notes: fc.uniqueArray(
+                    fc.record({
+                        id: fc.constantFrom('n1', 'n2', 'n3'),
+                        title: fc.constantFrom('T1', 'T2'),
+                        body: fc.constantFrom('B1', 'B2'),
+                        attachedTo: fc.constantFrom<string | null>('clamp', null),
+                    }),
+                    { selector: n => n.id, maxLength: 3 },
+                ),
+            }).map((r): SlateLayout => ({
+                positions: r.positions,
+                mapPositions: r.mapPositions,
+                flowPositions: r.flowPositions,
+                notes: r.notes,
+                refs: [],
+                placeholders: [],
+            }));
+
+            fc.assert(
+                fc.property(layoutArb, layoutArb, layoutArb, (latest, base, next) => {
+                    const merged = mergeLayouts(latest, base, next);
+                    const noteIds = merged.notes.map(n => n.id);
+                    expect(new Set(noteIds).size).toBe(noteIds.length);
+                    expect(mergeLayouts(base, base, base)).toEqual(base);
+                    for (const key of Object.keys(base.positions)) {
+                        if (!(key in latest.positions) || !(key in next.positions)) {
+                            expect(key in merged.positions).toBe(false);
+                        }
+                    }
+                    for (const key of Object.keys(base.mapPositions)) {
+                        if (!(key in latest.mapPositions) || !(key in next.mapPositions)) {
+                            expect(key in merged.mapPositions).toBe(false);
+                        }
+                    }
                 }),
                 { seed: 20261225, numRuns: 100 },
             );
@@ -1627,7 +1734,9 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                         flow: { name: 'sub_flow', inputs: [], outputs: [], instances: [], wires: [] },
                     },
                 ],
-                notes: [],
+                notes: [
+                    { id: 'flow-item:main:review', title: 'Literal note', body: 'Board note with flow-item ID', attachedTo: null },
+                ],
                 layout: {},
             };
             const composeRoot = buildGraph(snap, ROOT_SCOPE);
@@ -1697,11 +1806,13 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
 
             // flow-item: resolves flow-local item in Compose, never hijacks a literal value named
             // `flow-item:main:missing` on stale `flow-item:main:missing` (canonical address resolves it),
-            // does NOT select same-named callable in Map view, does NOT fall back when out of scope,
-            // and falls through to normal lookup when there is no second separator (`flow-item:review`).
+            // STILL focuses a literal board note named `flow-item:main:review`, does NOT select
+            // same-named callable in Map view, does NOT fall back when out of scope, and falls through
+            // to normal lookup when there is no second separator (`flow-item:review`).
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:threshold_val', ROOT_SCOPE)?.id).toBe('threshold_val');
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:missing', ROOT_SCOPE)).toBeUndefined();
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:flow-item%3Amain%3Amissing', ROOT_SCOPE)?.id).toBe('flow-item:main:missing');
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:review', ROOT_SCOPE)?.id).toBe('flow-item:main:review');
             expect(resolveFocusTarget(mapRoot.nodes, 'flow-item:main:threshold', { view: 'map', flow: null })).toBeUndefined();
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:review:step', ROOT_SCOPE)).toBeUndefined();
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:review', ROOT_SCOPE)?.id).toBe('call_prefixed');

@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { HarnessPanel } from '../../harness_panel';
 import type { HarnessSnapshot } from '../../harness_protocol';
 import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../../live_bridge';
 import { computeCodeHash } from '../../node_storage';
@@ -2937,6 +2938,14 @@ suite('Slate native persistence and proposal QA', () => {
             } finally {
                 restores.pop()!();
             }
+
+            // 7. HarnessPanel.reportActivity returns true while active and false after panel disposal.
+            const activePanel = HarnessPanel.current;
+            assert.ok(activePanel, 'expected active HarnessPanel');
+            assert.equal(await activePanel.reportActivity({ phase: 'forging', nodeIds: ['normalize'] }), true);
+            await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+            await eventually(async () => HarnessPanel.current === undefined, 'HarnessPanel disposed');
+            assert.equal(await activePanel.reportActivity({ phase: 'forging', nodeIds: ['normalize'] }), false);
         } finally {
             try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'pipe.json')); } catch {}
             try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'sub_body.json')); } catch {}
