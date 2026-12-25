@@ -1904,9 +1904,12 @@ button, input, textarea, select { font: inherit; }
     flex-direction: column;
     gap: 6px;
 }
-.react-flow__node:has(.slate-node__overlay):hover,
-.react-flow__node:has(.slate-node__overlay):focus-within {
+.react-flow__node:not(:has(.slate-node--folder, .slate-node--group)):hover,
+.react-flow__node:not(:has(.slate-node--folder, .slate-node--group)):focus-within {
     z-index: 25 !important;
+}
+.react-flow__node:has(.slate-node__overlay-composer) {
+    z-index: 30 !important;
 }
 .slate-node__overlay--addressed {
     border-color: var(--strata-info);

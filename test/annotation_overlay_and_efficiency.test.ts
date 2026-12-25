@@ -636,9 +636,47 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 },
             });
             expect(manyOpenSize.height - baseSize.height).toBe(220);
+
+            // When overlayVisibility is 'hidden' or 'badges', buildGraph marks overlayExpanded=false
+            // across root Compose, Map, and subflow scopes so hidden/badge-only notes never shift cards.
+            for (const mode of ['hidden', 'badges'] as const) {
+                const hiddenGraph = buildGraph(snapshot, ROOT_SCOPE, { overlayVisibility: mode });
+                const hiddenClamp = hiddenGraph.nodes.find(n => n.id === 'clamp')!;
+                expect(hiddenClamp.data.overlayExpanded).toBe(false);
+                expect(estimateNodeSize({ data: hiddenClamp.data }).height).toBe(baseSize.height);
+
+                const hiddenMap = buildGraph(snapshot, { view: 'map', flow: null }, { overlayVisibility: mode });
+                const hiddenMapClamp = hiddenMap.nodes.find(n => n.id === 'clamp')!;
+                expect(hiddenMapClamp.data.overlayExpanded).toBe(false);
+                const mapBaseHeight = estimateNodeSize({ data: { ...hiddenMapClamp.data, annotations: [] } }).height;
+                expect(estimateNodeSize({ data: hiddenMapClamp.data }).height).toBe(mapBaseHeight);
+            }
+            const subSnap: HarnessSnapshot = {
+                ...snapshot,
+                flows: [{
+                    id: 'sub',
+                    flow: {
+                        name: 'sub',
+                        inputs: [],
+                        outputs: [],
+                        instances: [
+                            { id: 'v1', kind: 'value', value: '1' },
+                            { id: 'v2', kind: 'value', value: '2' },
+                        ],
+                        wires: [],
+                    },
+                }],
+                notes: [
+                    { id: 'sub-ov', title: 'Sub', body: 'Check v1', attachedTo: 'flow-item:sub:v1', mode: 'overlay', author: 'human', status: 'resolved' },
+                ],
+            };
+            const subBase = buildGraph({ ...subSnap, notes: [] }, { view: 'compose', flow: 'sub' }, { overlayVisibility: 'hidden' });
+            const subHidden = buildGraph(subSnap, { view: 'compose', flow: 'sub' }, { overlayVisibility: 'hidden' });
+            expect(subHidden.nodes.find(n => n.id === 'v1')?.data.overlayExpanded).toBe(false);
+            expect(subHidden.nodes.find(n => n.id === 'v2')?.position).toEqual(subBase.nodes.find(n => n.id === 'v2')?.position);
         });
 
-        it('manages agent activity auto-expiry default TTL, ttlMs=0, idle cancel, and unmount dispose cleanly', () => {
+        it('manages agent activity auto-expiry default TTL, overlapping replacement, ttlMs=0, idle cancel, and unmount dispose cleanly', () => {
             vi.useFakeTimers();
             try {
                 let expired = 0;
@@ -651,22 +689,32 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 vi.advanceTimersByTime(1);
                 expect(expired).toBe(1);
 
+                // Overlapping active event cancels the first timer so crossing the first deadline
+                // does NOT expire the newer halo early; expiry happens at the second deadline.
+                expect(ctrl.apply({ phase: 'forging', nodeIds: ['clamp'], ttlMs: 5000 })?.phase).toBe('forging');
+                vi.advanceTimersByTime(3000);
+                expect(ctrl.apply({ phase: 'wiring', nodeIds: ['scale'], ttlMs: 5000 })?.phase).toBe('wiring');
+                vi.advanceTimersByTime(2500);
+                expect(expired).toBe(1);
+                vi.advanceTimersByTime(2500);
+                expect(expired).toBe(2);
+
                 // ttlMs = 0 disables auto-expiry
                 expect(ctrl.apply({ phase: 'wiring', nodeIds: ['clamp'], ttlMs: 0 })?.phase).toBe('wiring');
                 vi.advanceTimersByTime(60_000);
-                expect(expired).toBe(1);
+                expect(expired).toBe(2);
 
                 // idle cancels pending timer immediately
                 expect(ctrl.apply({ phase: 'forging', nodeIds: ['clamp'], ttlMs: 5000 })?.phase).toBe('forging');
                 expect(ctrl.apply({ phase: 'idle' })).toBeNull();
                 vi.advanceTimersByTime(10_000);
-                expect(expired).toBe(1);
+                expect(expired).toBe(2);
 
                 // dispose() (React unmount cleanup) cancels pending expiry timer so callback never fires
                 expect(ctrl.apply({ phase: 'forging', nodeIds: ['clamp'], ttlMs: 5000 })?.phase).toBe('forging');
                 ctrl.dispose();
                 vi.advanceTimersByTime(10_000);
-                expect(expired).toBe(1);
+                expect(expired).toBe(2);
             } finally {
                 vi.useRealTimers();
             }

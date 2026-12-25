@@ -34,6 +34,8 @@ export interface BuildGraphOptions {
      * - `ReadonlySet<string>`: only context edges touching one of the given node IDs
      */
     contextFilter?: 'all' | 'none' | ReadonlySet<string>;
+    /** Current overlay visibility mode (`'expanded'` reserves unmeasured vertical room for overlays). */
+    overlayVisibility?: 'expanded' | 'badges' | 'hidden';
 }
 
 export type SlateNodeData = {
@@ -86,6 +88,8 @@ export type SlateNodeData = {
     cases?: TestCase[];
     /** Guardrails report (S-602). */
     guardrails?: NodeGuardrailsReport;
+    /** Whether attached overlay annotations are currently rendered expanded (for unmeasured height estimation). */
+    overlayExpanded?: boolean;
     /** Explicit control-flow region definition (S-800). */
     region?: FlowRegion;
     /** Control-flow region badge (`BRANCH`, `FOREACH`, `REPEAT`). */
@@ -936,9 +940,10 @@ export function buildGraph(
     const nodes: Node<SlateNodeData>[] = [];
     const edges: Edge[] = [];
     const saved = savedPositionIds(snapshot, scope);
+    const overlayExpanded = (options?.overlayVisibility ?? 'expanded') === 'expanded';
     if (scope.flow) {
         buildFlow(snapshot, scope.flow, nodes, edges);
-        attachOverlayAnnotations(snapshot, nodes, scope.flow);
+        attachOverlayAnnotations(snapshot, nodes, scope.flow, overlayExpanded);
         placeUnpositioned(nodes, saved, { flow: true, edges });
         return { nodes, edges };
     }
@@ -948,6 +953,7 @@ export function buildGraph(
             { includePercolation: false, includeImpactSets: false },
         );
         buildDefinitionNodes(snapshot, nodes, true, analytics);
+        attachOverlayAnnotations(snapshot, nodes, null, overlayExpanded);
         placeUnpositioned(nodes, saved);
         const rfIdByNodeId = new Map<string, string>();
         for (const n of nodes) {
@@ -989,7 +995,6 @@ export function buildGraph(
                 } satisfies SlateEdgeData,
             });
         }
-        attachOverlayAnnotations(snapshot, nodes, null);
         return { nodes, edges };
     }
     const allHaveAnalytics = snapshot.documents.every(d => d.analytics !== undefined);
@@ -1004,7 +1009,7 @@ export function buildGraph(
         n.data.analytics = doc?.analytics ?? composeAnalytics?.nodes[n.data.path];
         n.data.classCohesion = doc?.classCohesion ?? snapshot.classCohesion?.[n.data.path];
     }
-    const totalContextEdges = addNotesAndEdges(snapshot, nodes, edges, options?.contextFilter ?? 'all');
+    const totalContextEdges = addNotesAndEdges(snapshot, nodes, edges, options?.contextFilter ?? 'all', overlayExpanded);
     placeUnpositioned(nodes, saved);
     return { nodes, edges, ...(options?.contextFilter && options.contextFilter !== 'all' ? { totalContextEdges } : {}) };
 }
@@ -1064,6 +1069,7 @@ function attachOverlayAnnotations(
     snapshot: HarnessSnapshot,
     nodes: Node<SlateNodeData>[],
     flowScope: string | null = null,
+    overlayExpanded = true,
 ): Set<string> {
     const attachedIds = new Set<string>();
     const overlays = (snapshot.notes ?? []).filter(note => note.mode === 'overlay' && Boolean(note.attachedTo));
@@ -1152,6 +1158,7 @@ function attachOverlayAnnotations(
         });
         if (matched.length > 0) {
             node.data.annotations = matched;
+            node.data.overlayExpanded = overlayExpanded;
             for (const item of matched) attachedIds.add(item.id);
         }
     }
@@ -1197,8 +1204,9 @@ function addNotesAndEdges(
     nodes: Node<SlateNodeData>[],
     edges: Edge[],
     contextFilter: 'all' | 'none' | ReadonlySet<string>,
+    overlayExpanded = true,
 ): number {
-    const pinnedOverlayIds = attachOverlayAnnotations(snapshot, nodes, null);
+    const pinnedOverlayIds = attachOverlayAnnotations(snapshot, nodes, null, overlayExpanded);
     for (const [index, note] of (snapshot.notes ?? []).entries()) {
         if (pinnedOverlayIds.has(note.id)) continue;
         if (note.mode === 'overlay' && isPinnedInSubflow(snapshot, note.attachedTo)) continue;
