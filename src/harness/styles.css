@@ -1481,7 +1481,7 @@ button, input, textarea, select { font: inherit; }
     border: 1px solid var(--strata-border);
     background: var(--strata-layer-01);
     color: var(--strata-text-secondary);
-    transition: all var(--threshold-base);
+    transition: border-color var(--threshold-fast);
 }
 
 .harness-live-toggle:hover {

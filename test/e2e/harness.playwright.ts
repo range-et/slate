@@ -822,9 +822,10 @@ test('annotation overlay & agent activity accessibility (dark/light themes, redu
     const darkResults = await new AxeBuilder({ page }).include(axeInclude).analyze();
     expect(darkResults.violations, JSON.stringify(darkResults.violations, null, 2)).toEqual([]);
 
-    // Toggle to light theme: 0 axe accessibility violations.
+    // Toggle to light theme: wait for CSS transitions to settle, then assert 0 axe violations.
     await page.getByTestId('harness-theme-toggle').click();
     await expect(page.locator('html')).toHaveAttribute('data-strata', 'light');
+    await page.evaluate(() => Promise.all(document.getAnimations().map(a => a.finished.catch(() => {}))));
     const lightResults = await new AxeBuilder({ page }).include(axeInclude).analyze();
     expect(lightResults.violations, JSON.stringify(lightResults.violations, null, 2)).toEqual([]);
 
@@ -854,6 +855,16 @@ test('annotation overlay & agent activity accessibility (dark/light themes, redu
 });
 
 test('annotation overlays post exact noteCreate, noteReply, noteStatus, and noteDelete messages to VS Code host', async ({ page }) => {
+    const hostSnapshot = {
+        ...demoSnapshot,
+        flows: [
+            ...(demoSnapshot.flows ?? []),
+            {
+                id: 'flow-item:jobs:daily',
+                flow: { name: 'flow-item:jobs:daily', inputs: [], outputs: [], instances: [], wires: [] },
+            },
+        ],
+    };
     await page.addInitScript((initialSnapshot) => {
         const messages: Array<Record<string, unknown>> = [];
         let snap = JSON.parse(JSON.stringify(initialSnapshot));
@@ -923,9 +934,10 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
                 }
             },
         });
-    }, demoSnapshot);
+    }, hostSnapshot);
 
     await page.goto('/harness.html?demo');
+    await page.evaluate(s => window.postMessage({ type: 'snapshot', snapshot: s }, '*'), hostSnapshot);
     const clampNode = page.locator('.react-flow__node[data-id="clamp"]');
     await expect(clampNode).toBeVisible();
 
@@ -971,11 +983,23 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     await expect(overlayToggle).toContainText('expanded');
     await expect(page.getByTestId('node-annotation-overlay-clamp')).toContainText('Untagged follow-up');
 
+    // 6. Pinning on a flow card literally named `flow-item:jobs:daily` posts canonical
+    // `attachedTo: "flow:flow-item:jobs:daily"` and attaches visibly back onto that flow card.
+    const trickyFlowNode = page.locator('.react-flow__node[data-id="flow:flow-item:jobs:daily"]');
+    await expect(trickyFlowNode).toBeVisible();
+    await trickyFlowNode.locator('strong').click();
+    await page.keyboard.press('c');
+    const trickyComposer = page.getByTestId('node-annotation-composer-flow:flow-item:jobs:daily');
+    await expect(trickyComposer).toBeVisible();
+    await trickyComposer.getByTestId('node-annotation-input').fill('Flow card pin check');
+    await trickyComposer.getByTestId('node-annotation-input').press('Enter');
+    await expect(page.getByTestId('node-annotation-overlay-flow:flow-item:jobs:daily')).toContainText('Flow card pin check');
+
     const messages = await page.evaluate(
         () => (window as unknown as { __slateHostMessages: Array<Record<string, unknown>> }).__slateHostMessages,
     );
     const noteCreates = messages.filter(m => m.type === 'noteCreate');
-    expect(noteCreates).toHaveLength(2);
+    expect(noteCreates).toHaveLength(3);
     expect(noteCreates[0]).toEqual({
         type: 'noteCreate',
         revision: demoSnapshot.revision,
@@ -994,6 +1018,14 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
         body: 'Untagged follow-up',
     });
     expect('tag' in noteCreates[1]).toBe(false);
+    expect(noteCreates[2]).toEqual({
+        type: 'noteCreate',
+        revision: demoSnapshot.revision + 6,
+        mode: 'overlay',
+        attachedTo: 'flow:flow-item:jobs:daily',
+        title: 'Flow card pin check',
+        body: 'Flow card pin check',
+    });
 
     expect(messages.filter(m => m.type === 'noteReply')).toEqual([{
         type: 'noteReply',

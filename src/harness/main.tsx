@@ -127,8 +127,8 @@ function annotationTargetForNode(id: string, data: SlateNodeData, flowScope: str
         return scopedId;
     }
     if (data.unit?.id) return data.unit.id;
-    if (data.target) return data.target;
     if (data.flowId) return `flow:${data.flowId}`;
+    if (data.target) return data.target;
     return flowScope ? scopedId : id;
 }
 

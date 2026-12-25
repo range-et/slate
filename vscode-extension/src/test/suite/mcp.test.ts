@@ -338,6 +338,7 @@ suite('Slate Frontier Architect MCP Suite', () => {
                         port: record.port,
                         path: '/activity',
                         method: 'POST',
+                        timeout: 5000,
                         headers: {
                             'Content-Type': 'application/json',
                             Host: `127.0.0.1:${record.port}`,
@@ -346,6 +347,9 @@ suite('Slate Frontier Architect MCP Suite', () => {
                     }, res => {
                         res.resume();
                         resolve(res.statusCode ?? 0);
+                    });
+                    req.on('timeout', () => {
+                        req.destroy(new Error('Activity request timed out'));
                     });
                     req.on('error', reject);
                     req.write(JSON.stringify(payload));
