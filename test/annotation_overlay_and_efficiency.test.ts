@@ -20,6 +20,7 @@ import {
     isOpenHumanNote,
     OVERLAY_MAX_EXTENT_Y,
     prefersReducedMotion,
+    revealOffset,
     resolveFocusTarget,
     ROOT_SCOPE,
     visibleOverlayNodeIds,
@@ -2695,6 +2696,38 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                     const active = isNodeActiveForActivity('x', valueNode.data, 'f', 'flow-item:f:x', { phase: 'stubbing', nodeIds: [target] });
                     expect(active).toBe(decodeTargetOrNull(target) === 'flow-item:f:x');
                 }),
+                { seed: 20261225, numRuns: 300 },
+            );
+        });
+
+        it('revealOffset moves a span just inside the window and keeps the start of an oversized span visible', () => {
+            // Window [10, 110] (100 long). Hand-derived expectations.
+            expect(revealOffset(20, 60, 10, 110)).toBe(0); // fits
+            expect(revealOffset(10, 110, 10, 110)).toBe(0); // exactly fills it
+            expect(revealOffset(80, 130, 10, 110)).toBe(20); // spills 20 past max
+            expect(revealOffset(-5, 30, 10, 110)).toBe(-15); // spills 15 before min
+            expect(revealOffset(50, 200, 10, 110)).toBe(40); // too long: align start, not end (which would be 90)
+            expect(revealOffset(-40, 200, 10, 110)).toBe(-50); // too long and before min: align start
+            fc.assert(
+                fc.property(
+                    fc.integer({ min: -500, max: 500 }), fc.integer({ min: 0, max: 400 }),
+                    fc.integer({ min: -500, max: 500 }), fc.integer({ min: 1, max: 400 }),
+                    (start, length, min, windowLength) => {
+                        const end = start + length;
+                        const max = min + windowLength;
+                        const shift = revealOffset(start, end, min, max);
+                        const [s, e] = [start - shift, end - shift];
+                        if (length <= windowLength) {
+                            // Lands fully inside, and moves no further than needed.
+                            expect(s).toBeGreaterThanOrEqual(min);
+                            expect(e).toBeLessThanOrEqual(max);
+                            if (start >= min && end <= max) expect(shift).toBe(0);
+                            else expect(s === min || e === max).toBe(true);
+                        } else {
+                            expect(s).toBe(min);
+                        }
+                    },
+                ),
                 { seed: 20261225, numRuns: 300 },
             );
         });

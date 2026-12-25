@@ -598,6 +598,7 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await composer.getByTestId('node-annotation-input').evaluate(el => (el as HTMLElement).blur());
     await page.keyboard.press('Escape');
     await expect(composer).toHaveCount(0);
+    await expect(page.locator('.harness-statusbar')).toContainText('Closed note editor.');
     await page.getByTestId('annotate-mode-toggle').click();
     await expect(composer).toBeVisible();
     await composer.getByTestId('node-annotation-input').press('Escape');
@@ -1702,8 +1703,10 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
     await expect(letterOverlay).toHaveCount(0);
     const letterBadge = page.getByTestId('node-annotation-badge-placeholder-letter');
-    // Pan so the letter card (and its badge) sits just above the canvas's bottom edge: its thread would open
-    // below the edge, so the keyboard open pans just enough to show it.
+    // In a short canvas, pan so the letter card (and its badge) sits just above the bottom edge. Its thread
+    // would open below the edge, so the keyboard open pans to show all of it, which pushes the card (and
+    // its badge) above the top edge; Escape later pans the badge back into view.
+    await page.setViewportSize({ width: 1280, height: 190 });
     const paneBox = (await page.locator('.react-flow').boundingBox())!;
     const cardBeforePan = (await node('placeholder-letter').boundingBox())!;
     const panBy = (paneBox.y + paneBox.height - 8) - (cardBeforePan.y + cardBeforePan.height);
@@ -1719,10 +1722,12 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await letterBadge.focus();
     await page.keyboard.press('Enter');
     await expect(letterOverlay).toBeFocused();
-    await expect.poll(async () => {
-        const thread = (await letterOverlay.boundingBox())!;
-        return thread.y + thread.height <= paneBox.y + paneBox.height;
-    }).toBe(true);
+    const insidePane = async (locator: ReturnType<typeof page.locator>) => {
+        const box = (await locator.boundingBox())!;
+        return box.y >= paneBox.y && box.y + box.height <= paneBox.y + paneBox.height;
+    };
+    await expect.poll(() => insidePane(letterOverlay)).toBe(true);
+    expect(await insidePane(letterBadge)).toBe(false);
     expect(await zOf(letterOverlay)).toBe('1100');
     await page.keyboard.press('Tab');
     await expect(letterOverlay.getByRole('button', { name: 'Reply to annotation' })).toBeFocused();
@@ -1730,7 +1735,9 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await expect(letterOverlay.getByRole('button', { name: 'Resolve annotation' })).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(letterBadge).toBeFocused();
+    await expect.poll(() => insidePane(letterBadge)).toBe(true);
     await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
+    await page.setViewportSize({ width: 1280, height: 800 });
     await page.locator('.react-flow__controls-fitview').click();
     // A mouse click on the badge toggles the thread without moving focus into it.
     await letterBadge.click();
@@ -1754,6 +1761,29 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     // Selecting another card closes it.
     await selectCard('clamp');
     await expect(letterOverlay).toHaveCount(0);
+    // Cancelling an editor on a card with no notes leaves no thread open: a note that arrives later shows as
+    // a badge. Pinning one opens the thread, so the saved note shows in it.
+    const pushNotes = (revision: number, extra: Record<string, unknown>[]) => page.evaluate(([base, rev, more]) => {
+        window.postMessage({ type: 'snapshot', snapshot: { ...base, revision: rev, notes: [...(base.notes ?? []), ...more] } }, '*');
+    }, [portalSnapshot, revision, extra] as const);
+    const noteOn = (id: string, body: string) => ({
+        id, title: body, body, attachedTo: 'scoring/normalize_score', mode: 'overlay', author: 'agent', status: 'open',
+    });
+    await openNoteEditor('scoring/normalize_score');
+    await normInput.press('Escape');
+    await expect(normOverlay).toHaveCount(0);
+    await pushNotes(100, [noteOn('agent-1', 'Agent follow-up')]);
+    await expect(page.getByTestId('node-annotation-badge-scoring/normalize_score')).toBeVisible();
+    await expect(normOverlay).toHaveCount(0);
+    await pushNotes(101, []);
+    await expect(page.getByTestId('node-annotation-badge-scoring/normalize_score')).toHaveCount(0);
+    await openNoteEditor('scoring/normalize_score');
+    await normInput.fill('Pinned by keyboard');
+    await normInput.press('Enter');
+    await expect(normOverlay).toHaveCount(0);
+    await pushNotes(102, [noteOn('human-1', 'Pinned by keyboard')]);
+    await expect(normOverlay).toContainText('Pinned by keyboard');
+    await selectCard('clamp');
     await page.keyboard.press('o');
     await page.keyboard.press('o');
     await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');

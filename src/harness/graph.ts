@@ -1561,6 +1561,16 @@ export function prefersReducedMotion(): boolean {
 }
 
 /**
+ * How far content must move along one axis so the span [start, end] sits inside [min, max]: positive
+ * when it spills past `max`, negative past `min`, 0 when it fits. A span longer than the window aligns
+ * its start, so the top (or left) of a tall thread stays visible.
+ */
+export function revealOffset(start: number, end: number, min: number, max: number): number {
+    if (start < min || end - start > max - min) return start - min;
+    return end > max ? end - max : 0;
+}
+
+/**
  * Fit the canvas viewport to all nodes, extending flow-space bounds to cover
  * any visible floating `.slate-node__overlay` popovers so short panes never clip threads.
  * Honors `prefers-reduced-motion: reduce` by zeroing JS pan/zoom transition duration.

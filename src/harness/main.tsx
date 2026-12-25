@@ -31,6 +31,7 @@ import {
     callables,
     createActivityExpiryController,
     fitCanvasWithOverlays,
+    revealOffset,
     formatOpenNotesPrompt,
     isAnnotatableNodeKind,
     isNodeActiveForActivity,
@@ -185,6 +186,20 @@ function NodeAnnotationOverlay({
     // thread takes focus itself; Escape hands focus back to the badge.
     const focusThreadOnOpen = useRef(false);
     const { getViewport, setViewport } = useReactFlow();
+    /** Focus a thread or badge without browser scrolling, then pan the canvas just enough to show it. */
+    const focusAndReveal = (el: HTMLElement | null) => {
+        const pane = el?.closest('.react-flow');
+        if (!el || !pane) return;
+        el.focus({ preventScroll: true });
+        const margin = 12;
+        const r = el.getBoundingClientRect();
+        const p = pane.getBoundingClientRect();
+        const dx = revealOffset(r.left, r.right, p.left + margin, p.right - margin);
+        const dy = revealOffset(r.top, r.bottom, p.top + margin, p.bottom - margin);
+        if (dx === 0 && dy === 0) return;
+        const viewport = getViewport();
+        void setViewport({ ...viewport, x: viewport.x - dx, y: viewport.y - dy });
+    };
 
     useEffect(() => {
         setDraft('');
@@ -208,20 +223,7 @@ function NodeAnnotationOverlay({
     useEffect(() => {
         if (!showBody || !focusThreadOnOpen.current) return;
         focusThreadOnOpen.current = false;
-        const thread = threadRef.current;
-        const pane = thread?.closest('.react-flow');
-        if (!thread || !pane) return;
-        thread.focus({ preventScroll: true });
-        // The badge was on screen, so the thread can only spill past the pane's bottom or left edge
-        // (it hangs below the card at the card's width); pan just enough to bring it into view.
-        const margin = 12;
-        const t = thread.getBoundingClientRect();
-        const p = pane.getBoundingClientRect();
-        const dx = Math.min(0, t.left - (p.left + margin));
-        const dy = Math.max(0, t.bottom - (p.bottom - margin));
-        if (dx === 0 && dy === 0) return;
-        const viewport = getViewport();
-        void setViewport({ ...viewport, x: viewport.x - dx, y: viewport.y - dy });
+        focusAndReveal(threadRef.current);
     }, [showBody]);
 
     const submitNew = () => {
@@ -230,6 +232,8 @@ function NodeAnnotationOverlay({
         onCreate(text, tag);
         setDraft('');
         setTag(undefined);
+        // Open the thread so the pinned note shows in it (not only as a badge) once the host saves it.
+        onActivateThread();
         onCloseComposer();
     };
 
@@ -298,7 +302,7 @@ function NodeAnnotationOverlay({
                             }
                             // Hand focus back to the badge, and let Escape reach the canvas so it still closes
                             // another card's open editor or exits Annotate mode.
-                            badgeRef.current?.focus({ preventScroll: true });
+                            focusAndReveal(badgeRef.current);
                         }}
                     >
                         {annotations.map(note => {
@@ -2717,8 +2721,11 @@ function HarnessApp() {
     const openOverlayComposer = (nodeId: string) => {
         setAnnotateMode(false);
         setComposerNodeId(nodeId);
-        // Composing opens the card's thread so it stays visible (badges mode) after Pin or Esc.
-        setOpenThreadNodeId(nodeId);
+        // Composing on a card that already has notes opens its thread, so it stays visible (badges mode)
+        // after Pin or Esc. A card without notes has no thread to keep; Pin opens one itself.
+        if (graph.nodes.some(node => node.id === nodeId && (node.data.annotations?.length ?? 0) > 0)) {
+            setOpenThreadNodeId(nodeId);
+        }
         setCollapsedNodeIds(cur => {
             if (!cur.has(nodeId)) return cur;
             const next = new Set(cur);
@@ -2808,7 +2815,7 @@ function HarnessApp() {
                 event.preventDefault();
                 setComposerNodeId(null);
                 setAnnotateMode(false);
-                setCommandResult('Exited annotate mode.');
+                setCommandResult(annotateMode ? 'Exited annotate mode.' : 'Closed note editor.');
             } else if (event.key.toLowerCase() === 'c' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
                 event.preventDefault();
                 if (selected && isAnnotatableNodeKind(selected.data.kind)) {
