@@ -2841,6 +2841,24 @@ export class HarnessPanel implements vscode.Disposable {
         if (!id) return false;
         if (this.validUnitId(id)) return true;
         const flows = this.snapshot?.flows ?? [];
+        if (id.startsWith('flow-item:')) {
+            const rest = id.slice('flow-item:'.length);
+            const sep = rest.indexOf(':');
+            if (sep > 0 && sep < rest.length - 1) {
+                try {
+                    const flowId = decodeURIComponent(rest.slice(0, sep));
+                    const itemId = decodeURIComponent(rest.slice(sep + 1));
+                    const entry = flows.find(f => f.id === flowId);
+                    if (entry?.flow) {
+                        if (entry.flow.instances.some(inst => inst.id === itemId)) return true;
+                        if (entry.flow.regions?.some(region => region.id === itemId)) return true;
+                    }
+                } catch {
+                    return false;
+                }
+            }
+            return false;
+        }
         if (id.startsWith('flow:')) {
             const rest = id.slice('flow:'.length);
             if (flows.some(f => f.id === rest)) return true;

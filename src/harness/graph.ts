@@ -1042,6 +1042,24 @@ function uniqueSubflowLocalIdOwner(snapshot: HarnessSnapshot, localId: string): 
     return ownerFlow;
 }
 
+function formatFlowItemTarget(flowId: string, itemId: string): string {
+    return `flow-item:${encodeURIComponent(flowId)}:${encodeURIComponent(itemId)}`;
+}
+
+function parseFlowItemTarget(attachedTo: string): { flowId: string; itemId: string } | null {
+    if (!attachedTo.startsWith('flow-item:')) return null;
+    const rest = attachedTo.slice('flow-item:'.length);
+    const sep = rest.indexOf(':');
+    if (sep <= 0 || sep === rest.length - 1) return null;
+    try {
+        const flowId = decodeURIComponent(rest.slice(0, sep));
+        const itemId = decodeURIComponent(rest.slice(sep + 1));
+        return flowId && itemId ? { flowId, itemId } : null;
+    } catch {
+        return null;
+    }
+}
+
 function attachOverlayAnnotations(
     snapshot: HarnessSnapshot,
     nodes: Node<SlateNodeData>[],
@@ -1050,10 +1068,14 @@ function attachOverlayAnnotations(
     const attachedIds = new Set<string>();
     const overlays = (snapshot.notes ?? []).filter(note => note.mode === 'overlay' && Boolean(note.attachedTo));
     if (overlays.length === 0) return attachedIds;
+    const exactFlowIds = new Set((snapshot.flows ?? []).map(entry => entry.id));
     const rootOwned = flowScope ? rootOwnedIds(snapshot) : null;
     for (const node of nodes) {
         if (node.data.kind === 'note' || node.data.kind === 'folder' || node.data.kind === 'group') continue;
-        const scopedId = flowScope ? `flow:${flowScope}:${node.id}` : node.id;
+        const effectiveFlow = flowScope ?? MAIN_FLOW;
+        const canonicalFlowItemId = formatFlowItemTarget(effectiveFlow, node.id);
+        const legacyFlowItemId = `flow:${effectiveFlow}:${node.id}`;
+        const legacyCollidesWithFlowCard = exactFlowIds.has(`${effectiveFlow}:${node.id}`);
         const matchKeys = new Set<string>();
         const canMatchUnscopedSubflowId = Boolean(
             flowScope
@@ -1062,16 +1084,18 @@ function attachOverlayAnnotations(
             && uniqueSubflowLocalIdOwner(snapshot, node.id) === flowScope,
         );
         if (node.data.kind === 'region' || node.data.kind === 'value' || node.data.kind === 'viewer') {
-            matchKeys.add(scopedId);
+            matchKeys.add(canonicalFlowItemId);
+            if (!legacyCollidesWithFlowCard) matchKeys.add(legacyFlowItemId);
             if (!flowScope) {
-                matchKeys.add(`flow:${MAIN_FLOW}:${node.id}`);
+                matchKeys.add(node.id);
             } else if (canMatchUnscopedSubflowId) {
                 matchKeys.add(node.id);
             }
         } else if (node.data.kind === 'ref' || node.data.kind === 'instance') {
-            matchKeys.add(scopedId);
+            matchKeys.add(canonicalFlowItemId);
+            if (!legacyCollidesWithFlowCard) matchKeys.add(legacyFlowItemId);
             if (!flowScope) {
-                matchKeys.add(`flow:${MAIN_FLOW}:${node.id}`);
+                matchKeys.add(node.id);
             } else if (canMatchUnscopedSubflowId) {
                 matchKeys.add(node.id);
             }
@@ -1107,6 +1131,14 @@ function attachOverlayAnnotations(
 
 function isPinnedInSubflow(snapshot: HarnessSnapshot, attachedTo: string | null | undefined): boolean {
     if (!attachedTo) return false;
+    const parsedItem = parseFlowItemTarget(attachedTo);
+    if (parsedItem) {
+        if (parsedItem.flowId === MAIN_FLOW) return false;
+        const entry = (snapshot.flows ?? []).find(f => f.id === parsedItem.flowId);
+        if (!entry?.flow) return false;
+        return entry.flow.instances.some(inst => inst.id === parsedItem.itemId)
+            || (entry.flow.regions?.some(region => region.id === parsedItem.itemId) ?? false);
+    }
     if (attachedTo.startsWith('flow:')) {
         const rest = attachedTo.slice('flow:'.length);
         // If `rest` itself is an exact flow ID (e.g. flow card `jobs:daily`), it targets that

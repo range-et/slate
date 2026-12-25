@@ -1142,12 +1142,18 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 ],
                 notes: [
                     { id: 'card-pin', title: 'Flow card pin', body: 'Pin on jobs:daily card', attachedTo: 'flow:jobs:daily', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'item-pin', title: 'Item pin', body: 'Pin on daily inside jobs', attachedTo: 'flow-item:jobs:daily', mode: 'overlay', author: 'human', status: 'open' },
                 ],
                 layout: {},
             };
             const flowCardRoot = buildGraph(flowCardSnap);
+            // Flow card `jobs:daily` shows ONLY `card-pin`, never `item-pin` from item `daily` inside `jobs`.
             expect(flowCardRoot.nodes.find(n => n.id === 'flow:jobs:daily')?.data.annotations?.map(a => a.id)).toEqual(['card-pin']);
             expect(flowCardRoot.nodes.some(n => n.id === 'card-pin')).toBe(false);
+            expect(flowCardRoot.nodes.some(n => n.id === 'item-pin')).toBe(false);
+            // Inside flow `jobs`, item `daily` shows ONLY `item-pin`, never `card-pin` from flow card `jobs:daily`.
+            const jobsSub = buildGraph(flowCardSnap, { view: 'compose', flow: 'jobs' });
+            expect(jobsSub.nodes.find(n => n.id === 'daily')?.data.annotations?.map(a => a.id)).toEqual(['item-pin']);
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {

@@ -656,32 +656,76 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await page.keyboard.press('Tab');
     await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
 
-    // 3. Cycle overlay visibility with O hotkey: expanded -> badges -> hidden -> expanded.
-    await page.keyboard.press('o');
-    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
+    // 3. Cycle overlay visibility via both O hotkey AND direct topbar Overlays button clicks.
+    const overlayToggle = page.getByTestId('overlay-visibility-toggle');
+    await overlayToggle.click();
+    await expect(overlayToggle).toContainText('badges');
     await expect(overlay).toHaveCount(0);
     await expect(page.getByTestId('node-annotation-badge-clamp')).toBeVisible();
 
-    await page.keyboard.press('o');
-    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('hidden');
+    await overlayToggle.click();
+    await expect(overlayToggle).toContainText('hidden');
     await expect(page.getByTestId('node-annotation-badge-clamp')).toHaveCount(0);
 
-    // Pinning a new note while Overlays: hidden auto-switches to Overlays: expanded so the new note is visible.
-    await page.keyboard.press('c');
+    await overlayToggle.click();
+    await expect(overlayToggle).toContainText('expanded');
+    await expect(overlay).toBeVisible();
+
+    await page.keyboard.press('o');
+    await expect(overlayToggle).toContainText('badges');
+    await page.keyboard.press('o');
+    await expect(overlayToggle).toContainText('hidden');
+    await expect(page.getByTestId('node-annotation-badge-clamp')).toHaveCount(0);
+
+    // Pinning a new note via "+ Note" button while Overlays: hidden auto-switches to expanded.
+    await clampNode.click();
+    await page.getByTestId('node-annotate-btn-clamp').click();
     await expect(composer).toBeVisible();
     await composer.getByTestId('node-annotation-input').fill('Pinned from hidden mode');
-    await composer.getByTestId('node-annotation-input').press('Enter');
-    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');
+    await composer.getByTestId('node-annotation-submit').click();
+    await expect(overlayToggle).toContainText('expanded');
     await expect(overlay).toBeVisible();
     await expect(overlay).toContainText('Pinned from hidden mode');
+    await expect(page.getByTestId('node-annotation-badge-clamp')).toContainText('2');
+
+    // Delete the second note via the per-node × button and verify badge count decrements.
+    const deleteBtns = overlay.getByRole('button', { name: 'Delete annotation' });
+    await expect(deleteBtns).toHaveCount(2);
+    await deleteBtns.nth(1).click();
+    await expect(overlay).not.toContainText('Pinned from hidden mode');
+    await expect(page.getByTestId('node-annotation-badge-clamp')).toContainText('1');
+
+    // Right-click context menu "Pin overlay note (C)" opens composer on both definition and ref nodes.
+    await clampNode.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Pin overlay note (C)' }).click();
+    await expect(composer).toBeVisible();
+    await composer.getByRole('button', { name: 'Esc', exact: true }).click();
+    await expect(composer).toHaveCount(0);
+
+    await refClampNode.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Pin overlay note (C)' }).click();
+    const refComposer = page.getByTestId('node-annotation-composer-ref-clamp');
+    await expect(refComposer).toBeVisible();
+    await refComposer.getByRole('button', { name: 'Esc', exact: true }).click();
+    await expect(refComposer).toHaveCount(0);
+
+    // Command palette action "Pin overlay note on clamp (C)" opens composer on clamp.
+    await clampNode.click();
+    await page.keyboard.press('/');
+    const paletteInput = page.getByLabel('Command palette input');
+    await paletteInput.fill('Pin overlay note on clamp');
+    await page.getByRole('listbox', { name: 'Commands' }).getByRole('option', { name: /^Pin overlay note on clamp/ }).click();
+    await expect(composer).toBeVisible();
+    await composer.getByRole('button', { name: 'Esc', exact: true }).click();
+    await expect(composer).toHaveCount(0);
 
     // Cycle full loop back to expanded via O to confirm clean state reset.
     await page.keyboard.press('o');
-    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
+    await expect(overlayToggle).toContainText('badges');
     await page.keyboard.press('o');
-    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('hidden');
+    await expect(overlayToggle).toContainText('hidden');
     await page.keyboard.press('o');
-    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');
+    await expect(overlayToggle).toContainText('expanded');
     await expect(overlay).toBeVisible();
 
     // 4. Live agent activity halo appears on active node & topbar with unique data-testids, then clears on idle.

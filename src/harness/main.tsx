@@ -114,8 +114,12 @@ function isAnnotatableNodeKind(kind: SlateNodeData['kind']): boolean {
     return kind !== 'note' && kind !== 'folder' && kind !== 'group';
 }
 
+function formatFlowItemTarget(flowId: string, itemId: string): string {
+    return `flow-item:${encodeURIComponent(flowId)}:${encodeURIComponent(itemId)}`;
+}
+
 function annotationTargetForNode(id: string, data: SlateNodeData, flowScope: string | null): string {
-    const scopedId = flowScope ? `flow:${flowScope}:${id}` : id;
+    const scopedId = flowScope ? formatFlowItemTarget(flowScope, id) : id;
     if (data.kind === 'region' || data.kind === 'value' || data.kind === 'viewer') {
         return scopedId;
     }
@@ -580,13 +584,15 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
     const kindLabel = data.kind === 'ref' ? 'reference' : data.kind === 'instance' ? (data.flowId ? 'flow' : 'node') : data.kind === 'region' ? (data.regionBadge ?? data.region?.kind.toUpperCase() ?? 'REGION') : data.kind.replace('_', ' ');
     const annotatable = isAnnotatableNodeKind(data.kind);
     const targetId = annotationTargetForNode(id, data, flowScope);
-    const scopedId = flowScope ? `flow:${flowScope}:${id}` : `flow:main:${id}`;
+    const effectiveFlow = flowScope ?? 'main';
+    const canonicalScopedId = formatFlowItemTarget(effectiveFlow, id);
+    const legacyScopedId = `flow:${effectiveFlow}:${id}`;
     const activity = overlayCtx?.activeActivity;
     const isAgentActive = Boolean(
         activity
         && activity.phase !== 'idle'
         && (
-            (activity.nodeIds?.some(nid => nid === id || nid === scopedId || nid === targetId || nid === data.unit?.id || nid === data.target))
+            (activity.nodeIds?.some(nid => nid === id || nid === canonicalScopedId || nid === legacyScopedId || nid === targetId || nid === data.unit?.id || nid === data.target))
             || (activity.flowId && (data.flowId === activity.flowId || id === `flow:${activity.flowId}`))
         ),
     );

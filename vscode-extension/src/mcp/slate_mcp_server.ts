@@ -1228,6 +1228,20 @@ export class SlateMcpServer {
             const matchesTouched = (attachedTo: string | null | undefined): boolean => {
                 if (!attachedTo) return false;
                 if (touchedNodeIds.has(attachedTo)) return true;
+                if (attachedTo.startsWith('flow-item:')) {
+                    const rest = attachedTo.slice('flow-item:'.length);
+                    const sep = rest.indexOf(':');
+                    if (sep > 0 && sep < rest.length - 1) {
+                        try {
+                            const flowId = decodeURIComponent(rest.slice(0, sep));
+                            if (flowId && (touchedNodeIds.has(flowId) || touchedNodeIds.has(`flow:${flowId}`))) {
+                                return true;
+                            }
+                        } catch {
+                            return false;
+                        }
+                    }
+                }
                 if (attachedTo.startsWith('flow:')) {
                     const rest = attachedTo.slice('flow:'.length);
                     if (rest && touchedNodeIds.has(rest)) return true;
