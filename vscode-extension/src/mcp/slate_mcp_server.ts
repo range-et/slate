@@ -107,6 +107,7 @@ export interface SlateMcpServerOptions {
     allowedWorkspaces?: readonly string[];
     versionManifestUrl?: string;
     bridgeDir?: string;
+    activityHeartbeatMs?: number;
 }
 
 export interface SlateMcpBridge {
@@ -1333,7 +1334,6 @@ export class SlateMcpServer {
         }
         if (toolName === 'slate_wire_flow') {
             const flowId = (typeof args.flow === 'string' && args.flow.trim()) ? args.flow.trim() : MAIN_FLOW;
-            ids.add(flowId);
             ids.add(`flow:${flowId}`);
             if (Array.isArray(args.instances)) {
                 for (const inst of args.instances) {
@@ -1347,7 +1347,6 @@ export class SlateMcpServer {
             const flowId = (typeof args.flow === 'string' && args.flow.trim())
                 ? args.flow.trim()
                 : (typeof result.flowId === 'string' && result.flowId.trim() ? result.flowId.trim() : MAIN_FLOW);
-            ids.add(flowId);
             ids.add(`flow:${flowId}`);
         }
         if (toolName === 'slate_lift_to_flow') {
@@ -1355,7 +1354,6 @@ export class SlateMcpServer {
             const argFlowId = typeof args.flowId === 'string' && args.flowId.trim() ? args.flowId.trim() : undefined;
             const flowId = resFlowId ?? argFlowId;
             if (flowId) {
-                ids.add(flowId);
                 ids.add(`flow:${flowId}`);
             }
         }
@@ -1366,7 +1364,6 @@ export class SlateMcpServer {
                 : (typeof result.flowId === 'string' && result.flowId.trim() ? result.flowId.trim() : undefined);
             const flowId = argFlow ?? resFlow;
             if (flowId) {
-                ids.add(flowId);
                 ids.add(`flow:${flowId}`);
             }
             if (Array.isArray(result.summaries)) {
@@ -1374,7 +1371,6 @@ export class SlateMcpServer {
                     if (summary && typeof summary === 'object') {
                         const sFlow = (summary as Record<string, unknown>).flowId;
                         if (typeof sFlow === 'string' && sFlow.trim()) {
-                            ids.add(sFlow.trim());
                             ids.add(`flow:${sFlow.trim()}`);
                         }
                     }
@@ -4549,6 +4545,61 @@ export class SlateMcpServer {
         };
     }
 
+    private isTerminalForgeStatus(res: Record<string, unknown>): boolean {
+        const s = typeof res.status === 'string' ? res.status.toLowerCase() : '';
+        return res.done === true
+            || res.active === false
+            || s === 'completed'
+            || s === 'partial'
+            || s === 'failed'
+            || s === 'cancelled'
+            || s === 'done';
+    }
+
+    private emitIdleOrActiveJob(): void {
+        if (this.forgeJobsInstance && this.activeForgeJobs.size > 0) {
+            for (const trackedId of [...this.activeForgeJobs.keys()]) {
+                try {
+                    const live = this.forgeJobsInstance.status(trackedId) as unknown as Record<string, unknown>;
+                    if (this.isTerminalForgeStatus(live)) {
+                        this.activeForgeJobs.delete(trackedId);
+                    }
+                } catch {
+                    this.activeForgeJobs.delete(trackedId);
+                }
+            }
+        }
+        if (this.activeForgeJobs.size > 0) {
+            // Round-robin interleave nodeIds across active jobs (newest first) up to the
+            // 64-node bridge cap so a large earlier job never starves later jobs' halos.
+            const entries = [...this.activeForgeJobs.values()].reverse();
+            const combinedNodes: string[] = [];
+            const seenNodes = new Set<string>();
+            const maxLen = entries.reduce((m, e) => Math.max(m, e.nodeIds.length), 0);
+            for (let i = 0; i < maxLen && combinedNodes.length < 64; i++) {
+                for (const info of entries) {
+                    if (i < info.nodeIds.length) {
+                        const nid = info.nodeIds[i];
+                        if (!seenNodes.has(nid)) {
+                            seenNodes.add(nid);
+                            combinedNodes.push(nid);
+                            if (combinedNodes.length >= 64) break;
+                        }
+                    }
+                }
+            }
+            const labels = entries.map(e => e.label);
+            void this.emitActivity({
+                phase: 'forging',
+                nodeIds: combinedNodes,
+                label: labels.length === 1 ? labels[0] : `${labels.length} forge jobs running`,
+                ttlMs: 30000,
+            });
+        } else {
+            void this.emitActivity({ phase: 'idle' });
+        }
+    }
+
     /** Call a tool directly by name and arguments */
     async callTool(name: string, rawArgs: Record<string, unknown>): Promise<McpToolCallResult> {
         let reqBytes = 0;
@@ -4579,9 +4630,10 @@ export class SlateMcpServer {
             if (startActivity) {
                 void this.emitActivity(startActivity);
                 const heartbeatPayload: AgentActivityEvent = { ...startActivity, ttlMs: 20000 };
+                const heartbeatMs = this.options?.activityHeartbeatMs ?? 10_000;
                 heartbeatTimer = setInterval(() => {
                     void this.emitActivity(heartbeatPayload);
-                }, 10_000);
+                }, heartbeatMs);
                 heartbeatTimer.unref?.();
             }
             let result: Record<string, unknown>;
@@ -4696,61 +4748,6 @@ export class SlateMcpServer {
                 clearInterval(heartbeatTimer);
                 heartbeatTimer = undefined;
             }
-            const isTerminalForgeStatus = (res: Record<string, unknown>): boolean => {
-                const s = typeof res.status === 'string' ? res.status.toLowerCase() : '';
-                return res.done === true
-                    || res.active === false
-                    || s === 'completed'
-                    || s === 'partial'
-                    || s === 'failed'
-                    || s === 'cancelled'
-                    || s === 'done';
-            };
-            const pruneCompletedForgeJobs = () => {
-                if (!this.forgeJobsInstance || this.activeForgeJobs.size === 0) return;
-                for (const trackedId of [...this.activeForgeJobs.keys()]) {
-                    try {
-                        const live = this.forgeJobsInstance.status(trackedId) as unknown as Record<string, unknown>;
-                        if (isTerminalForgeStatus(live)) {
-                            this.activeForgeJobs.delete(trackedId);
-                        }
-                    } catch {
-                        this.activeForgeJobs.delete(trackedId);
-                    }
-                }
-            };
-            const emitIdleOrActiveJob = () => {
-                pruneCompletedForgeJobs();
-                if (this.activeForgeJobs.size > 0) {
-                    // Round-robin interleave nodeIds across active jobs (newest first) up to the
-                    // 64-node bridge cap so a large earlier job never starves later jobs' halos.
-                    const entries = [...this.activeForgeJobs.values()].reverse();
-                    const combinedNodes: string[] = [];
-                    const seenNodes = new Set<string>();
-                    const maxLen = entries.reduce((m, e) => Math.max(m, e.nodeIds.length), 0);
-                    for (let i = 0; i < maxLen && combinedNodes.length < 64; i++) {
-                        for (const info of entries) {
-                            if (i < info.nodeIds.length) {
-                                const nid = info.nodeIds[i];
-                                if (!seenNodes.has(nid)) {
-                                    seenNodes.add(nid);
-                                    combinedNodes.push(nid);
-                                    if (combinedNodes.length >= 64) break;
-                                }
-                            }
-                        }
-                    }
-                    const labels = entries.map(e => e.label);
-                    void this.emitActivity({
-                        phase: 'forging',
-                        nodeIds: combinedNodes,
-                        label: labels.length === 1 ? labels[0] : `${labels.length} forge jobs running`,
-                        ttlMs: 30000,
-                    });
-                } else {
-                    void this.emitActivity({ phase: 'idle' });
-                }
-            };
             const touchedIds = this.extractTouchedNodeIds(name, args, result);
             if (name === 'slate_forge_submit') {
                 if (result.ok === true) {
@@ -4760,20 +4757,20 @@ export class SlateMcpServer {
                         nodeIds: [...touchedIds],
                         label: `Job ${jobId} running`,
                     });
-                    emitIdleOrActiveJob();
+                    this.emitIdleOrActiveJob();
                 } else {
-                    emitIdleOrActiveJob();
+                    this.emitIdleOrActiveJob();
                 }
             } else if (name === 'slate_forge_status' || name === 'slate_forge_results') {
                 const status = typeof result.status === 'string' ? result.status.toLowerCase() : '';
                 const jobId = typeof result.jobId === 'string' && result.jobId.trim()
                     ? result.jobId.trim()
                     : (typeof args.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : undefined);
-                const isTerminal = isTerminalForgeStatus(result);
+                const isTerminal = this.isTerminalForgeStatus(result);
                 const isActive = !isTerminal && (status === 'running' || status === 'queued' || status === 'forging');
                 if (isTerminal) {
                     if (jobId) this.activeForgeJobs.delete(jobId);
-                    emitIdleOrActiveJob();
+                    this.emitIdleOrActiveJob();
                 } else if (isActive) {
                     if (jobId) {
                         const prevJob = this.activeForgeJobs.get(jobId);
@@ -4784,16 +4781,16 @@ export class SlateMcpServer {
                             label: `Job ${jobId} ${status}`,
                         });
                     }
-                    emitIdleOrActiveJob();
+                    this.emitIdleOrActiveJob();
                 }
             } else if (name === 'slate_forge_cancel') {
                 const jobId = typeof result.jobId === 'string' && result.jobId.trim()
                     ? result.jobId.trim()
                     : (typeof args.jobId === 'string' && args.jobId.trim() ? args.jobId.trim() : undefined);
                 if (jobId) this.activeForgeJobs.delete(jobId);
-                emitIdleOrActiveJob();
+                this.emitIdleOrActiveJob();
             } else if (startActivity) {
-                emitIdleOrActiveJob();
+                this.emitIdleOrActiveJob();
             }
             if (name !== 'slate_check_updates') {
                 const pending = await this.collectPendingHumanAnnotations(touchedIds);
@@ -4813,46 +4810,7 @@ export class SlateMcpServer {
             };
         } catch (error) {
             if (startActivity) {
-                if (this.forgeJobsInstance && this.activeForgeJobs.size > 0) {
-                    for (const trackedId of [...this.activeForgeJobs.keys()]) {
-                        try {
-                            const live = this.forgeJobsInstance.status(trackedId) as unknown as Record<string, unknown>;
-                            const s = typeof live.status === 'string' ? live.status.toLowerCase() : '';
-                            if (live.done === true || live.active === false || ['completed', 'partial', 'failed', 'cancelled', 'done'].includes(s)) {
-                                this.activeForgeJobs.delete(trackedId);
-                            }
-                        } catch {
-                            this.activeForgeJobs.delete(trackedId);
-                        }
-                    }
-                }
-                if (this.activeForgeJobs.size > 0) {
-                    const entries = [...this.activeForgeJobs.values()].reverse();
-                    const combinedNodes: string[] = [];
-                    const seenNodes = new Set<string>();
-                    const maxLen = entries.reduce((m, e) => Math.max(m, e.nodeIds.length), 0);
-                    for (let i = 0; i < maxLen && combinedNodes.length < 64; i++) {
-                        for (const info of entries) {
-                            if (i < info.nodeIds.length) {
-                                const nid = info.nodeIds[i];
-                                if (!seenNodes.has(nid)) {
-                                    seenNodes.add(nid);
-                                    combinedNodes.push(nid);
-                                    if (combinedNodes.length >= 64) break;
-                                }
-                            }
-                        }
-                    }
-                    const labels = entries.map(e => e.label);
-                    void this.emitActivity({
-                        phase: 'forging',
-                        nodeIds: combinedNodes,
-                        label: labels.length === 1 ? labels[0] : `${labels.length} forge jobs running`,
-                        ttlMs: 30000,
-                    });
-                } else {
-                    void this.emitActivity({ phase: 'idle' });
-                }
+                this.emitIdleOrActiveJob();
             }
             const errMsg = error instanceof Error ? error.message : String(error);
             this.recordMcpUsage(name, reqBytes, Buffer.byteLength(errMsg, 'utf8'));

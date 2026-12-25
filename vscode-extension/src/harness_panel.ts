@@ -2853,6 +2853,10 @@ export class HarnessPanel implements vscode.Disposable {
                         if (entry.flow.instances.some(inst => inst.id === itemId)) return true;
                         if (entry.flow.regions?.some(region => region.id === itemId)) return true;
                     }
+                    if (flowId === MAIN_FLOW) {
+                        if (this.folder.layout.refs.some(ref => ref.id === itemId)) return true;
+                        if (this.snapshot?.refs?.some(ref => ref.id === itemId)) return true;
+                    }
                 } catch {
                     // Malformed percent-encoding; fall through in case a literal main-flow ID matches.
                 }

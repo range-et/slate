@@ -792,8 +792,8 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(received.some(e =>
                     e.phase === 'wiring'
                     && e.flowId === 'pipe'
-                    && e.nodeIds?.includes('pipe')
                     && e.nodeIds?.includes('flow:pipe')
+                    && !e.nodeIds?.includes('pipe')
                     && e.nodeIds?.includes('clamp')
                 )).toBe(true);
 
@@ -851,7 +851,7 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(runMainRes.isError).toBe(false);
                 expect(received[0]?.phase).toBe('verifying');
                 expect(received[0]?.flowId).toBe('main');
-                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['main', 'flow:main']));
+                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['flow:main']));
                 expect(received[received.length - 1]?.phase).toBe('idle');
 
                 received.length = 0;
@@ -860,7 +860,7 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(JSON.parse(verifyFailRes.content[0].text).ok).toBe(false);
                 expect(received[0]?.phase).toBe('verifying');
                 expect(received[0]?.flowId).toBe('main');
-                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['main', 'flow:main']));
+                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['flow:main']));
                 expect(received[received.length - 1]?.phase).toBe('idle');
 
                 // 6. slate_lift_to_flow targets args.flowId (and flow:<flowId>) and finishes idle
@@ -889,7 +889,7 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(liftRes.isError).toBe(false);
                 expect(received[0]?.phase).toBe('wiring');
                 expect(received[0]?.flowId).toBe('lifted_combo');
-                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['combo', 'lifted_combo', 'flow:lifted_combo']));
+                expect(received[0]?.nodeIds).toEqual(expect.arrayContaining(['combo', 'flow:lifted_combo']));
                 expect(received[received.length - 1]?.phase).toBe('idle');
 
                 // 7. Async forge job lifecycle: slate_forge_submit stays forging, slate_forge_status refreshes/clears, slate_forge_cancel clears to idle
@@ -1187,11 +1187,12 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                     { id: 'lower-hex', title: 'Lower hex', body: 'Encoded with %3a', attachedTo: 'flow-item:jobs%3adaily:threshold', mode: 'overlay', author: 'human', status: 'open' },
                     { id: 'bad-hex', title: 'Bad hex', body: 'Malformed percent', attachedTo: 'flow-item:%ZZ:threshold', mode: 'overlay', author: 'human', status: 'open' },
                     { id: 'root-tricky', title: 'Root tricky', body: 'Main item named flow-item', attachedTo: 'flow-item:main:flow-item%3Ajobs%3Adaily', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'root-tricky-bare', title: 'Root tricky bare', body: 'Legacy bare ID match', attachedTo: 'flow-item:jobs:daily', mode: 'overlay', author: 'human', status: 'open' },
                 ],
                 layout: {},
             };
             const encRoot = buildGraph(encSnap);
-            expect(encRoot.nodes.find(n => n.id === 'flow-item:jobs:daily')?.data.annotations?.map(a => a.id)).toEqual(['root-tricky']);
+            expect(encRoot.nodes.find(n => n.id === 'flow-item:jobs:daily')?.data.annotations?.map(a => a.id).sort()).toEqual(['root-tricky', 'root-tricky-bare']);
             expect(encRoot.nodes.some(n => n.id === 'lower-hex')).toBe(false);
             // Malformed flow-item encoding falls back visibly to an unattached board card instead of vanishing.
             expect(encRoot.nodes.some(n => n.id === 'bad-hex')).toBe(true);
@@ -1320,6 +1321,24 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 intent: 'List jobs',
             })).content[0].text);
             expect(stubRes._pendingAnnotations[0].id).toBe('callable-jobs');
+
+            // Conversely, wiring/running flow `jobs` prioritizes `flow-item:jobs:*` ahead of 12 callable `jobs` notes!
+            await server.callTool('slate_place_notes', {
+                notes: Array.from({ length: 12 }, (_, i) => ({
+                    id: `callable-jobs-extra-${i}`,
+                    title: `Callable note ${i}`,
+                    body: `Extra callable note ${i}`,
+                    attachedTo: 'jobs',
+                    mode: 'overlay' as const,
+                    author: 'human' as const,
+                    status: 'open' as const,
+                })),
+            });
+            const flowRunRes = JSON.parse((await server.callTool('slate_wire_flow', {
+                flow: 'jobs',
+                instances: [{ id: 'step_0', kind: 'value', value: '1' }],
+            })).content[0].text);
+            expect(flowRunRes._pendingAnnotations[0].id).toMatch(/^flow-jobs-/);
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {
@@ -1418,6 +1437,20 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(interleaved?.nodeIds).toContain('small_target');
                 expect(interleaved?.nodeIds).toContain('big_0');
 
+                // Error path (catch block) while an active forge job is running invokes emitIdleOrActiveJob
+                // and restores the active job's forging halo instead of emitting idle.
+                events.length = 0;
+                const errCall = await jobServer.callTool('slate_define_stub', {
+                    name: 'bad_stub',
+                    signature: 'def bad_stub(x: int) -> int',
+                    intent: 'Invalid body',
+                    body: 'return x + 1',
+                });
+                expect(errCall.isError).toBe(true);
+                const afterErr = events[events.length - 1];
+                expect(afterErr?.phase).toBe('forging');
+                expect(afterErr?.nodeIds).toContain('small_target');
+
                 // Once a job finishes on its own (status becomes completed), subsequent tool calls
                 // prune it so finished jobs never regain their halo.
                 if (fj) {
@@ -1426,6 +1459,28 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 events.length = 0;
                 await jobServer.callTool('slate_place_notes', { id: 'sync-note', title: 'Note', body: 'Done' });
                 expect(events[events.length - 1]?.phase).toBe('idle');
+
+                // Periodic activity heartbeat fires during a slow tool call and stops cleanly on completion.
+                const hbEvents: AgentActivityEvent[] = [];
+                const hbServer = new SlateMcpServer(tmpDir, {
+                    reportActivity: async evt => {
+                        hbEvents.push(evt);
+                        return true;
+                    },
+                }, { isTrusted: true, activityHeartbeatMs: 25 });
+                try {
+                    const origPlace = hbServer.toolPlaceNotes.bind(hbServer);
+                    hbServer.toolPlaceNotes = async a => {
+                        await new Promise(resolve => setTimeout(resolve, 90));
+                        return origPlace(a);
+                    };
+                    await hbServer.callTool('slate_place_notes', { id: 'hb-note', title: 'HB', body: 'Slow', attachedTo: 'clamp' });
+                    const heartbeats = hbEvents.filter(e => e.phase === 'noting' && e.ttlMs === 20000);
+                    expect(heartbeats.length).toBeGreaterThanOrEqual(1);
+                    expect(hbEvents[hbEvents.length - 1]?.phase).toBe('idle');
+                } finally {
+                    hbServer.close();
+                }
             } finally {
                 for (const res of pendingResponses) {
                     try { res.destroy(); } catch { /* ignore */ }

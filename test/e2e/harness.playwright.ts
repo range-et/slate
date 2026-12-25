@@ -728,7 +728,8 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(overlayToggle).toContainText('expanded');
     await expect(overlay).toBeVisible();
 
-    // 4. Live agent activity halo: auto-expiry (ttlMs > 0), persistent (ttlMs === 0), default 5000ms ttl, and idle clear.
+    // 4. Live agent activity halo: deterministic virtual-clock expiry (ttlMs > 0, ttlMs === 0, default 5000ms) and idle clear.
+    await page.clock.install();
     await page.evaluate(() => {
         window.postMessage({
             type: 'agentActivity',
@@ -737,11 +738,11 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     });
     await expect(page.getByTestId('agent-activity-node-clamp')).toContainText('AGENT · forging');
     await expect(page.getByTestId('status-agent-activity')).toContainText('Quick pulse');
-    // Without sending idle, the 120ms timer expires and clears the activity halo.
+    await page.clock.runFor(150);
     await expect(page.getByTestId('agent-activity-node-clamp')).toHaveCount(0);
     await expect(page.getByTestId('status-agent-activity')).toHaveCount(0);
 
-    // ttlMs: 0 exercises the ttl > 0 false branch (does not auto-expire until idle).
+    // ttlMs: 0 exercises the ttl > 0 false branch (does not auto-expire even after 10s).
     await page.evaluate(() => {
         window.postMessage({
             type: 'agentActivity',
@@ -749,10 +750,10 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
         }, '*');
     });
     await expect(page.getByTestId('agent-activity-node-clamp')).toContainText('AGENT · wiring');
-    await page.waitForTimeout(200);
+    await page.clock.runFor(10000);
     await expect(page.getByTestId('agent-activity-node-clamp')).toBeVisible();
 
-    // Omitting ttlMs uses default 5000ms timer (stays active briefly, then clears on idle).
+    // Omitting ttlMs uses default 5000ms timer (active at 4000ms, expired at 5100ms).
     await page.evaluate(() => {
         window.postMessage({
             type: 'agentActivity',
@@ -764,12 +765,25 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(page.getByTestId('agent-activity-node-ref-clamp')).toHaveCount(1);
     await expect(page.getByTestId('agent-activity-node-ref-clamp')).toContainText('AGENT · forging');
     await expect(page.getByTestId('status-agent-activity')).toContainText('Forging clamp');
+    await page.clock.runFor(4000);
+    await expect(page.getByTestId('agent-activity-node-clamp')).toBeVisible();
+    await page.clock.runFor(1100);
+    await expect(page.getByTestId('agent-activity-node-clamp')).toHaveCount(0);
+    await expect(page.getByTestId('agent-activity-node-ref-clamp')).toHaveCount(0);
+    await expect(page.getByTestId('status-agent-activity')).toHaveCount(0);
 
+    // Explicit idle clears immediately.
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { nodeIds: ['clamp'], phase: 'forging', label: 'Clearing test', ttlMs: 10000 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-clamp')).toBeVisible();
     await page.evaluate(() => {
         window.postMessage({ type: 'agentActivity', activity: { phase: 'idle' } }, '*');
     });
     await expect(page.getByTestId('agent-activity-node-clamp')).toHaveCount(0);
-    await expect(page.getByTestId('agent-activity-node-ref-clamp')).toHaveCount(0);
     await expect(page.getByTestId('status-agent-activity')).toHaveCount(0);
 });
 
