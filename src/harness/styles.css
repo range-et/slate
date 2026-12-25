@@ -1909,7 +1909,16 @@ button, input, textarea, select { font: inherit; }
     flex-direction: column;
     gap: 6px;
 }
-.react-flow__node:has(.slate-node__overlay-composer) {
+/* Unselected cards with a visible floating overlay paint above sibling unselected cards (z-index: 0/1)
+   without lowering React Flow's selected-node stacking (z-index: 1000) or covering container children.
+   :where(:not(.selected)) keeps specificity at (0,3,0) so the active rule below always wins. */
+.react-flow__node:where(:not(.selected)):not(:has(.slate-node--container)):has(.slate-node__overlay) {
+    z-index: 50 !important;
+}
+/* Active composer, explicitly opened/clicked thread, or focused overlay paints above selected cards (z-index: 1000). */
+.react-flow__node:not(:has(.slate-node--container)):has(.slate-node__overlay-composer),
+.react-flow__node:not(:has(.slate-node--container)):has(.slate-node__overlay--active),
+.react-flow__node:not(:has(.slate-node--container)):has(.slate-node__overlay:focus-within) {
     z-index: 1100 !important;
 }
 .slate-node__overlay--addressed {

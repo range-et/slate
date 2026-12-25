@@ -1042,7 +1042,11 @@ function uniqueSubflowLocalIdOwner(snapshot: HarnessSnapshot, localId: string): 
     return ownerFlow;
 }
 
-function formatFlowItemTarget(flowId: string, itemId: string): string {
+export function formatFlowTarget(flowId: string): string {
+    return `flow-card:${flowId}`;
+}
+
+export function formatFlowItemTarget(flowId: string, itemId: string): string {
     return `flow-item:${encodeURIComponent(flowId)}:${encodeURIComponent(itemId)}`;
 }
 
@@ -1405,4 +1409,167 @@ export function resolveFocusTarget(
         || node.data?.target === target
         || (node.data?.kind === 'flow' && node.data?.flowId === target),
     );
+}
+
+/** Whether a canvas node kind supports pinned on-node overlay annotations. */
+export function isAnnotatableNodeKind(kind: SlateNodeData['kind']): boolean {
+    return kind !== 'note' && kind !== 'folder' && kind !== 'group';
+}
+
+/** Canonical `attachedTo` identifier for pinning an overlay note onto a rendered node. */
+export function annotationTargetForNode(id: string, data: SlateNodeData, flowScope: string | null): string {
+    const scopedId = formatFlowItemTarget(flowScope ?? MAIN_FLOW, id);
+    if (data.kind === 'region' || data.kind === 'value' || data.kind === 'viewer') {
+        return scopedId;
+    }
+    if ((data.kind === 'ref' || data.kind === 'instance') && data.broken) {
+        return scopedId;
+    }
+    if (data.kind === 'placeholder') {
+        return `placeholder:${data.placeholder?.id ?? id}`;
+    }
+    if (data.unit?.id) return data.unit.id;
+    if (data.flowId) return formatFlowTarget(data.flowId);
+    if (data.target) return data.target;
+    return flowScope ? scopedId : id;
+}
+
+/** Whether a note represents open human feedback requiring agent attention. */
+export function isOpenHumanNote(note: BoardNote): boolean {
+    if ((note.status ?? 'open') !== 'open') return false;
+    return note.author === 'human' || note.replies?.at(-1)?.author === 'human';
+}
+
+/** Format open human canvas annotations into a compact prompt digest for frontier LLMs. */
+export function formatOpenNotesPrompt(notes: readonly BoardNote[]): string {
+    const open = notes.filter(isOpenHumanNote);
+    if (open.length === 0) return '';
+    const lines = open.map(note => {
+        const target = note.attachedTo ? `@${note.attachedTo}` : '@canvas';
+        const tag = note.tag ? ` [${note.tag}]` : '';
+        const text = (note.body || note.title).trim().replace(/\s+/g, ' ');
+        const latestReply = note.replies?.at(-1);
+        const followUpBody = latestReply?.author === 'human' ? latestReply.body.trim().replace(/\s+/g, ' ') : '';
+        const followUp = followUpBody ? ` (follow-up: ${followUpBody})` : '';
+        return `- ${target}${tag}: ${text}${followUp}`;
+    });
+    return `Canvas annotations:\n${lines.join('\n')}`;
+}
+
+/** Maximum flow-space height below a card occupied by `.slate-node__overlay` (6px gap + 200px max-height + 2px margin). */
+export const OVERLAY_MAX_EXTENT_Y = 208;
+
+export interface BoundsNodeLike {
+    id: string;
+    position: { x: number; y: number };
+    measured?: { width?: number; height?: number };
+    width?: number;
+    height?: number;
+    parentId?: string;
+    data?: { annotations?: readonly BoardNote[] };
+}
+
+export interface ViewportRect {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
+
+export interface OverlayFitState {
+    overlayVisibility: 'expanded' | 'badges' | 'hidden';
+    composerNodeId: string | null;
+    openThreadNodeId: string | null;
+    collapsedNodeIds: ReadonlySet<string>;
+}
+
+export interface FitCanvasInstance {
+    getNodes(): readonly BoundsNodeLike[];
+    fitBounds(bounds: ViewportRect, options?: { padding?: number; duration?: number }): unknown;
+    fitView(options?: { padding?: number; duration?: number }): unknown;
+}
+
+/** Return the set of node IDs whose floating `.slate-node__overlay` popover is currently rendered. */
+export function visibleOverlayNodeIds(
+    nodes: readonly BoundsNodeLike[],
+    state: OverlayFitState,
+): Set<string> {
+    const visible = new Set<string>();
+    if (state.composerNodeId) visible.add(state.composerNodeId);
+    if (state.overlayVisibility === 'hidden') return visible;
+    for (const node of nodes) {
+        if ((node.data?.annotations?.length ?? 0) === 0) continue;
+        const expanded = state.overlayVisibility === 'expanded'
+            ? !state.collapsedNodeIds.has(node.id)
+            : state.openThreadNodeId === node.id;
+        if (expanded) visible.add(node.id);
+    }
+    return visible;
+}
+
+/**
+ * Compute flow-space bounds covering all measured nodes plus any visible floating
+ * `.slate-node__overlay` popovers extending below their cards.
+ * Returns `null` when no overlay is visible or no node has measured dimensions yet.
+ */
+export function computeCanvasBoundsWithOverlays(
+    nodes: readonly BoundsNodeLike[],
+    overlayNodeIds: ReadonlySet<string>,
+    extraHeight = OVERLAY_MAX_EXTENT_Y,
+): ViewportRect | null {
+    if (overlayNodeIds.size === 0) return null;
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    const absPos = (node: BoundsNodeLike): { x: number; y: number } => {
+        let x = node.position.x;
+        let y = node.position.y;
+        const seen = new Set<string>([node.id]);
+        let parentId = node.parentId;
+        while (parentId && !seen.has(parentId)) {
+            seen.add(parentId);
+            const parent = byId.get(parentId);
+            if (!parent) break;
+            x += parent.position.x;
+            y += parent.position.y;
+            parentId = parent.parentId;
+        }
+        return { x, y };
+    };
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const node of nodes) {
+        const w = node.measured?.width ?? node.width;
+        const h = node.measured?.height ?? node.height;
+        if (!w || !h) continue;
+        const pos = absPos(node);
+        const bottomExtra = overlayNodeIds.has(node.id) ? extraHeight : 0;
+        if (pos.x < minX) minX = pos.x;
+        if (pos.y < minY) minY = pos.y;
+        if (pos.x + w > maxX) maxX = pos.x + w;
+        if (pos.y + h + bottomExtra > maxY) maxY = pos.y + h + bottomExtra;
+    }
+    if (!Number.isFinite(minX)) return null;
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+/**
+ * Fit the canvas viewport to all nodes, extending flow-space bounds to cover
+ * any visible floating `.slate-node__overlay` popovers so short panes never clip threads.
+ */
+export function fitCanvasWithOverlays(
+    instance: FitCanvasInstance | null | undefined,
+    state: OverlayFitState,
+    options: { padding: number; duration?: number },
+): void {
+    if (!instance) return;
+    const rendered = instance.getNodes();
+    const overlays = visibleOverlayNodeIds(rendered, state);
+    const bounds = computeCanvasBoundsWithOverlays(rendered, overlays);
+    if (bounds) {
+        instance.fitBounds(bounds, options);
+    } else {
+        instance.fitView(options);
+    }
 }

@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import {
     Background,
     BackgroundVariant,
+    ControlButton,
     PanOnScrollMode,
     Controls,
     Edge,
@@ -21,7 +22,27 @@ import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
 
 import { demoSnapshot } from './demo';
-import { buildGraph, callables, createActivityExpiryController, isNodeActiveForActivity, mergeScopePositions, nodeIdOf, resolveFocusTarget, ROOT_SCOPE, savedPositionIds, typeColor, typesMismatch, type CanvasScope, type SlateEdgeData, type SlateNodeData } from './graph';
+import {
+    annotationTargetForNode,
+    buildGraph,
+    callables,
+    createActivityExpiryController,
+    fitCanvasWithOverlays,
+    formatOpenNotesPrompt,
+    isAnnotatableNodeKind,
+    isNodeActiveForActivity,
+    isOpenHumanNote,
+    mergeScopePositions,
+    nodeIdOf,
+    resolveFocusTarget,
+    ROOT_SCOPE,
+    savedPositionIds,
+    typeColor,
+    typesMismatch,
+    type CanvasScope,
+    type SlateEdgeData,
+    type SlateNodeData,
+} from './graph';
 import { computeAutoArrange, unsavedTopLevelPositions } from './auto_layout';
 import { buildNodeHealthReport, diffNodeCode } from './health';
 import {
@@ -101,6 +122,7 @@ interface OverlayContextValue {
     activeActivity: AgentActivityEvent | null;
     openComposer(nodeId: string): void;
     closeComposer(): void;
+    activateThread(nodeId: string): void;
     toggleThread(nodeId: string): void;
     createOverlayNote(targetId: string, body: string, tag?: NoteTag): void;
     replyToNote(noteId: string, body: string): void;
@@ -110,55 +132,6 @@ interface OverlayContextValue {
 
 const OverlayContext = React.createContext<OverlayContextValue | null>(null);
 
-function isAnnotatableNodeKind(kind: SlateNodeData['kind']): boolean {
-    return kind !== 'note' && kind !== 'folder' && kind !== 'group';
-}
-
-function formatFlowTarget(flowId: string): string {
-    return `flow-card:${flowId}`;
-}
-
-function formatFlowItemTarget(flowId: string, itemId: string): string {
-    return `flow-item:${encodeURIComponent(flowId)}:${encodeURIComponent(itemId)}`;
-}
-
-function annotationTargetForNode(id: string, data: SlateNodeData, flowScope: string | null): string {
-    const scopedId = formatFlowItemTarget(flowScope ?? 'main', id);
-    if (data.kind === 'region' || data.kind === 'value' || data.kind === 'viewer') {
-        return scopedId;
-    }
-    if ((data.kind === 'ref' || data.kind === 'instance') && data.broken) {
-        return scopedId;
-    }
-    if (data.kind === 'placeholder') {
-        return `placeholder:${data.placeholder?.id ?? id}`;
-    }
-    if (data.unit?.id) return data.unit.id;
-    if (data.flowId) return formatFlowTarget(data.flowId);
-    if (data.target) return data.target;
-    return flowScope ? scopedId : id;
-}
-
-function isOpenHumanNote(note: BoardNote): boolean {
-    if ((note.status ?? 'open') !== 'open') return false;
-    return note.author === 'human' || note.replies?.at(-1)?.author === 'human';
-}
-
-function formatOpenNotesPrompt(notes: readonly BoardNote[]): string {
-    const open = notes.filter(isOpenHumanNote);
-    if (open.length === 0) return '';
-    const lines = open.map(note => {
-        const target = note.attachedTo ? `@${note.attachedTo}` : '@canvas';
-        const tag = note.tag ? ` [${note.tag}]` : '';
-        const text = (note.body || note.title).trim().replace(/\s+/g, ' ');
-        const latestReply = note.replies?.at(-1);
-        const followUpBody = latestReply?.author === 'human' ? latestReply.body.trim().replace(/\s+/g, ' ') : '';
-        const followUp = followUpBody ? ` (follow-up: ${followUpBody})` : '';
-        return `- ${target}${tag}: ${text}${followUp}`;
-    });
-    return `Canvas annotations:\n${lines.join('\n')}`;
-}
-
 function NodeAnnotationOverlay({
     resetKey,
     nodeId,
@@ -166,9 +139,11 @@ function NodeAnnotationOverlay({
     annotations,
     composerOpen,
     threadExpanded,
+    isActiveThread,
     overlayVisibility,
     onOpenComposer,
     onCloseComposer,
+    onActivateThread,
     onToggleThread,
     onCreate,
     onReply,
@@ -181,9 +156,11 @@ function NodeAnnotationOverlay({
     annotations: readonly BoardNote[];
     composerOpen: boolean;
     threadExpanded: boolean;
+    isActiveThread: boolean;
     overlayVisibility: OverlayVisibility;
     onOpenComposer(): void;
     onCloseComposer(): void;
+    onActivateThread(): void;
     onToggleThread(): void;
     onCreate(body: string, tag?: NoteTag): void;
     onReply(noteId: string, body: string): void;
@@ -258,8 +235,9 @@ function NodeAnnotationOverlay({
             </div>
             {showBody && (
                 <div
-                    className={`slate-node__overlay slate-node__overlay--${badgeVariant} nodrag nopan nowheel`}
+                    className={`slate-node__overlay slate-node__overlay--${badgeVariant} ${isActiveThread ? 'slate-node__overlay--active' : ''} nodrag nopan nowheel`}
                     data-testid={`node-annotation-overlay-${nodeId}`}
+                    onMouseDown={e => { e.stopPropagation(); onActivateThread(); }}
                     onClick={e => e.stopPropagation()}
                     onDoubleClick={e => e.stopPropagation()}
                     onKeyDown={e => {
@@ -750,9 +728,11 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
                     threadExpanded={overlayCtx.overlayVisibility === 'expanded'
                         ? !overlayCtx.collapsedNodeIds.has(id)
                         : overlayCtx.openThreadNodeId === id}
+                    isActiveThread={overlayCtx.openThreadNodeId === id}
                     overlayVisibility={overlayCtx.overlayVisibility}
                     onOpenComposer={() => overlayCtx.openComposer(id)}
                     onCloseComposer={() => overlayCtx.closeComposer()}
+                    onActivateThread={() => overlayCtx.activateThread(id)}
                     onToggleThread={() => overlayCtx.toggleThread(id)}
                     onCreate={(body, tag) => overlayCtx.createOverlayNote(targetId, body, tag)}
                     onReply={(noteId, body) => overlayCtx.replyToNote(noteId, body)}
@@ -2204,6 +2184,8 @@ function HarnessApp() {
     const [composerNodeId, setComposerNodeId] = useState<string | null>(null);
     const [openThreadNodeId, setOpenThreadNodeId] = useState<string | null>(null);
     const [collapsedNodeIds, setCollapsedNodeIds] = useState<ReadonlySet<string>>(() => new Set());
+    const latestOverlayState = useRef({ overlayVisibility, composerNodeId, openThreadNodeId, collapsedNodeIds });
+    latestOverlayState.current = { overlayVisibility, composerNodeId, openThreadNodeId, collapsedNodeIds };
     const [activeActivity, setActiveActivity] = useState<AgentActivityEvent | null>(null);
     const [inspectorWidth, setInspectorWidth] = useState(360);
     const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
@@ -2315,7 +2297,7 @@ function HarnessApp() {
                         });
                     }
                 } else {
-                    flow.current?.fitView({ duration: data.duration ?? 300, padding: 0.2 });
+                    fitCanvasWithOverlays(flow.current, latestOverlayState.current, { duration: data.duration ?? 300, padding: 0.2 });
                 }
             }
             if (data.type === 'commandResult') setCommandResult(data.message);
@@ -2613,7 +2595,7 @@ function HarnessApp() {
     }, [snapshot, scope.flow]);
 
     useEffect(() => {
-        const timer = window.setTimeout(() => flow.current?.fitView({ padding: 0.2, duration: 200 }), 30);
+        const timer = window.setTimeout(() => fitCanvasWithOverlays(flow.current, latestOverlayState.current, { padding: 0.2, duration: 200 }), 30);
         return () => window.clearTimeout(timer);
     }, [scope.view, scope.flow]);
 
@@ -2844,7 +2826,7 @@ function HarnessApp() {
             persistPositions(next);
             setArrangeUndo({ scopeKey, positions: previous });
             setCommandResult(`Arranged ${ids.length} node${ids.length === 1 ? '' : 's'}. Positions stay put until you arrange again — undo from ⌘K.`);
-            window.requestAnimationFrame(() => flow.current?.fitView({ padding: 0.15, duration: 300 }));
+            window.requestAnimationFrame(() => fitCanvasWithOverlays(flow.current, latestOverlayState.current, { padding: 0.15, duration: 300 }));
         } catch (error) {
             setCommandResult(`Auto arrange failed: ${error instanceof Error ? error.message : String(error)}`);
         } finally {
@@ -2864,7 +2846,7 @@ function HarnessApp() {
         const items: PaletteEntry[] = [];
         const units = snapshot.documents.flatMap(document => document.units);
         const unit = selected?.data.unit;
-        if (unit) {
+        if (selected && unit) {
             const locked = unit.annotation?.locked === true;
             const dependencies = Array.isArray(unit.annotation?.dependencies)
                 ? unit.annotation.dependencies.filter((value): value is string => typeof value === 'string')
@@ -2878,7 +2860,7 @@ function HarnessApp() {
             items.push({ id: 'lock', group: 'selection', label: `${locked ? 'Unlock' : 'Lock'} ${unit.name}`,
                 run: () => post({ kind: 'setLock', target: unit.id, locked: !locked }) });
             items.push({ id: 'overlay-note-here', group: 'selection', label: `Pin overlay note on ${unit.name} (C)`,
-                run: () => openOverlayComposer(selected?.id ?? unit.id) });
+                run: () => openOverlayComposer(selected.id) });
             items.push({ id: 'note-here', group: 'selection', label: `Add note attached to ${unit.name}`,
                 run: () => {
                     const point = viewCenter();
@@ -3034,7 +3016,7 @@ function HarnessApp() {
         items.push(
             { id: 'new-note', group: 'canvas', label: 'New board note',
                 run: () => { const point = viewCenter(); vscode?.postMessage({ type: 'noteCreate', revision: snapshot.revision, x: point.x, y: point.y, attachedTo: null }); } },
-            { id: 'fit', group: 'canvas', label: 'Fit view', run: () => flow.current?.fitView({ padding: 0.2, duration: 300 }) },
+            { id: 'fit', group: 'canvas', label: 'Fit view', run: () => fitCanvasWithOverlays(flow.current, latestOverlayState.current, { padding: 0.2, duration: 300 }) },
             { id: 'auto-arrange', group: 'canvas', label: 'Auto arrange canvas',
                 detail: 'Pack nodes into a wide, screen-shaped layout; positions stay until you arrange again',
                 keywords: 'layout tidy organize', run: () => void autoArrange(false) },
@@ -3160,22 +3142,23 @@ function HarnessApp() {
             openOverlayComposer(nodeId);
         },
         closeComposer: () => setComposerNodeId(null),
+        activateThread: (nodeId: string) => setOpenThreadNodeId(nodeId),
         toggleThread: (nodeId: string) => {
             if (overlayVisibility === 'expanded') {
+                const expanding = collapsedNodeIds.has(nodeId);
                 setCollapsedNodeIds(cur => {
                     const next = new Set(cur);
-                    if (next.has(nodeId)) next.delete(nodeId);
+                    if (expanding) next.delete(nodeId);
                     else next.add(nodeId);
                     return next;
                 });
+                setOpenThreadNodeId(expanding ? nodeId : null);
             } else {
                 setOpenThreadNodeId(cur => cur === nodeId ? null : nodeId);
             }
         },
         createOverlayNote: (targetId: string, body: string, tag?: NoteTag) => {
-            const trimmed = body.trim();
-            if (!trimmed) return;
-            const title = trimmed.slice(0, 48);
+            const title = body.slice(0, 48);
             if (overlayVisibility === 'hidden') {
                 setOverlayVisibility('expanded');
                 setCollapsedNodeIds(new Set());
@@ -3187,7 +3170,7 @@ function HarnessApp() {
                     mode: 'overlay',
                     attachedTo: targetId,
                     title,
-                    body: trimmed,
+                    body,
                     ...(tag ? { tag } : {}),
                 });
             } else {
@@ -3195,7 +3178,7 @@ function HarnessApp() {
                 const localNote: BoardNote = {
                     id: `overlay-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
                     title,
-                    body: trimmed,
+                    body,
                     attachedTo: targetId,
                     mode: 'overlay',
                     author: 'human',
@@ -3209,10 +3192,8 @@ function HarnessApp() {
             setCommandResult(`Pinned overlay note on ${targetId}.`);
         },
         replyToNote: (noteId: string, body: string) => {
-            const trimmed = body.trim();
-            if (!trimmed) return;
             if (vscode) {
-                vscode.postMessage({ type: 'noteReply', revision: snapshot.revision, noteId, body: trimmed });
+                vscode.postMessage({ type: 'noteReply', revision: snapshot.revision, noteId, body });
             } else {
                 const nowIso = new Date().toISOString();
                 setSnapshot(cur => ({
@@ -3220,7 +3201,7 @@ function HarnessApp() {
                     notes: (cur.notes ?? []).map(n => n.id === noteId ? {
                         ...n,
                         status: 'open',
-                        replies: [...(n.replies ?? []), { id: `reply-${Date.now().toString(36)}`, author: 'human', body: trimmed, createdAt: nowIso }],
+                        replies: [...(n.replies ?? []), { id: `reply-${Date.now().toString(36)}`, author: 'human', body, createdAt: nowIso }],
                         updatedAt: nowIso,
                     } : n),
                 }));
@@ -3520,7 +3501,7 @@ function HarnessApp() {
                     edges={visibleEdges}
                     nodeTypes={nodeTypes}
                     onNodesChange={onNodesChange}
-                    onInit={instance => { flow.current = instance; instance.fitView({ padding: 0.2 }); }}
+                    onInit={instance => { flow.current = instance; fitCanvasWithOverlays(instance, latestOverlayState.current, { padding: 0.2 }); }}
                     onNodeClick={(_, node) => {
                         if (annotateMode && isAnnotatableNodeKind(node.data.kind)) {
                             openOverlayComposer(node.id);
@@ -3541,7 +3522,7 @@ function HarnessApp() {
                     zoomOnDoubleClick={false}
                     onNodeContextMenu={(event, node) => openBoardMenu(event, node)}
                     onPaneContextMenu={event => openBoardMenu(event, null)}
-                    onPaneClick={() => { setBoardMenu(null); setHighlight(null); setActiveContextNodes([]); }}
+                    onPaneClick={() => { setBoardMenu(null); setHighlight(null); setActiveContextNodes([]); setOpenThreadNodeId(null); }}
                     onNodeDragStop={(_, node, dragged) => {
                         const moved = Object.fromEntries((dragged.length ? dragged : [node]).map(item => [item.id, item.position]));
                         // The first drag pins every node still on a fallback spot, so the board keeps its
@@ -3621,7 +3602,18 @@ function HarnessApp() {
                     elementsSelectable
                 >
                     <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="var(--strata-border)" />
-                    <Controls showInteractive={false} />
+                    <Controls showInteractive={false} showFitView={false}>
+                        <ControlButton
+                            className="react-flow__controls-fitview"
+                            title="fit view"
+                            aria-label="fit view"
+                            onClick={() => fitCanvasWithOverlays(flow.current, latestOverlayState.current, { padding: 0.2, duration: 300 })}
+                        >
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 30" aria-hidden="true">
+                                <path d="M3.692 4.63c0-.53.4-.938.939-.938h5.215V0H4.708C2.13 0 0 2.054 0 4.63v5.216h3.692V4.631zM27.354 0h-5.2v3.692h5.17c.53 0 .984.4.984.939v5.215H32V4.631A4.624 4.624 0 0027.354 0zm.954 24.83c0 .532-.4.94-.939.94h-5.215v3.768h5.215c2.577 0 4.631-2.13 4.631-4.707v-5.139h-3.692v5.139zm-23.677.94c-.531 0-.939-.4-.939-.94v-5.138H0v5.139c0 2.577 2.13 4.707 4.708 4.707h5.138V25.77H4.631z" />
+                            </svg>
+                        </ControlButton>
+                    </Controls>
                 </ReactFlow>
             </section>
             </OverlayContext.Provider>
@@ -3706,11 +3698,9 @@ function HarnessApp() {
                 onGoTo={goTo}
                 onFindRefs={findReferences}
                 onAdd={(x, y) => openAdd({ x, y })}
-                onPinOverlay={nodeId => {
-                    openOverlayComposer(boardMenu?.node?.id ?? nodeId);
-                }}
+                onPinOverlay={openOverlayComposer}
                 onClose={() => setBoardMenu(null)}
-                onFit={() => flow.current?.fitView({ padding: 0.2, duration: 300 })}
+                onFit={() => fitCanvasWithOverlays(flow.current, latestOverlayState.current, { padding: 0.2, duration: 300 })}
                 onArrange={() => void autoArrange(false)}
                 onSelect={selectNode}
             />}

@@ -6,7 +6,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fc from 'fast-check';
 
 import { estimateNodeSize } from '../src/harness/auto_layout';
-import { buildGraph, createActivityExpiryController, isNodeActiveForActivity, resolveFocusTarget, ROOT_SCOPE } from '../src/harness/graph';
+import {
+    annotationTargetForNode,
+    buildGraph,
+    computeCanvasBoundsWithOverlays,
+    createActivityExpiryController,
+    fitCanvasWithOverlays,
+    formatFlowItemTarget,
+    formatFlowTarget,
+    formatOpenNotesPrompt,
+    isAnnotatableNodeKind,
+    isNodeActiveForActivity,
+    isOpenHumanNote,
+    OVERLAY_MAX_EXTENT_Y,
+    resolveFocusTarget,
+    ROOT_SCOPE,
+    visibleOverlayNodeIds,
+} from '../src/harness/graph';
 import type { AgentActivityEvent, BoardNote, HarnessSnapshot } from '../vscode-extension/src/harness_protocol';
 import {
     generateBridgeToken,
@@ -2394,6 +2410,213 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 hbServer.close();
                 vi.useRealTimers();
             }
+        });
+    });
+
+    describe('Canvas annotation prompt formatting, target helpers & overlay-aware Fit View bounds', () => {
+        it('classifies annotatable node kinds and formats canonical annotation targets across every node kind', () => {
+            expect(isAnnotatableNodeKind('note')).toBe(false);
+            expect(isAnnotatableNodeKind('folder')).toBe(false);
+            expect(isAnnotatableNodeKind('group')).toBe(false);
+            expect(isAnnotatableNodeKind('function')).toBe(true);
+            expect(isAnnotatableNodeKind('class')).toBe(true);
+            expect(isAnnotatableNodeKind('flow')).toBe(true);
+            expect(isAnnotatableNodeKind('ref')).toBe(true);
+            expect(isAnnotatableNodeKind('instance')).toBe(true);
+            expect(isAnnotatableNodeKind('value')).toBe(true);
+            expect(isAnnotatableNodeKind('viewer')).toBe(true);
+            expect(isAnnotatableNodeKind('region')).toBe(true);
+            expect(isAnnotatableNodeKind('placeholder')).toBe(true);
+
+            expect(formatFlowTarget('sub/daily')).toBe('flow-card:sub/daily');
+            expect(formatFlowItemTarget('sub/daily', 'a:b')).toBe('flow-item:sub%2Fdaily:a%3Ab');
+
+            expect(annotationTargetForNode('v1', { kind: 'value', label: 'v1' }, null)).toBe('flow-item:main:v1');
+            expect(annotationTargetForNode('v1', { kind: 'viewer', label: 'v1' }, 'sub/pipe')).toBe('flow-item:sub%2Fpipe:v1');
+            expect(annotationTargetForNode('r1', { kind: 'region', label: 'r1' }, 'pipe')).toBe('flow-item:pipe:r1');
+            expect(annotationTargetForNode('broken-ref', { kind: 'ref', label: 'missing', broken: true, target: 'missing' }, null)).toBe('flow-item:main:broken-ref');
+            expect(annotationTargetForNode('broken-inst', { kind: 'instance', label: 'missing', broken: true, target: 'missing' }, 'pipe')).toBe('flow-item:pipe:broken-inst');
+            expect(annotationTargetForNode('ph-node', { kind: 'placeholder', label: 'ph', placeholder: { id: 'flow-card:review', name: 'Review' } }, null)).toBe('placeholder:flow-card:review');
+            expect(annotationTargetForNode('ph-fallback', { kind: 'placeholder', label: 'ph' }, null)).toBe('placeholder:ph-fallback');
+            expect(annotationTargetForNode('clamp', { kind: 'function', label: 'clamp', unit: { id: 'pkg/clamp' } as never }, null)).toBe('pkg/clamp');
+            expect(annotationTargetForNode('flow:report', { kind: 'flow', label: 'report', flowId: 'report' }, null)).toBe('flow-card:report');
+            expect(annotationTargetForNode('ref-clamp', { kind: 'ref', label: 'clamp', target: 'clamp' }, null)).toBe('clamp');
+            expect(annotationTargetForNode('custom-id', { kind: 'function', label: 'custom' }, null)).toBe('custom-id');
+            expect(annotationTargetForNode('custom-id', { kind: 'function', label: 'custom' }, 'pipe')).toBe('flow-item:pipe:custom-id');
+        });
+
+        it('filters open human notes and formats compact prompt digests across all edge cases', () => {
+            const humanOpenDefaultStatus: BoardNote = { id: 'n1', title: 'T1', body: 'Fix   bounds\nnow', attachedTo: 'clamp', author: 'human', tag: 'fix' };
+            const agentOpenWithHumanReply: BoardNote = {
+                id: 'n2',
+                title: 'Fallback Title',
+                body: '',
+                attachedTo: null,
+                author: 'agent',
+                status: 'open',
+                replies: [
+                    { id: 'r1', author: 'agent', body: 'Initial', createdAt: '2026-12-25T00:00:00.000Z' },
+                    { id: 'r2', author: 'human', body: 'Also   handle NaN', createdAt: '2026-12-25T00:01:00.000Z' },
+                ],
+            };
+            const humanBlankFollowUp: BoardNote = {
+                id: 'n3',
+                title: 'Blank reply',
+                body: 'Check zero',
+                attachedTo: 'scale',
+                author: 'human',
+                status: 'open',
+                replies: [{ id: 'r3', author: 'human', body: '   ', createdAt: '2026-12-25T00:02:00.000Z' }],
+            };
+            const humanAgentLastReply: BoardNote = {
+                id: 'n4',
+                title: 'Agent replied',
+                body: 'Still open',
+                attachedTo: 'double',
+                author: 'human',
+                status: 'open',
+                replies: [{ id: 'r4', author: 'agent', body: 'Done', createdAt: '2026-12-25T00:03:00.000Z' }],
+            };
+            const agentOnlyOpen: BoardNote = { id: 'n5', title: 'Agent', body: 'Info', attachedTo: 'clamp', author: 'agent', status: 'open' };
+            const agentLastReplyOpen: BoardNote = {
+                id: 'n6',
+                title: 'Agent thread',
+                body: 'Info',
+                attachedTo: 'clamp',
+                author: 'agent',
+                status: 'open',
+                replies: [{ id: 'r5', author: 'agent', body: 'Update', createdAt: '2026-12-25T00:04:00.000Z' }],
+            };
+            const humanResolved: BoardNote = { id: 'n7', title: 'Done', body: 'Done', attachedTo: 'clamp', author: 'human', status: 'resolved' };
+            const humanAddressed: BoardNote = { id: 'n8', title: 'Replied', body: 'Replied', attachedTo: 'clamp', author: 'human', status: 'addressed' };
+
+            expect(isOpenHumanNote(humanOpenDefaultStatus)).toBe(true);
+            expect(isOpenHumanNote(agentOpenWithHumanReply)).toBe(true);
+            expect(isOpenHumanNote(humanBlankFollowUp)).toBe(true);
+            expect(isOpenHumanNote(humanAgentLastReply)).toBe(true);
+            expect(isOpenHumanNote(agentOnlyOpen)).toBe(false);
+            expect(isOpenHumanNote(agentLastReplyOpen)).toBe(false);
+            expect(isOpenHumanNote(humanResolved)).toBe(false);
+            expect(isOpenHumanNote(humanAddressed)).toBe(false);
+
+            // Empty and all-non-open inputs return empty string.
+            expect(formatOpenNotesPrompt([])).toBe('');
+            expect(formatOpenNotesPrompt([agentOnlyOpen, agentLastReplyOpen, humanResolved, humanAddressed])).toBe('');
+
+            const digest = formatOpenNotesPrompt([
+                humanOpenDefaultStatus,
+                agentOpenWithHumanReply,
+                humanBlankFollowUp,
+                humanAgentLastReply,
+                agentOnlyOpen,
+                humanResolved,
+            ]);
+            expect(digest).toBe([
+                'Canvas annotations:',
+                '- @clamp [fix]: Fix bounds now',
+                '- @canvas: Fallback Title (follow-up: Also handle NaN)',
+                '- @scale: Check zero',
+                '- @double: Still open',
+            ].join('\n'));
+        });
+
+        it('computes visible overlays, flow-space bounds with parent offsets, and routes Fit View cleanly', () => {
+            const sampleNote: BoardNote = { id: 'ov1', title: 'Note', body: 'Body', attachedTo: 'b', mode: 'overlay', author: 'human', status: 'open' };
+            const nodes = [
+                { id: 'frame', position: { x: 20, y: 10 }, measured: { width: 300, height: 220 }, data: {} },
+                { id: 'child', parentId: 'frame', position: { x: 10, y: 40 }, width: 260, height: 80, data: { annotations: [sampleNote] } },
+                { id: 'orphan', parentId: 'missing-parent', position: { x: 400, y: 30 }, measured: { width: 200, height: 90 } },
+                { id: 'cycA', parentId: 'cycB', position: { x: 0, y: 0 }, measured: { width: 100, height: 50 }, data: { annotations: [] } },
+                { id: 'cycB', parentId: 'cycA', position: { x: 10, y: 10 }, measured: { width: 100, height: 50 } },
+                { id: 'bottom', position: { x: 50, y: 300 }, measured: { width: 260, height: 100 }, data: { annotations: [sampleNote] } },
+                { id: 'unmeasured', position: { x: 900, y: 900 } },
+            ];
+
+            // visibleOverlayNodeIds across hidden, badges, expanded (with collapsed & composer).
+            expect([...visibleOverlayNodeIds(nodes, {
+                overlayVisibility: 'hidden',
+                composerNodeId: null,
+                openThreadNodeId: 'bottom',
+                collapsedNodeIds: new Set(),
+            })]).toEqual([]);
+            expect([...visibleOverlayNodeIds(nodes, {
+                overlayVisibility: 'hidden',
+                composerNodeId: 'orphan',
+                openThreadNodeId: 'bottom',
+                collapsedNodeIds: new Set(),
+            })]).toEqual(['orphan']);
+            expect([...visibleOverlayNodeIds(nodes, {
+                overlayVisibility: 'badges',
+                composerNodeId: null,
+                openThreadNodeId: 'bottom',
+                collapsedNodeIds: new Set(),
+            })]).toEqual(['bottom']);
+            expect([...visibleOverlayNodeIds(nodes, {
+                overlayVisibility: 'expanded',
+                composerNodeId: 'frame',
+                openThreadNodeId: null,
+                collapsedNodeIds: new Set(['child']),
+            })]).toEqual(['frame', 'bottom']);
+
+            // computeCanvasBoundsWithOverlays: empty overlays or unmeasured nodes return null.
+            expect(computeCanvasBoundsWithOverlays(nodes, new Set())).toBeNull();
+            expect(computeCanvasBoundsWithOverlays([{ id: 'x', position: { x: 0, y: 0 } }], new Set(['x']))).toBeNull();
+
+            // Extending bottom card adds OVERLAY_MAX_EXTENT_Y below its bottom (300 + 100 + 208 = 608).
+            const boundsWithBottom = computeCanvasBoundsWithOverlays(nodes, new Set(['bottom']));
+            expect(boundsWithBottom).toEqual({
+                x: 10,
+                y: 10,
+                width: 590, // orphan: 400 + 200 = 600; minX = cycA(0+10) = 10 -> 600 - 10 = 590
+                height: 300 + 100 + OVERLAY_MAX_EXTENT_Y - 10,
+            });
+
+            // Custom extraHeight on child inside frame (absY = 10 + 40 = 50, h = 80, + 100 = 230 <= bottom 400).
+            const boundsWithChild = computeCanvasBoundsWithOverlays(nodes, new Set(['child']), 100);
+            expect(boundsWithChild).toEqual({
+                x: 10,
+                y: 10,
+                width: 590,
+                height: 390,
+            });
+
+            // fitCanvasWithOverlays: null/undefined is a safe no-op.
+            expect(() => fitCanvasWithOverlays(null, {
+                overlayVisibility: 'expanded',
+                composerNodeId: null,
+                openThreadNodeId: null,
+                collapsedNodeIds: new Set(),
+            }, { padding: 0.2 })).not.toThrow();
+
+            const fitBounds = vi.fn();
+            const fitView = vi.fn();
+            const fakeInstance = {
+                getNodes: () => nodes,
+                fitBounds,
+                fitView,
+            };
+
+            // Hidden with no composer -> falls back to fitView.
+            fitCanvasWithOverlays(fakeInstance, {
+                overlayVisibility: 'hidden',
+                composerNodeId: null,
+                openThreadNodeId: null,
+                collapsedNodeIds: new Set(),
+            }, { padding: 0.2, duration: 300 });
+            expect(fitView).toHaveBeenCalledTimes(1);
+            expect(fitView).toHaveBeenCalledWith({ padding: 0.2, duration: 300 });
+            expect(fitBounds).not.toHaveBeenCalled();
+
+            // Expanded with visible bottom overlay -> calls fitBounds with extended rect.
+            fitCanvasWithOverlays(fakeInstance, {
+                overlayVisibility: 'expanded',
+                composerNodeId: null,
+                openThreadNodeId: null,
+                collapsedNodeIds: new Set(['child']),
+            }, { padding: 0.2, duration: 300 });
+            expect(fitBounds).toHaveBeenCalledTimes(1);
+            expect(fitBounds).toHaveBeenCalledWith(boundsWithBottom, { padding: 0.2, duration: 300 });
+            expect(fitView).toHaveBeenCalledTimes(1);
         });
     });
 });

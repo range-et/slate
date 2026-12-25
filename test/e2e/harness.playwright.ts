@@ -536,10 +536,21 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(clampNode).toBeVisible();
     await expect(refClampNode).toBeVisible();
 
-    // 1. Press C with no node selected -> enters Annotate Mode banner; clicking Exit [Esc] exits cleanly.
+    // 1. Press C with no node selected -> enters Annotate Mode banner; pressing C again toggles OFF,
+    // Escape exits annotate-mode-only with status feedback, and clicking Exit [Esc] exits cleanly.
     await page.keyboard.press('c');
     await expect(page.getByTestId('annotate-mode-banner')).toBeVisible();
     await expect(page.getByTestId('annotate-mode-toggle')).toHaveAttribute('aria-pressed', 'true');
+    await page.keyboard.press('c');
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    await expect(page.locator('.harness-statusbar')).toContainText('Annotate mode OFF.');
+    await page.keyboard.press('c');
+    await expect(page.getByTestId('annotate-mode-banner')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    await expect(page.locator('.harness-statusbar')).toContainText('Exited annotate mode.');
+    await page.keyboard.press('c');
+    await expect(page.getByTestId('annotate-mode-banner')).toBeVisible();
     await page.getByTestId('annotate-mode-banner').getByRole('button', { name: /Exit/i }).click();
     await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
     await expect(page.getByTestId('annotate-mode-toggle')).toHaveAttribute('aria-pressed', 'false');
@@ -557,10 +568,17 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(composer).toBeVisible();
     await expect(page.getByTestId('node-annotation-composer-ref-clamp')).toHaveCount(0);
 
-    // Selecting a tag chip + typing draft, pressing Tab stays inside overlay (does not open Add node),
-    // and pressing Escape (with focus on tag chip) resets both on next open.
+    // Selecting a tag chip (and toggling it off & back on), typing draft, pressing Tab stays inside overlay
+    // (does not open Add node), and pressing Escape (with focus on tag chip) resets both on next open.
     const changeTagBtn = composer.getByRole('button', { name: 'change', exact: true });
+    await composer.getByTestId('node-annotation-input').fill('   ');
+    await composer.getByTestId('node-annotation-input').press('Enter');
+    await expect(composer).toBeVisible();
     await composer.getByTestId('node-annotation-input').fill('Transient draft to cancel');
+    await changeTagBtn.click();
+    await expect(changeTagBtn).toHaveAttribute('aria-pressed', 'true');
+    await changeTagBtn.click();
+    await expect(changeTagBtn).toHaveAttribute('aria-pressed', 'false');
     await changeTagBtn.click();
     await expect(changeTagBtn).toHaveAttribute('aria-pressed', 'true');
     await changeTagBtn.focus();
@@ -572,10 +590,20 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await page.keyboard.press('Escape');
     await expect(composer).toHaveCount(0);
 
-    // Reopen composer on selected clamp node via topbar Annotate button -> opens composer directly (no annotate mode).
+    // Reopen composer on selected clamp node via topbar Annotate button -> opens composer directly (no annotate mode),
+    // and pressing Escape when focus is outside the overlay still closes composer via window Escape handler.
     await page.getByTestId('annotate-mode-toggle').click();
     await expect(composer).toBeVisible();
     await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    await composer.getByTestId('node-annotation-input').evaluate(el => (el as HTMLElement).blur());
+    await page.keyboard.press('Escape');
+    await expect(composer).toHaveCount(0);
+    await page.getByTestId('annotate-mode-toggle').click();
+    await expect(composer).toBeVisible();
+    await composer.getByTestId('node-annotation-input').press('Escape');
+    await expect(composer).toHaveCount(0);
+    await page.getByTestId('annotate-mode-toggle').click();
+    await expect(composer).toBeVisible();
     await composer.getByRole('button', { name: 'Esc', exact: true }).click();
     await expect(composer).toHaveCount(0);
 
@@ -608,13 +636,18 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(page.getByTestId('node-annotate-btn-clamp')).toHaveCount(1);
     await expect(page.getByTestId('node-annotate-btn-ref-clamp')).toHaveCount(1);
 
-    // Clicking clamp's badge in expanded mode collapses ONLY clamp without flipping global Overlays: expanded.
+    // Clicking clamp's badge in expanded mode collapses ONLY clamp without flipping global Overlays: expanded;
+    // opening composer on a collapsed node uncollapses it cleanly, and clicking badge collapses/expands back.
     await page.getByTestId('node-annotation-badge-clamp').click();
     await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');
     await expect(overlay).toHaveCount(0);
     await expect(refOverlay).toBeVisible();
-
-    // Clicking clamp's badge again expands clamp back.
+    await page.getByTestId('node-annotate-btn-clamp').click();
+    await expect(composer).toBeVisible();
+    await composer.getByRole('button', { name: 'Esc', exact: true }).click();
+    await expect(overlay).toBeVisible();
+    await page.getByTestId('node-annotation-badge-clamp').click();
+    await expect(overlay).toHaveCount(0);
     await page.getByTestId('node-annotation-badge-clamp').click();
     await expect(overlay).toBeVisible();
 
@@ -641,9 +674,17 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     const copiedInitial = await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts[0]);
     expect(copiedInitial).toContain('@clamp [fix]: Handle lower > upper edge case');
 
-    // 2. Reply inline: Escape cancels and clears draft, Enter submits -> Copy Notes includes follow-up, and clipboard failure reports honest error.
+    // 2. Reply inline: clicking Reply toggles open/closed, blank submit is ignored, Escape cancels and clears draft,
+    // Enter submits -> Copy Notes includes follow-up, and clipboard failure reports honest error.
     await overlay.getByRole('button', { name: 'Reply to annotation' }).click();
     const replyInput = overlay.getByPlaceholder('Reply to thread…');
+    await expect(replyInput).toBeVisible();
+    await overlay.getByRole('button', { name: 'Reply to annotation' }).click();
+    await expect(replyInput).toHaveCount(0);
+    await overlay.getByRole('button', { name: 'Reply to annotation' }).click();
+    await replyInput.fill('   ');
+    await replyInput.press('Enter');
+    await expect(replyInput).toBeVisible();
     await replyInput.fill('Transient reply draft');
     await replyInput.press('Escape');
     await expect(replyInput).toHaveCount(0);
@@ -672,9 +713,11 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(overlay).toContainText('OPEN');
     await expect(page.getByTestId('copy-open-notes-btn')).toContainText('Copy Notes (1)');
 
-    // Tab while focused on an overlay thread action button moves focus naturally without opening Add node.
+    // Tab and Escape while focused on an overlay thread action button (with composer closed) stay harmless.
     await page.keyboard.press('Tab');
     await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(overlay).toBeVisible();
 
     // Missing clipboard API reports honest unavailable message without crashing.
     await page.evaluate(() => {
@@ -812,14 +855,15 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(page.getByTestId('agent-activity-node-ref-clamp')).toHaveCount(0);
     await expect(page.getByTestId('status-agent-activity')).toHaveCount(0);
 
-    // Explicit idle clears immediately.
+    // Explicit idle clears immediately; activity without label also renders cleanly.
     await page.evaluate(() => {
         window.postMessage({
             type: 'agentActivity',
-            activity: { nodeIds: ['clamp'], phase: 'forging', label: 'Clearing test', ttlMs: 10000 },
+            activity: { nodeIds: ['clamp'], phase: 'forging', ttlMs: 10000 },
         }, '*');
     });
     await expect(page.getByTestId('agent-activity-node-clamp')).toBeVisible();
+    await expect(page.getByTestId('status-agent-activity')).toContainText('AGENT · forging');
     await page.evaluate(() => {
         window.postMessage({ type: 'agentActivity', activity: { phase: 'idle' } }, '*');
     });
@@ -901,6 +945,10 @@ test('annotation overlay & agent activity accessibility (dark/light themes, redu
 test('annotation overlays post exact noteCreate, noteReply, noteStatus, and noteDelete messages to VS Code host', async ({ page }) => {
     const hostSnapshot = {
         ...demoSnapshot,
+        layout: {
+            ...demoSnapshot.layout,
+            clamp: { x: 120, y: 80 },
+        },
         placeholders: [
             ...(demoSnapshot.placeholders ?? []),
             { id: 'flow-card:review', name: 'Review placeholder' },
@@ -1253,4 +1301,183 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
         revision: demoSnapshot.revision + 4,
         noteId: 'host-note-1',
     }]);
+});
+
+test('overlay stacking stays clickable above lower cards and Fit View keeps bottommost threads visible in short panes', async ({ page }) => {
+    const stackedSnapshot = {
+        ...demoSnapshot,
+        layout: {
+            clamp: { x: 100, y: 40 },
+            'scoring/normalize_score': { x: 100, y: 200 },
+            'placeholder-letter': { x: 100, y: 390 },
+        },
+        flows: [],
+        documents: demoSnapshot.documents.filter(doc =>
+            doc.path === 'slate/nodes/clamp.json' || doc.path === 'slate/nodes/scoring/normalize_score.json',
+        ),
+        notes: [
+            {
+                id: 'ov-clamp-1',
+                title: 'Upper card note',
+                body: 'Guard inverted bounds on clamp',
+                attachedTo: 'clamp',
+                mode: 'overlay' as const,
+                author: 'human' as const,
+                status: 'open' as const,
+                tag: 'fix' as const,
+                createdAt: '2026-12-25T00:00:00.000Z',
+                updatedAt: '2026-12-25T00:00:00.000Z',
+            },
+            {
+                id: 'ov-norm-addressed',
+                title: 'Title-only addressed note',
+                body: '',
+                attachedTo: 'scoring/normalize_score',
+                mode: 'overlay' as const,
+                author: 'human' as const,
+                status: 'addressed' as const,
+                replies: [{
+                    id: 'rep-agent-1',
+                    author: 'agent' as const,
+                    body: 'Added divide-by-zero guard',
+                    createdAt: '2026-12-25T00:01:00.000Z',
+                }],
+                createdAt: '2026-12-25T00:00:00.000Z',
+                updatedAt: '2026-12-25T00:01:00.000Z',
+            },
+            {
+                id: 'ov-bottom-1',
+                title: 'Bottom note 1',
+                body: 'First long annotation on the bottommost card to force max-height scrolling.',
+                attachedTo: 'placeholder:placeholder-letter',
+                mode: 'overlay' as const,
+                author: 'human' as const,
+                status: 'open' as const,
+                createdAt: '2026-12-25T00:00:00.000Z',
+                updatedAt: '2026-12-25T00:00:00.000Z',
+            },
+            {
+                id: 'ov-bottom-2',
+                title: 'Bottom note 2',
+                body: 'Second long annotation on the bottommost card ensuring the popover reaches 200px.',
+                attachedTo: 'placeholder:placeholder-letter',
+                mode: 'overlay' as const,
+                author: 'human' as const,
+                status: 'open' as const,
+                createdAt: '2026-12-25T00:02:00.000Z',
+                updatedAt: '2026-12-25T00:02:00.000Z',
+            },
+            {
+                id: 'ov-bottom-3',
+                title: 'Bottom note 3',
+                body: 'Third long annotation on the bottommost card with reply field below.',
+                attachedTo: 'placeholder:placeholder-letter',
+                mode: 'overlay' as const,
+                author: 'human' as const,
+                createdAt: '2026-12-25T00:03:00.000Z',
+                updatedAt: '2026-12-25T00:03:00.000Z',
+            },
+        ],
+    };
+
+    await page.addInitScript((initialSnapshot) => {
+        let snap = JSON.parse(JSON.stringify(initialSnapshot));
+        window.acquireVsCodeApi = () => ({
+            postMessage(message: unknown) {
+                const msg = message as Record<string, unknown>;
+                const pushSnap = (bump = true) => {
+                    if (bump) snap = { ...snap, revision: (snap.revision ?? 0) + 1 };
+                    window.setTimeout(() => window.postMessage({ type: 'snapshot', snapshot: snap }, '*'), 0);
+                };
+                if (msg.type === 'ready') {
+                    pushSnap(false);
+                } else if (msg.type === 'noteStatus') {
+                    snap = {
+                        ...snap,
+                        notes: (snap.notes ?? []).map((n: Record<string, unknown>) => (
+                            n.id === msg.noteId ? { ...n, status: msg.status } : n
+                        )),
+                    };
+                    pushSnap();
+                }
+            },
+        });
+    }, stackedSnapshot);
+
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.goto('/harness.html?demo');
+
+    const clampNode = page.locator('.react-flow__node[data-id="clamp"]');
+    const lowerNode = page.locator('.react-flow__node[data-id="scoring/normalize_score"]');
+    const bottomNode = page.locator('.react-flow__node[data-id="placeholder-letter"]');
+    await expect(clampNode).toBeVisible();
+    await expect(lowerNode).toBeVisible();
+    await expect(bottomNode).toBeVisible();
+
+    // Addressed status + Agent reply + title-only fallback render cleanly on the lower card.
+    const normOverlay = page.getByTestId('node-annotation-overlay-scoring/normalize_score');
+    await expect(normOverlay).toContainText('REPLIED');
+    await expect(normOverlay).toContainText('Title-only addressed note');
+    await expect(normOverlay).toContainText('Agent');
+    await expect(normOverlay).toContainText('Added divide-by-zero guard');
+
+    // 1. In `expanded` mode with clamp unselected, clamp sits at z-index 50 above plain unselected cards.
+    await expect(clampNode).not.toHaveClass(/selected/);
+    expect(await clampNode.evaluate(el => getComputedStyle(el).zIndex)).toBe('50');
+
+    // 2. Switch to `badges` mode and select the lower card directly beneath clamp's overlay (giving lowerNode z-index: 1000).
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
+    await lowerNode.locator('strong.slate-node__title').click();
+    await expect(lowerNode).toHaveClass(/selected/);
+    await expect(clampNode).not.toHaveClass(/selected/);
+
+    // Click unselected clamp's badge -> clamp stays unselected, its thread becomes active (z-index: 1100 > 1000),
+    // and clicking Resolve inside clamp's overlay succeeds without lowerNode intercepting the click.
+    await page.getByTestId('node-annotation-badge-clamp').click();
+    const clampOverlay = page.getByTestId('node-annotation-overlay-clamp');
+    await expect(clampOverlay).toBeVisible();
+    await expect(clampNode).not.toHaveClass(/selected/);
+    expect(await clampNode.evaluate(el => getComputedStyle(el).zIndex)).toBe('1100');
+    await clampOverlay.getByRole('button', { name: 'Resolve annotation' }).click();
+    await expect(clampOverlay).toContainText('RESOLVED');
+
+    // Clicking empty canvas pane lowers the active thread cleanly.
+    await page.locator('.react-flow__pane').click({ position: { x: 15, y: 15 } });
+    await expect(clampOverlay).toHaveCount(0);
+
+    // 3. Short editor pane: switch back to expanded mode, open a reply input on the bottommost card's
+    // max-height thread, click Fit View, and verify both the overlay and reply field stay inside the canvas.
+    await page.keyboard.press('o'); // hidden
+    await page.keyboard.press('o'); // expanded
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');
+
+    await page.setViewportSize({ width: 960, height: 380 });
+    const bottomOverlay = page.getByTestId('node-annotation-overlay-placeholder-letter');
+    await expect(bottomOverlay).toBeVisible();
+    await bottomOverlay.getByRole('button', { name: 'Reply to annotation' }).last().click();
+    const bottomReplyInput = bottomOverlay.getByPlaceholder('Reply to thread…');
+    await expect(bottomReplyInput).toBeVisible();
+
+    await page.locator('.react-flow__controls-fitview').click();
+    // Wait for Fit View animation (duration: 300ms) to settle and assert geometric containment inside .harness-canvas.
+    await expect.poll(async () => {
+        const canvasBox = await page.locator('.harness-canvas').boundingBox();
+        const overlayBox = await bottomOverlay.boundingBox();
+        const replyBox = await bottomReplyInput.boundingBox();
+        if (!canvasBox || !overlayBox || !replyBox) return false;
+        const canvasBottom = canvasBox.y + canvasBox.height;
+        const canvasTop = canvasBox.y;
+        return overlayBox.y >= canvasTop - 1
+            && overlayBox.y + overlayBox.height <= canvasBottom + 1
+            && replyBox.y >= canvasTop - 1
+            && replyBox.y + replyBox.height <= canvasBottom + 1;
+    }, { timeout: 3000 }).toBe(true);
+
+    // Also exercise `focus` without target/region (both default and explicit duration) using overlay-aware Fit View.
+    await page.evaluate(() => {
+        window.postMessage({ type: 'focus' }, '*');
+        window.postMessage({ type: 'focus', duration: 0 }, '*');
+    });
+    await expect(bottomOverlay).toBeVisible();
 });
