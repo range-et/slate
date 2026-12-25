@@ -67,8 +67,10 @@ export function estimateNodeSize(node: Pick<Node<SlateNodeData>, 'data' | 'style
     const ports = Math.max(data.inputs?.length ?? 0, data.outputs?.length ?? 0);
     const intentLines = data.intent ? Math.min(3, Math.ceil(data.intent.length / 38)) : 0;
     const width = styleWidth ?? WIDTH_BY_KIND[data.kind] ?? 260;
+    const openAnnotations = (data.annotations ?? []).filter(a => (a.status ?? 'open') !== 'resolved').length;
+    const annotationHeight = openAnnotations > 0 ? Math.min(220, 48 + openAnnotations * 44) : 0;
     // A Compose function node with two ports and a two-line intent renders about 170px tall.
-    const estimated = 80 + ports * 22 + intentLines * 18 + (data.contextPorts ? 10 : 0);
+    const estimated = 80 + ports * 22 + intentLines * 18 + (data.contextPorts ? 10 : 0) + annotationHeight;
     const height = styleHeight ?? Math.max(MIN_HEIGHT_BY_KIND[data.kind] ?? 72, estimated);
     return { width, height };
 }

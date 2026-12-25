@@ -5,6 +5,7 @@ import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fc from 'fast-check';
 
+import { estimateNodeSize } from '../src/harness/auto_layout';
 import { buildGraph, isNodeActiveForActivity, resolveFocusTarget, ROOT_SCOPE } from '../src/harness/graph';
 import type { AgentActivityEvent, BoardNote, HarnessSnapshot } from '../vscode-extension/src/harness_protocol';
 import {
@@ -612,6 +613,29 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             // Only the legacy board note draws a dotted note edge
             expect(built.edges.some(e => e.id === 'note:board-1:clamp')).toBe(true);
             expect(built.edges.some(e => e.id === 'note:ov-1:clamp')).toBe(false);
+
+            // estimateNodeSize reserves vertical room for open overlay threads (capped at 220px)
+            // so unmeasured neighbor placement does not overlap open annotations, while resolved notes add 0.
+            const baseSize = estimateNodeSize({ data: { ...clampNode!.data, annotations: [] } });
+            const openOneSize = estimateNodeSize({ data: clampNode!.data });
+            expect(openOneSize.height - baseSize.height).toBe(92);
+            const resolvedOnlySize = estimateNodeSize({
+                data: {
+                    ...clampNode!.data,
+                    annotations: [{ ...clampNode!.data.annotations![0], status: 'resolved' }],
+                },
+            });
+            expect(resolvedOnlySize.height).toBe(baseSize.height);
+            const manyOpenSize = estimateNodeSize({
+                data: {
+                    ...clampNode!.data,
+                    annotations: Array.from({ length: 10 }, (_, i) => ({
+                        ...clampNode!.data.annotations![0],
+                        id: `ov-many-${i}`,
+                    })),
+                },
+            });
+            expect(manyOpenSize.height - baseSize.height).toBe(220);
         });
     });
 

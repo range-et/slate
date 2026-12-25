@@ -825,6 +825,20 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     });
     await expect(page.getByTestId('agent-activity-node-clamp')).toHaveCount(0);
     await expect(page.getByTestId('status-agent-activity')).toHaveCount(0);
+
+    // Unmounting while an activity expiry timer is pending cleans up cleanly with zero page errors.
+    const unmountErrors: string[] = [];
+    page.on('pageerror', err => unmountErrors.push(err.message));
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { nodeIds: ['clamp'], phase: 'forging', label: 'Unmount cleanup test', ttlMs: 5000 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-clamp')).toBeVisible();
+    await page.goto('about:blank');
+    await page.clock.runFor(6000);
+    expect(unmountErrors).toEqual([]);
 });
 
 test('annotation overlay & agent activity accessibility (dark/light themes, reduced motion, flow scope reset)', async ({ page }) => {
@@ -857,17 +871,21 @@ test('annotation overlay & agent activity accessibility (dark/light themes, redu
 
     const axeInclude = '.harness-topbar, .slate-node__overlay, .slate-node__activity-bar, .harness-annotate-banner';
 
-    // Dark theme: 0 axe accessibility violations.
+    // Dark theme: 0 axe accessibility violations + theme screenshot capture.
     await expect(page.locator('html')).toHaveAttribute('data-strata', 'dark');
     const darkResults = await new AxeBuilder({ page }).include(axeInclude).analyze();
     expect(darkResults.violations, JSON.stringify(darkResults.violations, null, 2)).toEqual([]);
+    const darkShot = await page.screenshot({ path: 'test-results/annotation-overlay-dark.png' });
+    expect(darkShot.byteLength).toBeGreaterThan(0);
 
-    // Toggle to light theme: wait for CSS transitions to settle, then assert 0 axe violations.
+    // Toggle to light theme: wait for CSS transitions to settle, then assert 0 axe violations + screenshot capture.
     await page.getByTestId('harness-theme-toggle').click();
     await expect(page.locator('html')).toHaveAttribute('data-strata', 'light');
     await page.evaluate(() => Promise.all(document.getAnimations().map(a => a.finished.catch(() => {}))));
     const lightResults = await new AxeBuilder({ page }).include(axeInclude).analyze();
     expect(lightResults.violations, JSON.stringify(lightResults.violations, null, 2)).toEqual([]);
+    const lightShot = await page.screenshot({ path: 'test-results/annotation-overlay-light.png' });
+    expect(lightShot.byteLength).toBeGreaterThan(0);
 
     // Toggle back to dark theme.
     await page.getByTestId('harness-theme-toggle').click();

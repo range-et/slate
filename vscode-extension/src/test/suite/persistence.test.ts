@@ -2597,13 +2597,31 @@ suite('Slate native persistence and proposal QA', () => {
     });
 
     test('overlay noteCreate, noteReply, noteStatus, and noteDelete validate targets and persist to layout.json', async () => {
+        const originalConfig = await read('slate', 'slate.json');
+        await vscode.workspace.fs.createDirectory(uri('vendor'));
+        await vscode.workspace.fs.writeFile(
+            uri('vendor', 'ann_lib.py'),
+            new TextEncoder().encode('def helper(x: int) -> int:\n    return x + 1\n'),
+        );
+        await vscode.workspace.fs.writeFile(
+            uri('slate', 'slate.json'),
+            encode({ ...originalConfig, library: ['vendor/ann_lib.py'] }),
+        );
         await vscode.workspace.fs.createDirectory(uri('slate', 'flows'));
+        await vscode.workspace.fs.writeFile(uri('slate', 'flows', 'main.json'), encode({
+            slate: 3,
+            name: 'main',
+            inputs: [],
+            outputs: [],
+            instances: [{ id: 'main_call', node: 'main_inst_target' }],
+            wires: [],
+        }));
         await vscode.workspace.fs.writeFile(uri('slate', 'flows', 'sub_body.json'), encode({
             slate: 3,
             name: 'sub_body',
             inputs: [{ name: 'x', annotation: 'int' }],
             outputs: [{ name: 'y', annotation: 'int' }],
-            instances: [],
+            instances: [{ id: 'dup_step', kind: 'value', value: '1' }],
             wires: [],
         }));
         await vscode.workspace.fs.writeFile(uri('slate', 'flows', 'pipe.json'), encode({
@@ -2611,7 +2629,10 @@ suite('Slate native persistence and proposal QA', () => {
             name: 'pipe',
             inputs: [{ name: 'scores', annotation: 'list[int]' }],
             outputs: [{ name: 'result', annotation: 'list[int]' }],
-            instances: [{ id: 'norm_step', node: 'normalize' }],
+            instances: [
+                { id: 'norm_step', node: 'normalize' },
+                { id: 'dup_step', kind: 'value', value: '2' },
+            ],
             wires: [],
             regions: [{ id: 'repeat_1', kind: 'repeat', bodyFlow: 'sub_body', maxIterations: 3 }],
         }));
@@ -2694,6 +2715,8 @@ suite('Slate native persistence and proposal QA', () => {
                 'flow-item:pipe:repeat_1',
                 'flow-card:pipe',
                 'placeholder:ph-valid',
+                'lib:vendor/ann_lib.py:helper',
+                'main_inst_target',
                 'pipe',
                 'norm_step',
                 'slate/nodes/normalize.json',
@@ -2711,7 +2734,7 @@ suite('Slate native persistence and proposal QA', () => {
 
             // Reject invalid attachedTo, malformed flow-item percent-encoding, and whitespace-only body.
             await messages();
-            for (const badTarget of ['nonexistent_target', 'flow-item:%ZZ:bad', 'flow-item:pipe:missing', 'flow-card:', 'flow-card:missing', 'placeholder:', 'placeholder:missing']) {
+            for (const badTarget of ['nonexistent_target', 'dup_step', 'flow-item:%ZZ:bad', 'flow-item:pipe:missing', 'flow-card:', 'flow-card:missing', 'placeholder:', 'placeholder:missing']) {
                 await post({
                     type: 'noteCreate',
                     mode: 'overlay',
@@ -2960,6 +2983,9 @@ suite('Slate native persistence and proposal QA', () => {
             }
             assert.equal(await createdPanel.reportActivity({ phase: 'forging', nodeIds: ['normalize'] }), false);
         } finally {
+            try { await vscode.workspace.fs.writeFile(uri('slate', 'slate.json'), encode(originalConfig)); } catch {}
+            try { await vscode.workspace.fs.delete(uri('vendor', 'ann_lib.py')); } catch {}
+            try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'main.json')); } catch {}
             try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'pipe.json')); } catch {}
             try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'sub_body.json')); } catch {}
         }
