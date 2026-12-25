@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fc from 'fast-check';
 
 import { estimateNodeSize } from '../src/harness/auto_layout';
-import { buildGraph, isNodeActiveForActivity, resolveFocusTarget, ROOT_SCOPE } from '../src/harness/graph';
+import { buildGraph, createActivityExpiryController, isNodeActiveForActivity, resolveFocusTarget, ROOT_SCOPE } from '../src/harness/graph';
 import type { AgentActivityEvent, BoardNote, HarnessSnapshot } from '../vscode-extension/src/harness_protocol';
 import {
     generateBridgeToken,
@@ -614,8 +614,8 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(built.edges.some(e => e.id === 'note:board-1:clamp')).toBe(true);
             expect(built.edges.some(e => e.id === 'note:ov-1:clamp')).toBe(false);
 
-            // estimateNodeSize reserves vertical room for open overlay threads (capped at 220px)
-            // so unmeasured neighbor placement does not overlap open annotations, while resolved notes add 0.
+            // estimateNodeSize reserves vertical room for ALL overlay annotations (open or resolved,
+            // capped at 220px) so unmeasured placement avoids overlap and resolving a note never shifts cards.
             const baseSize = estimateNodeSize({ data: { ...clampNode!.data, annotations: [] } });
             const openOneSize = estimateNodeSize({ data: clampNode!.data });
             expect(openOneSize.height - baseSize.height).toBe(92);
@@ -625,7 +625,7 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                     annotations: [{ ...clampNode!.data.annotations![0], status: 'resolved' }],
                 },
             });
-            expect(resolvedOnlySize.height).toBe(baseSize.height);
+            expect(resolvedOnlySize.height).toBe(openOneSize.height);
             const manyOpenSize = estimateNodeSize({
                 data: {
                     ...clampNode!.data,
@@ -636,6 +636,40 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 },
             });
             expect(manyOpenSize.height - baseSize.height).toBe(220);
+        });
+
+        it('manages agent activity auto-expiry default TTL, ttlMs=0, idle cancel, and unmount dispose cleanly', () => {
+            vi.useFakeTimers();
+            try {
+                let expired = 0;
+                const ctrl = createActivityExpiryController(() => { expired += 1; });
+
+                // Default TTL (5000ms)
+                expect(ctrl.apply({ phase: 'forging', nodeIds: ['clamp'] })?.phase).toBe('forging');
+                vi.advanceTimersByTime(4999);
+                expect(expired).toBe(0);
+                vi.advanceTimersByTime(1);
+                expect(expired).toBe(1);
+
+                // ttlMs = 0 disables auto-expiry
+                expect(ctrl.apply({ phase: 'wiring', nodeIds: ['clamp'], ttlMs: 0 })?.phase).toBe('wiring');
+                vi.advanceTimersByTime(60_000);
+                expect(expired).toBe(1);
+
+                // idle cancels pending timer immediately
+                expect(ctrl.apply({ phase: 'forging', nodeIds: ['clamp'], ttlMs: 5000 })?.phase).toBe('forging');
+                expect(ctrl.apply({ phase: 'idle' })).toBeNull();
+                vi.advanceTimersByTime(10_000);
+                expect(expired).toBe(1);
+
+                // dispose() (React unmount cleanup) cancels pending expiry timer so callback never fires
+                expect(ctrl.apply({ phase: 'forging', nodeIds: ['clamp'], ttlMs: 5000 })?.phase).toBe('forging');
+                ctrl.dispose();
+                vi.advanceTimersByTime(10_000);
+                expect(expired).toBe(1);
+            } finally {
+                vi.useRealTimers();
+            }
         });
     });
 

@@ -825,20 +825,6 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     });
     await expect(page.getByTestId('agent-activity-node-clamp')).toHaveCount(0);
     await expect(page.getByTestId('status-agent-activity')).toHaveCount(0);
-
-    // Unmounting while an activity expiry timer is pending cleans up cleanly with zero page errors.
-    const unmountErrors: string[] = [];
-    page.on('pageerror', err => unmountErrors.push(err.message));
-    await page.evaluate(() => {
-        window.postMessage({
-            type: 'agentActivity',
-            activity: { nodeIds: ['clamp'], phase: 'forging', label: 'Unmount cleanup test', ttlMs: 5000 },
-        }, '*');
-    });
-    await expect(page.getByTestId('agent-activity-node-clamp')).toBeVisible();
-    await page.goto('about:blank');
-    await page.clock.runFor(6000);
-    expect(unmountErrors).toEqual([]);
 });
 
 test('annotation overlay & agent activity accessibility (dark/light themes, reduced motion, flow scope reset)', async ({ page }) => {

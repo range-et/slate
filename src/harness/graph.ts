@@ -1275,6 +1275,37 @@ function isFlowCardOrFlowRefData(data: SlateNodeData): boolean {
     return data.kind === 'flow' || ((data.kind === 'ref' || data.kind === 'instance') && !data.broken && Boolean(data.flowId));
 }
 
+export interface ActivityExpiryController {
+    apply(activity: AgentActivityEvent): AgentActivityEvent | null;
+    dispose(): void;
+}
+
+/** Manages live agent activity auto-expiry timers with deterministic unmount cleanup. */
+export function createActivityExpiryController(onExpire: () => void): ActivityExpiryController {
+    let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+    const clear = () => {
+        if (timer !== null) {
+            globalThis.clearTimeout(timer);
+            timer = null;
+        }
+    };
+    return {
+        apply(activity: AgentActivityEvent): AgentActivityEvent | null {
+            clear();
+            if (activity.phase === 'idle') return null;
+            const ttl = activity.ttlMs ?? 5000;
+            if (ttl > 0) {
+                timer = globalThis.setTimeout(() => {
+                    timer = null;
+                    onExpire();
+                }, ttl);
+            }
+            return activity;
+        },
+        dispose: clear,
+    };
+}
+
 /** Determine whether a rendered node should show the live agent activity halo. */
 export function isNodeActiveForActivity(
     nodeId: string,

@@ -21,7 +21,7 @@ import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
 
 import { demoSnapshot } from './demo';
-import { buildGraph, callables, isNodeActiveForActivity, mergeScopePositions, nodeIdOf, resolveFocusTarget, ROOT_SCOPE, savedPositionIds, typeColor, typesMismatch, type CanvasScope, type SlateEdgeData, type SlateNodeData } from './graph';
+import { buildGraph, callables, createActivityExpiryController, isNodeActiveForActivity, mergeScopePositions, nodeIdOf, resolveFocusTarget, ROOT_SCOPE, savedPositionIds, typeColor, typesMismatch, type CanvasScope, type SlateEdgeData, type SlateNodeData } from './graph';
 import { computeAutoArrange, unsavedTopLevelPositions } from './auto_layout';
 import { buildNodeHealthReport, diffNodeCode } from './health';
 import {
@@ -2205,7 +2205,6 @@ function HarnessApp() {
     const [openThreadNodeId, setOpenThreadNodeId] = useState<string | null>(null);
     const [collapsedNodeIds, setCollapsedNodeIds] = useState<ReadonlySet<string>>(() => new Set());
     const [activeActivity, setActiveActivity] = useState<AgentActivityEvent | null>(null);
-    const activityTimer = useRef<number | null>(null);
     const [inspectorWidth, setInspectorWidth] = useState(360);
     const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
     const [inspectorNodeId, setInspectorNodeId] = useState<string | null>(null);
@@ -2272,6 +2271,7 @@ function HarnessApp() {
     const noteCount = snapshot.notes?.length ?? 0;
 
     useEffect(() => {
+        const activityController = createActivityExpiryController(() => setActiveActivity(null));
         const onMessage = (event: MessageEvent<HostMessage>) => {
             const data = event.data;
             if (!data || typeof data !== 'object') return;
@@ -2466,22 +2466,7 @@ function HarnessApp() {
                 setUsage(data.summary);
             }
             if (data.type === 'agentActivity') {
-                if (activityTimer.current !== null) {
-                    window.clearTimeout(activityTimer.current);
-                    activityTimer.current = null;
-                }
-                if (data.activity.phase === 'idle') {
-                    setActiveActivity(null);
-                } else {
-                    setActiveActivity(data.activity);
-                    const ttl = data.activity.ttlMs ?? 5000;
-                    if (ttl > 0) {
-                        activityTimer.current = window.setTimeout(() => {
-                            activityTimer.current = null;
-                            setActiveActivity(null);
-                        }, ttl);
-                    }
-                }
+                setActiveActivity(activityController.apply(data.activity));
             }
         };
         window.addEventListener('message', onMessage);
@@ -2489,10 +2474,7 @@ function HarnessApp() {
         vscode?.postMessage({ type: 'usageRequest' });
         return () => {
             window.removeEventListener('message', onMessage);
-            if (activityTimer.current !== null) {
-                window.clearTimeout(activityTimer.current);
-                activityTimer.current = null;
-            }
+            activityController.dispose();
         };
     }, []);
 
