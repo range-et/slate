@@ -7,6 +7,7 @@ import type { HarnessSnapshot } from '../../harness_protocol';
 import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../../live_bridge';
 import { computeCodeHash } from '../../node_storage';
 import { compileSlateFolder } from '../../port_compile_host';
+import { SlateFolderHost } from '../../slate_folder_host';
 
 const candidate = 'def normalize(score: int, maximum: int) -> int:\n    return score * 100 // maximum';
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value, null, 2) + '\n');
@@ -2792,6 +2793,66 @@ suite('Slate native persistence and proposal QA', () => {
                 assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
             }
             assert.deepEqual((await read('slate', 'layout.json')).notes, []);
+
+            // 5. writeLayout three-way merges concurrent disk layout edits (notes, positions,
+            // mapPositions, flowPositions) and falls back cleanly on malformed disk JSON.
+            const folder = new SlateFolderHost(root);
+            await folder.index();
+            // Host starts from synced baseline, then modifies normalize's root/map/flow positions
+            // and adds a host overlay note while disk concurrently gets an external MCP note,
+            // position, mapPosition, and flowPosition.
+            const externalDisk = {
+                positions: { clamp: { x: 410, y: 420 } },
+                mapPositions: { clamp: { x: 510, y: 520 } },
+                flowPositions: { pipe: { ext_step: { x: 610, y: 620 } } },
+                notes: [
+                    {
+                        id: 'ext-mcp-note',
+                        title: 'External MCP note',
+                        body: 'Written concurrently on disk',
+                        attachedTo: 'clamp',
+                        mode: 'overlay',
+                        author: 'agent',
+                        status: 'open',
+                    },
+                ],
+            };
+            await vscode.workspace.fs.writeFile(uri('slate', 'layout.json'), encode(externalDisk));
+            folder.layout.positions.normalize = { x: 111, y: 222 };
+            folder.layout.mapPositions.normalize = { x: 133, y: 244 };
+            folder.layout.flowPositions.pipe = { norm_step: { x: 155, y: 266 } };
+            folder.layout.notes.push({
+                id: 'host-concurrent-note',
+                title: 'Host concurrent note',
+                body: 'Added on canvas',
+                attachedTo: 'normalize',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+            });
+            await folder.writeLayout();
+            const mergedDisk = await read('slate', 'layout.json');
+            assert.deepEqual(mergedDisk.positions.clamp, { x: 410, y: 420 });
+            assert.deepEqual(mergedDisk.positions.normalize, { x: 111, y: 222 });
+            assert.deepEqual(mergedDisk.mapPositions.clamp, { x: 510, y: 520 });
+            assert.deepEqual(mergedDisk.mapPositions.normalize, { x: 133, y: 244 });
+            assert.deepEqual(mergedDisk.flowPositions.pipe.ext_step, { x: 610, y: 620 });
+            assert.deepEqual(mergedDisk.flowPositions.pipe.norm_step, { x: 155, y: 266 });
+            assert.ok(mergedDisk.notes.some((n: any) => n.id === 'ext-mcp-note'), 'preserves external MCP note');
+            assert.ok(mergedDisk.notes.some((n: any) => n.id === 'host-concurrent-note'), 'preserves host note');
+
+            // Deleting a flowPosition scope on host removes only the host's deleted scope while
+            // malformed disk JSON falls back cleanly to writing host's valid layout.
+            delete folder.layout.flowPositions.pipe;
+            await vscode.workspace.fs.writeFile(uri('slate', 'layout.json'), new TextEncoder().encode('{ malformed json'));
+            await folder.writeLayout();
+            const recoveredDisk = await read('slate', 'layout.json');
+            assert.equal(recoveredDisk.flowPositions, undefined);
+            assert.deepEqual(recoveredDisk.positions.normalize, { x: 111, y: 222 });
+
+            // Clean up synthetic test notes so layout.json returns to clean state.
+            folder.layout.notes = [];
+            await folder.writeLayout();
         } finally {
             try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'pipe.json')); } catch {}
             try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'sub_body.json')); } catch {}

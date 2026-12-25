@@ -1395,9 +1395,10 @@ export class SlateMcpServer {
                 else if (item && typeof item === 'object') pushStr((item as Record<string, unknown>).nodeId);
             }
         }
-        if (toolName === 'slate_forge_status' && Array.isArray(result.nodes)) {
+        if ((toolName === 'slate_forge_status' || toolName === 'slate_forge_results') && Array.isArray(result.nodes)) {
             for (const item of result.nodes) {
-                if (item && typeof item === 'object') pushStr((item as Record<string, unknown>).nodeId);
+                if (typeof item === 'string') pushStr(item);
+                else if (item && typeof item === 'object') pushStr((item as Record<string, unknown>).nodeId);
             }
         }
         return ids;
@@ -1710,12 +1711,15 @@ export class SlateMcpServer {
                 const existing = layout.notes[idx];
                 const preLockNote = preLockNotesById.get(existing.id);
                 const preLockReplyIds = new Set((preLockNote?.replies ?? []).map(r => r.id));
-                const hasConcurrentHumanFollowUp = (existing.replies ?? []).some(
-                    r => r.author === 'human' && !preLockReplyIds.has(r.id),
-                );
+                const hasConcurrentHumanFollowUp = (existing.status ?? 'open') === 'open'
+                    && (existing.replies ?? []).some(
+                        r => r.author === 'human' && !preLockReplyIds.has(r.id),
+                    );
                 const nextStatus: NoteStatus = topStatus
                     ?? (replyAuthor === 'agent'
-                        ? (hasConcurrentHumanFollowUp ? 'open' : 'addressed')
+                        ? (existing.status === 'resolved'
+                            ? 'resolved'
+                            : (hasConcurrentHumanFollowUp ? 'open' : 'addressed'))
                         : 'open');
                 layout.notes[idx] = {
                     ...existing,
@@ -4759,9 +4763,11 @@ export class SlateMcpServer {
                     emitIdleOrActiveJob();
                 } else if (isActive) {
                     if (jobId) {
+                        const prevJob = this.activeForgeJobs.get(jobId);
+                        const nextNodes = touchedIds.size > 0 ? [...touchedIds] : (prevJob?.nodeIds ?? []);
                         this.activeForgeJobs.delete(jobId);
                         this.activeForgeJobs.set(jobId, {
-                            nodeIds: [...touchedIds],
+                            nodeIds: nextNodes,
                             label: `Job ${jobId} ${status}`,
                         });
                     }

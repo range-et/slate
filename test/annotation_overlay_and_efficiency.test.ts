@@ -587,6 +587,24 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(resolveParsed.ok).toBe(true);
             expect(resolveParsed.notes[0].status).toBe('resolved');
             expect(resolveParsed._pendingAnnotations).toBeUndefined();
+
+            // Agent replying to an already-resolved thread preserves 'resolved' and does not reopen it.
+            await server.callTool('slate_place_notes', {
+                id: 'already-resolved',
+                title: 'Closed thread',
+                body: 'Original',
+                attachedTo: 'clamp',
+                mode: 'overlay',
+                author: 'human',
+                status: 'resolved',
+            });
+            const closedReply = JSON.parse((await server.callTool('slate_place_notes', {
+                replyTo: 'already-resolved',
+                body: 'Closing note from agent',
+            })).content[0].text);
+            expect(closedReply.ok).toBe(true);
+            expect(closedReply.notes[0].status).toBe('resolved');
+            expect(closedReply._pendingAnnotations).toBeUndefined();
         });
 
         it('prioritizes touched module/name stubs and flow/instance nodes when _pendingAnnotations overflows >12 notes', async () => {
@@ -1093,6 +1111,43 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(collisionRoot.nodes.find(n => n.id === 'daily:threshold')?.data.annotations).toBeUndefined();
             const collisionSub = buildGraph(collisionSnap, { view: 'compose', flow: 'main:daily' });
             expect(collisionSub.nodes.find(n => n.id === 'threshold')?.data.annotations?.map(a => a.id)).toEqual(['sub-pin']);
+
+            // A flow card named `jobs:daily` keeps its pin `flow:jobs:daily` even if a separate
+            // `jobs` flow contains an item named `daily`.
+            const flowCardSnap: HarnessSnapshot = {
+                projectName: 'demo',
+                revision: 1,
+                documents: [],
+                flows: [
+                    {
+                        id: 'jobs',
+                        flow: {
+                            name: 'jobs',
+                            inputs: [],
+                            outputs: [],
+                            instances: [{ id: 'daily', kind: 'value', value: '1' }],
+                            wires: [],
+                        },
+                    },
+                    {
+                        id: 'jobs:daily',
+                        flow: {
+                            name: 'jobs:daily',
+                            inputs: [],
+                            outputs: [],
+                            instances: [],
+                            wires: [],
+                        },
+                    },
+                ],
+                notes: [
+                    { id: 'card-pin', title: 'Flow card pin', body: 'Pin on jobs:daily card', attachedTo: 'flow:jobs:daily', mode: 'overlay', author: 'human', status: 'open' },
+                ],
+                layout: {},
+            };
+            const flowCardRoot = buildGraph(flowCardSnap);
+            expect(flowCardRoot.nodes.find(n => n.id === 'flow:jobs:daily')?.data.annotations?.map(a => a.id)).toEqual(['card-pin']);
+            expect(flowCardRoot.nodes.some(n => n.id === 'card-pin')).toBe(false);
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {
@@ -1141,6 +1196,14 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 expect(lastAfterSync?.phase).toBe('forging');
                 expect(lastAfterSync?.nodeIds).toContain('job_a');
                 expect(lastAfterSync?.nodeIds).toContain('job_b');
+
+                // Polling slate_forge_results while jobs are still running preserves nodeIds on halos.
+                events.length = 0;
+                await jobServer.callTool('slate_forge_results', { jobId: subA.jobId });
+                const afterResultsPoll = events[events.length - 1];
+                expect(afterResultsPoll?.phase).toBe('forging');
+                expect(afterResultsPoll?.nodeIds).toContain('job_a');
+                expect(afterResultsPoll?.nodeIds).toContain('job_b');
 
                 // Cancelling job-A must keep job-B's forging halo active (not emit idle).
                 events.length = 0;

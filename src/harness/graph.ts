@@ -1091,9 +1091,10 @@ function attachOverlayAnnotations(
         }
         const matched = overlays.filter(note => {
             if (!note.attachedTo || !matchKeys.has(note.attachedTo)) return false;
-            // Subflow pins (e.g. `flow:main:daily:threshold` for `threshold` in `main:daily`)
-            // must not alias onto an unrelated main-flow item (`daily:threshold` in `main`).
-            if (!flowScope && isPinnedInSubflow(snapshot, note.attachedTo)) return false;
+            // Subflow item pins (e.g. `flow:main:daily:threshold` for `threshold` in `main:daily`)
+            // must not alias onto an unrelated main-flow item (`daily:threshold` in `main`), while
+            // top-level flow cards (e.g. `flow:jobs:daily`) always keep their own flow pins.
+            if (!flowScope && node.data.kind !== 'flow' && isPinnedInSubflow(snapshot, note.attachedTo)) return false;
             return true;
         });
         if (matched.length > 0) {
@@ -1108,6 +1109,9 @@ function isPinnedInSubflow(snapshot: HarnessSnapshot, attachedTo: string | null 
     if (!attachedTo) return false;
     if (attachedTo.startsWith('flow:')) {
         const rest = attachedTo.slice('flow:'.length);
+        // If `rest` itself is an exact flow ID (e.g. flow card `jobs:daily`), it targets that
+        // flow card on root, not an item named `daily` inside another flow `jobs`.
+        if ((snapshot.flows ?? []).some(entry => entry.id === rest)) return false;
         for (const entry of snapshot.flows ?? []) {
             if (entry.id === MAIN_FLOW || !entry.flow) continue;
             const prefix = `${entry.id}:`;
