@@ -614,43 +614,18 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(built.edges.some(e => e.id === 'note:board-1:clamp')).toBe(true);
             expect(built.edges.some(e => e.id === 'note:ov-1:clamp')).toBe(false);
 
-            // estimateNodeSize reserves vertical room for ALL overlay annotations (open or resolved,
-            // capped at 220px) so unmeasured placement avoids overlap and resolving a note never shifts cards.
+            // Overlays render as floating popovers (position: absolute), so estimateNodeSize and
+            // card layout never shift when annotations are added, resolved, or hidden.
             const baseSize = estimateNodeSize({ data: { ...clampNode!.data, annotations: [] } });
-            const openOneSize = estimateNodeSize({ data: clampNode!.data });
-            expect(openOneSize.height - baseSize.height).toBe(92);
+            expect(estimateNodeSize({ data: clampNode!.data }).height).toBe(baseSize.height);
             const resolvedOnlySize = estimateNodeSize({
                 data: {
                     ...clampNode!.data,
                     annotations: [{ ...clampNode!.data.annotations![0], status: 'resolved' }],
                 },
             });
-            expect(resolvedOnlySize.height).toBe(openOneSize.height);
-            const manyOpenSize = estimateNodeSize({
-                data: {
-                    ...clampNode!.data,
-                    annotations: Array.from({ length: 10 }, (_, i) => ({
-                        ...clampNode!.data.annotations![0],
-                        id: `ov-many-${i}`,
-                    })),
-                },
-            });
-            expect(manyOpenSize.height - baseSize.height).toBe(220);
+            expect(resolvedOnlySize.height).toBe(baseSize.height);
 
-            // When overlayVisibility is 'hidden' or 'badges', buildGraph marks overlayExpanded=false
-            // across root Compose, Map, and subflow scopes so hidden/badge-only notes never shift cards.
-            for (const mode of ['hidden', 'badges'] as const) {
-                const hiddenGraph = buildGraph(snapshot, ROOT_SCOPE, { overlayVisibility: mode });
-                const hiddenClamp = hiddenGraph.nodes.find(n => n.id === 'clamp')!;
-                expect(hiddenClamp.data.overlayExpanded).toBe(false);
-                expect(estimateNodeSize({ data: hiddenClamp.data }).height).toBe(baseSize.height);
-
-                const hiddenMap = buildGraph(snapshot, { view: 'map', flow: null }, { overlayVisibility: mode });
-                const hiddenMapClamp = hiddenMap.nodes.find(n => n.id === 'clamp')!;
-                expect(hiddenMapClamp.data.overlayExpanded).toBe(false);
-                const mapBaseHeight = estimateNodeSize({ data: { ...hiddenMapClamp.data, annotations: [] } }).height;
-                expect(estimateNodeSize({ data: hiddenMapClamp.data }).height).toBe(mapBaseHeight);
-            }
             const subSnap: HarnessSnapshot = {
                 ...snapshot,
                 flows: [{
@@ -670,10 +645,9 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                     { id: 'sub-ov', title: 'Sub', body: 'Check v1', attachedTo: 'flow-item:sub:v1', mode: 'overlay', author: 'human', status: 'resolved' },
                 ],
             };
-            const subBase = buildGraph({ ...subSnap, notes: [] }, { view: 'compose', flow: 'sub' }, { overlayVisibility: 'hidden' });
-            const subHidden = buildGraph(subSnap, { view: 'compose', flow: 'sub' }, { overlayVisibility: 'hidden' });
-            expect(subHidden.nodes.find(n => n.id === 'v1')?.data.overlayExpanded).toBe(false);
-            expect(subHidden.nodes.find(n => n.id === 'v2')?.position).toEqual(subBase.nodes.find(n => n.id === 'v2')?.position);
+            const subBase = buildGraph({ ...subSnap, notes: [] }, { view: 'compose', flow: 'sub' });
+            const subAnnotated = buildGraph(subSnap, { view: 'compose', flow: 'sub' });
+            expect(subAnnotated.nodes.find(n => n.id === 'v2')?.position).toEqual(subBase.nodes.find(n => n.id === 'v2')?.position);
         });
 
         it('manages agent activity auto-expiry default TTL, overlapping replacement, ttlMs=0, idle cancel, and unmount dispose cleanly', () => {

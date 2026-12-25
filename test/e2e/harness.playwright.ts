@@ -750,7 +750,7 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(refComposer).toHaveCount(0);
 
     // Command palette action "Pin overlay note on clamp (C)" opens composer on clamp.
-    await clampNode.click();
+    await clampNode.locator('strong.slate-node__title').click();
     await page.keyboard.press('/');
     const paletteInput = page.getByLabel('Command palette input');
     await paletteInput.fill('Pin overlay note on clamp');

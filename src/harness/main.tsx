@@ -2219,11 +2219,11 @@ function HarnessApp() {
     const [arrangeUndo, setArrangeUndo] = useState<{ scopeKey: string; positions: Record<string, { x: number; y: number }> } | null>(null);
     const [arranging, setArranging] = useState(false);
     const graph = useMemo(() => {
-        const built = buildGraph(snapshot, scope, { overlayVisibility });
+        const built = buildGraph(snapshot, scope);
         if (!highlight) return built;
         return { ...built, nodes: built.nodes.map(node => node.id === highlight || node.data.target === highlight
             ? { ...node, data: { ...node.data, highlighted: true } } : node) };
-    }, [snapshot, scope, highlight, overlayVisibility]);
+    }, [snapshot, scope, highlight]);
     const [nodes, setNodes, onNodesChange] = useNodesState<Node<SlateNodeData>>(graph.nodes);
     const latestNodes = useRef(nodes);
     latestNodes.current = nodes;
