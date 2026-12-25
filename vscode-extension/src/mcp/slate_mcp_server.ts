@@ -1263,17 +1263,13 @@ export class SlateMcpServer {
                         }
                     }
                 }
+                if (attachedTo.startsWith('flow-card:')) {
+                    const flowId = attachedTo.slice('flow-card:'.length);
+                    return flowId && touchedFlowIds.has(flowId) ? 2 : 0;
+                }
                 if (attachedTo.startsWith('flow:')) {
                     const rest = attachedTo.slice('flow:'.length);
                     if (rest && touchedNodeIds.has(`flow:${rest}`)) return 2;
-                    if (rest && !rest.includes(':')) {
-                        try {
-                            const decoded = decodeURIComponent(rest);
-                            if (decoded && touchedFlowIds.has(decoded)) return 2;
-                        } catch {
-                            return 0;
-                        }
-                    }
                     for (const flowId of touchedFlowIds) {
                         if (rest.startsWith(`${flowId}:`)) return 1;
                     }

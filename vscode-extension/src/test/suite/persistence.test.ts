@@ -2690,7 +2690,7 @@ suite('Slate native persistence and proposal QA', () => {
             for (const extraTarget of [
                 'flow-item:pipe:norm_step',
                 'flow-item:pipe:repeat_1',
-                'flow:%70ipe',
+                'flow-card:pipe',
                 'pipe',
                 'norm_step',
                 'slate/nodes/normalize.json',
@@ -2708,7 +2708,7 @@ suite('Slate native persistence and proposal QA', () => {
 
             // Reject invalid attachedTo, malformed flow-item percent-encoding, and whitespace-only body.
             await messages();
-            for (const badTarget of ['nonexistent_target', 'flow-item:%ZZ:bad', 'flow-item:pipe:missing', 'flow:%ZZ']) {
+            for (const badTarget of ['nonexistent_target', 'flow-item:%ZZ:bad', 'flow-item:pipe:missing', 'flow-card:', 'flow-card:missing']) {
                 await post({
                     type: 'noteCreate',
                     mode: 'overlay',

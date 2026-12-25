@@ -115,7 +115,7 @@ function isAnnotatableNodeKind(kind: SlateNodeData['kind']): boolean {
 }
 
 function formatFlowTarget(flowId: string): string {
-    return `flow:${encodeURIComponent(flowId)}`;
+    return `flow-card:${flowId}`;
 }
 
 function formatFlowItemTarget(flowId: string, itemId: string): string {
@@ -592,12 +592,21 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
     const canonicalScopedId = formatFlowItemTarget(effectiveFlow, id);
     const legacyScopedId = `flow:${effectiveFlow}:${id}`;
     const activity = overlayCtx?.activeActivity;
+    const isFlowCardOrFlowRef = data.kind === 'flow' || ((data.kind === 'ref' || data.kind === 'instance') && !data.broken && Boolean(data.flowId));
     const isAgentActive = Boolean(
         activity
         && activity.phase !== 'idle'
         && (
-            (activity.nodeIds?.some(nid => nid === id || nid === canonicalScopedId || nid === legacyScopedId || nid === targetId || nid === data.unit?.id || nid === data.target))
-            || (activity.flowId && (data.flowId === activity.flowId || id === `flow:${activity.flowId}`))
+            (activity.nodeIds?.some(nid =>
+                nid === id
+                || nid === canonicalScopedId
+                || nid === legacyScopedId
+                || nid === targetId
+                || nid === data.unit?.id
+                || (!data.flowId && !data.broken && nid === data.target)
+                || (isFlowCardOrFlowRef && data.flowId !== undefined && (nid === `flow:${data.flowId}` || nid === `flow-card:${data.flowId}`))
+            ))
+            || (activity.flowId && isFlowCardOrFlowRef && (data.flowId === activity.flowId || id === `flow:${activity.flowId}`))
         ),
     );
     const annotations = data.annotations ?? [];

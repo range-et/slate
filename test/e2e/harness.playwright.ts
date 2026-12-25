@@ -988,7 +988,7 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     await expect(page.getByTestId('node-annotation-overlay-clamp')).toContainText('Untagged follow-up');
 
     // 6. Pinning on a flow card literally named `flow-item:jobs:daily` posts canonical
-    // `attachedTo: "flow:flow-item%3Ajobs%3Adaily"` and attaches visibly back onto that flow card.
+    // `attachedTo: "flow-card:flow-item:jobs:daily"` and attaches visibly back onto that flow card.
     const trickyFlowNode = page.locator('.react-flow__node[data-id="flow:flow-item:jobs:daily"]');
     await expect(trickyFlowNode).toBeVisible();
     await trickyFlowNode.locator('strong').click();
@@ -1026,7 +1026,7 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
         type: 'noteCreate',
         revision: demoSnapshot.revision + 6,
         mode: 'overlay',
-        attachedTo: 'flow:flow-item%3Ajobs%3Adaily',
+        attachedTo: 'flow-card:flow-item:jobs:daily',
         title: 'Flow card pin check',
         body: 'Flow card pin check',
     });

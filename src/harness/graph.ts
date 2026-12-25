@@ -1046,18 +1046,6 @@ function formatFlowItemTarget(flowId: string, itemId: string): string {
     return `flow-item:${encodeURIComponent(flowId)}:${encodeURIComponent(itemId)}`;
 }
 
-function parseFlowTarget(attachedTo: string): string | null {
-    if (!attachedTo.startsWith('flow:')) return null;
-    const rest = attachedTo.slice('flow:'.length);
-    if (!rest || rest.includes(':')) return null;
-    try {
-        const flowId = decodeURIComponent(rest);
-        return flowId || null;
-    } catch {
-        return null;
-    }
-}
-
 function parseFlowItemTarget(attachedTo: string): { flowId: string; itemId: string } | null {
     if (!attachedTo.startsWith('flow-item:')) return null;
     const rest = attachedTo.slice('flow-item:'.length);
@@ -1081,6 +1069,7 @@ function attachOverlayAnnotations(
     const overlays = (snapshot.notes ?? []).filter(note => note.mode === 'overlay' && Boolean(note.attachedTo));
     if (overlays.length === 0) return attachedIds;
     const exactFlowIds = new Set((snapshot.flows ?? []).map(entry => entry.id));
+    const placeholderIds = new Set((snapshot.placeholders ?? []).map(ph => ph.id));
     const rootOwned = flowScope ? rootOwnedIds(snapshot) : null;
     for (const node of nodes) {
         if (node.data.kind === 'note' || node.data.kind === 'folder' || node.data.kind === 'group') continue;
@@ -1113,30 +1102,42 @@ function attachOverlayAnnotations(
             }
             if (!node.data.broken) {
                 if (node.data.unit?.id) matchKeys.add(node.data.unit.id);
-                if (node.data.target) matchKeys.add(node.data.target);
-                if (node.data.flowId) matchKeys.add(`flow:${node.data.flowId}`);
+                if (node.data.target && !node.data.flowId) matchKeys.add(node.data.target);
+                if (node.data.flowId) {
+                    if (!node.data.flowId.startsWith('flow:') && !node.data.flowId.startsWith('flow-item:') && !node.data.flowId.startsWith('flow-card:')) {
+                        matchKeys.add(node.data.flowId);
+                    }
+                    if (!placeholderIds.has(`flow:${node.data.flowId}`)) {
+                        matchKeys.add(`flow:${node.data.flowId}`);
+                    }
+                }
             }
         } else {
-            matchKeys.add(node.id);
+            if (!(node.data.kind === 'flow' && placeholderIds.has(node.id))) {
+                matchKeys.add(node.id);
+            }
             if (node.data.unit?.id) matchKeys.add(node.data.unit.id);
             if (node.data.placeholder?.id) matchKeys.add(node.data.placeholder.id);
             if (node.data.flowId) {
-                if (!node.data.flowId.startsWith('flow:') && !node.data.flowId.startsWith('flow-item:')) {
+                if (!node.data.flowId.startsWith('flow:') && !node.data.flowId.startsWith('flow-item:') && !node.data.flowId.startsWith('flow-card:')) {
                     matchKeys.add(node.data.flowId);
                 }
-                matchKeys.add(`flow:${node.data.flowId}`);
+                if (!placeholderIds.has(`flow:${node.data.flowId}`)) {
+                    matchKeys.add(`flow:${node.data.flowId}`);
+                }
             }
         }
         const isFlowLocalKind = node.data.kind === 'region' || node.data.kind === 'value' || node.data.kind === 'viewer' || node.data.kind === 'ref' || node.data.kind === 'instance';
+        const isFlowCardOrFlowRef = node.data.kind === 'flow' || ((node.data.kind === 'ref' || node.data.kind === 'instance') && !node.data.broken && Boolean(node.data.flowId));
         const matched = overlays.filter(note => {
             if (!note.attachedTo) return false;
             const parsedItem = parseFlowItemTarget(note.attachedTo);
             if (parsedItem) {
                 return isFlowLocalKind && parsedItem.flowId === effectiveFlow && parsedItem.itemId === node.id;
             }
-            const parsedFlow = parseFlowTarget(note.attachedTo);
-            if (parsedFlow) {
-                return Boolean(node.data.flowId && !node.data.broken && node.data.flowId === parsedFlow);
+            if (note.attachedTo.startsWith('flow-card:')) {
+                const flowId = note.attachedTo.slice('flow-card:'.length);
+                return Boolean(flowId && isFlowCardOrFlowRef && node.data.flowId === flowId);
             }
             if (!matchKeys.has(note.attachedTo)) return false;
             // Subflow item pins (e.g. `flow:main:daily:threshold` for `threshold` in `main:daily`)
@@ -1163,9 +1164,9 @@ function isPinnedInSubflow(snapshot: HarnessSnapshot, attachedTo: string | null 
         return entry.flow.instances.some(inst => inst.id === parsedItem.itemId)
             || (entry.flow.regions?.some(region => region.id === parsedItem.itemId) ?? false);
     }
+    if (attachedTo.startsWith('flow-card:')) return false;
     if (attachedTo.startsWith('flow:')) {
         const rest = attachedTo.slice('flow:'.length);
-        if (!rest.includes(':')) return false;
         // If `rest` itself is an exact flow ID (e.g. flow card `jobs:daily`), it targets that
         // flow card on root, not an item named `daily` inside another flow `jobs`.
         if ((snapshot.flows ?? []).some(entry => entry.id === rest)) return false;

@@ -1305,14 +1305,34 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             const encSub = buildGraph(encSnap, { view: 'compose', flow: 'jobs:daily' });
             expect(encSub.nodes.find(n => n.id === 'threshold')?.data.annotations?.map(a => a.id)).toEqual(['lower-hex']);
 
-            // Flow card canonical targets (`flow:<encFlowId>`) prevent `flow:report` from
-            // aliasing onto another flow literally named `flow:report`, and prevent an orphaned
-            // `flow:jobs%3Adaily` pin from leaking onto item `daily` inside `jobs` after deletion.
+            // Flow card canonical targets (`flow-card:<flowId>`) keep flow cards, regions,
+            // placeholders (including `flow:review`), literal `sub%2Fdaily` vs `sub/daily`,
+            // `report` vs `flow:report`, and deleted colon-named cards completely isolated.
             const flowCardIsolationSnap: HarnessSnapshot = {
                 projectName: 'demo',
                 revision: 1,
                 documents: [],
+                placeholders: [{ id: 'flow:review', name: 'Review placeholder' }],
                 flows: [
+                    {
+                        id: 'main',
+                        flow: {
+                            name: 'main',
+                            inputs: [],
+                            outputs: [],
+                            instances: [],
+                            regions: [{ id: 'loop_worker', kind: 'repeat', bodyFlow: 'worker', maxIterations: 3 }],
+                            wires: [],
+                        },
+                    },
+                    {
+                        id: 'worker',
+                        flow: { name: 'worker', inputs: [], outputs: [], instances: [], wires: [] },
+                    },
+                    {
+                        id: 'review',
+                        flow: { name: 'review', inputs: [], outputs: [], instances: [], wires: [] },
+                    },
                     {
                         id: 'report',
                         flow: { name: 'report', inputs: [], outputs: [], instances: [], wires: [] },
@@ -1320,6 +1340,18 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                     {
                         id: 'flow:report',
                         flow: { name: 'flow:report', inputs: [], outputs: [], instances: [], wires: [] },
+                    },
+                    {
+                        id: 'flow-item:jobs:daily',
+                        flow: { name: 'flow-item:jobs:daily', inputs: [], outputs: [], instances: [], wires: [] },
+                    },
+                    {
+                        id: 'sub/daily',
+                        flow: { name: 'sub/daily', inputs: [], outputs: [], instances: [], wires: [] },
+                    },
+                    {
+                        id: 'sub%2Fdaily',
+                        flow: { name: 'sub%2Fdaily', inputs: [], outputs: [], instances: [], wires: [] },
                     },
                     {
                         id: 'jobs',
@@ -1333,16 +1365,38 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                     },
                 ],
                 notes: [
-                    { id: 'pin-report', title: 'Report', body: 'On report', attachedTo: 'flow:report', mode: 'overlay', author: 'human', status: 'open' },
-                    { id: 'pin-flow-report', title: 'Flow:Report', body: 'On flow:report', attachedTo: 'flow:flow%3Areport', mode: 'overlay', author: 'human', status: 'open' },
-                    { id: 'pin-deleted-jobs-daily', title: 'Deleted card', body: 'Deleted jobs:daily', attachedTo: 'flow:jobs%3Adaily', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-worker', title: 'Worker', body: 'On worker card', attachedTo: 'flow-card:worker', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-placeholder', title: 'Placeholder', body: 'On flow:review placeholder', attachedTo: 'flow:review', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-review-card', title: 'Review card', body: 'On review flow card', attachedTo: 'flow-card:review', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-report', title: 'Report', body: 'On report', attachedTo: 'flow-card:report', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-flow-report', title: 'Flow:Report', body: 'On flow:report', attachedTo: 'flow-card:flow:report', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-flow-item-card', title: 'Flow-item card', body: 'On flow-item:jobs:daily card', attachedTo: 'flow-card:flow-item:jobs:daily', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-sub-slash', title: 'Sub slash', body: 'On sub/daily', attachedTo: 'flow-card:sub/daily', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-sub-pct', title: 'Sub pct', body: 'On sub%2Fdaily', attachedTo: 'flow:sub%2Fdaily', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-deleted-jobs-daily', title: 'Deleted card', body: 'Deleted jobs:daily', attachedTo: 'flow-card:jobs:daily', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-empty-card', title: 'Empty card', body: 'Empty prefix', attachedTo: 'flow-card:', mode: 'overlay', author: 'human', status: 'open' },
                 ],
                 layout: {},
             };
             const isoRoot = buildGraph(flowCardIsolationSnap);
+            // Worker card gets its pin; repeat region referencing `worker` does NOT.
+            expect(isoRoot.nodes.find(n => n.id === 'flow:worker')?.data.annotations?.map(a => a.id)).toEqual(['pin-worker']);
+            expect(isoRoot.nodes.find(n => n.id === 'loop_worker')?.data.annotations).toBeUndefined();
+            // Placeholder `flow:review` keeps `flow:review` while flow card `review` gets `flow-card:review`.
+            const placeholderNode = isoRoot.nodes.find(n => n.data.kind === 'placeholder' && n.id === 'flow:review');
+            const reviewCardNode = isoRoot.nodes.find(n => n.data.kind === 'flow' && n.data.flowId === 'review');
+            expect(placeholderNode?.data.annotations?.map(a => a.id)).toEqual(['pin-placeholder']);
+            expect(reviewCardNode?.data.annotations?.map(a => a.id)).toEqual(['pin-review-card']);
+            // `report` vs `flow:report` vs `flow-item:jobs:daily` stay completely separate.
             expect(isoRoot.nodes.find(n => n.id === 'flow:report')?.data.annotations?.map(a => a.id)).toEqual(['pin-report']);
             expect(isoRoot.nodes.find(n => n.id === 'flow:flow:report')?.data.annotations?.map(a => a.id)).toEqual(['pin-flow-report']);
+            expect(isoRoot.nodes.find(n => n.id === 'flow:flow-item:jobs:daily')?.data.annotations?.map(a => a.id)).toEqual(['pin-flow-item-card']);
+            // Literal `sub%2Fdaily` and `sub/daily` never cross-match.
+            expect(isoRoot.nodes.find(n => n.id === 'flow:sub/daily')?.data.annotations?.map(a => a.id)).toEqual(['pin-sub-slash']);
+            expect(isoRoot.nodes.find(n => n.id === 'flow:sub%2Fdaily')?.data.annotations?.map(a => a.id)).toEqual(['pin-sub-pct']);
+            // Deleted `flow-card:jobs:daily` and empty `flow-card:` remain detached without leaking onto `daily` in `jobs`.
             expect(isoRoot.nodes.some(n => n.id === 'pin-deleted-jobs-daily')).toBe(true);
+            expect(isoRoot.nodes.some(n => n.id === 'pin-empty-card')).toBe(true);
             const isoJobs = buildGraph(flowCardIsolationSnap, { view: 'compose', flow: 'jobs' });
             expect(isoJobs.nodes.find(n => n.id === 'daily')?.data.annotations).toBeUndefined();
         });
@@ -1506,23 +1560,41 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             })).content[0].text);
             expect(reportsFlowRes._pendingAnnotations[0].id).toBe('bare-flow-reports');
 
-            // Encoded canonical flow card pin (`flow:sub%2Fdaily`) also ranks ahead of 12+ unrelated notes.
+            // Canonical `flow-card:sub/daily` ranks ahead of 12+ unrelated notes, stays searchable
+            // by literal `sub/daily` in `slate_find`, and never collides with `sub%2Fdaily`.
             await server.callTool('slate_place_notes', {
-                notes: [{
-                    id: 'enc-nested-flow',
-                    title: 'Nested flow note',
-                    body: 'Check nested flow',
-                    attachedTo: 'flow:sub%2Fdaily',
-                    mode: 'overlay',
-                    author: 'human',
-                    status: 'open',
-                }],
+                notes: [
+                    {
+                        id: 'card-nested-flow',
+                        title: 'Nested flow note',
+                        body: 'Check nested flow',
+                        attachedTo: 'flow-card:sub/daily',
+                        mode: 'overlay',
+                        author: 'human',
+                        status: 'open',
+                    },
+                    {
+                        id: 'card-pct-flow',
+                        title: 'Literal percent flow note',
+                        body: 'Check literal percent flow',
+                        attachedTo: 'flow-card:sub%2Fdaily',
+                        mode: 'overlay',
+                        author: 'human',
+                        status: 'open',
+                    },
+                ],
             });
             const nestedFlowRes = JSON.parse((await server.callTool('slate_wire_flow', {
                 flow: 'sub/daily',
                 instances: [{ id: 'step_a', kind: 'value', value: '9' }],
             })).content[0].text);
-            expect(nestedFlowRes._pendingAnnotations[0].id).toBe('enc-nested-flow');
+            expect(nestedFlowRes._pendingAnnotations[0].id).toBe('card-nested-flow');
+            const findNested = JSON.parse((await server.callTool('slate_find', {
+                scope: 'notes',
+                query: 'sub/daily',
+            })).content[0].text);
+            expect(findNested.notes.map((n: { id: string }) => n.id)).toContain('card-nested-flow');
+            expect(findNested.notes.map((n: { id: string }) => n.id)).not.toContain('card-pct-flow');
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {
