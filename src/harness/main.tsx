@@ -2289,17 +2289,18 @@ function HarnessApp() {
                     // closed-over `nodes` would be the first render's stale list).
                     const allNodes = flow.current?.getNodes() ?? latestNodes.current;
                     const targetNode = resolveFocusTarget(allNodes, target, latestScope.current);
-                    const focusId = targetNode?.id ?? target;
                     setNodes(current => current.map(node => ({
                         ...node,
                         selected: targetNode ? node.id === targetNode.id : false,
                     })));
-                    flow.current?.fitView({
-                        nodes: [{ id: focusId }],
-                        duration: data.duration ?? 300,
-                        maxZoom: data.zoom ?? 1.2,
-                        padding: 0.8,
-                    });
+                    if (targetNode) {
+                        flow.current?.fitView({
+                            nodes: [{ id: targetNode.id }],
+                            duration: data.duration ?? 300,
+                            maxZoom: data.zoom ?? 1.2,
+                            padding: 0.8,
+                        });
+                    }
                 } else if (data.region) {
                     const r = data.region;
                     if (typeof r.width === 'number' && typeof r.height === 'number' && r.width > 0 && r.height > 0) {

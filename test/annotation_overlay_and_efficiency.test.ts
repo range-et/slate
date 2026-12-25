@@ -507,6 +507,74 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(openParsed.notes.map((n: any) => n.id)).toEqual(['n-open']);
         });
 
+        it('covers compact and non-compact slate_find flow and note serialization branches', async () => {
+            const wireWith = await server.callTool('slate_wire_flow', {
+                flow: 'with_ports',
+                inputs: [{ name: 'x', annotation: 'int' }],
+                outputs: [{ name: 'y', annotation: 'int' }],
+                instances: [
+                    { id: 'd1', node: 'double' },
+                    { id: 'd2', node: 'double' },
+                ],
+                wires: [{ from: 'd1.out', to: 'd2.in:x' }],
+            });
+            expect(wireWith.isError).toBe(false);
+            const wireNo = await server.callTool('slate_wire_flow', {
+                flow: 'no_ports',
+                instances: [{ id: 'v1', kind: 'value', value: '1' }],
+            });
+            expect(wireNo.isError).toBe(false);
+
+            const compactFlows = JSON.parse((await server.callTool('slate_find', { scope: 'flows', compact: true })).content[0].text);
+            const cWith = compactFlows.flows.find((f: any) => f.id === 'with_ports');
+            const cEmpty = compactFlows.flows.find((f: any) => f.id === 'no_ports');
+            expect(cWith).toEqual({ id: 'with_ports', inputs: ['x'], outputs: ['y'], instanceCount: 2, wireCount: 1 });
+            expect('name' in cWith).toBe(false);
+            expect('path' in cWith).toBe(false);
+            expect(cEmpty).toEqual({ id: 'no_ports', instanceCount: 1, wireCount: 0 });
+            expect('inputs' in cEmpty).toBe(false);
+            expect('outputs' in cEmpty).toBe(false);
+
+            const fullFlows = JSON.parse((await server.callTool('slate_find', { scope: 'flows', compact: false })).content[0].text);
+            const fEmpty = fullFlows.flows.find((f: any) => f.id === 'no_ports');
+            expect(fEmpty.name).toBe('no_ports');
+            expect(fEmpty.path).toBe('slate/flows/no_ports.json');
+            expect(fEmpty.inputs).toEqual([]);
+            expect(fEmpty.outputs).toEqual([]);
+
+            await server.callTool('slate_place_notes', {
+                notes: [
+                    { id: 'n-pos', title: 'Positioned', body: 'Has coords', attachedTo: 'clamp', mode: 'overlay', author: 'human', status: 'open', tag: 'fix', position: { x: 120, y: 240 } },
+                    { id: 'n-nopos', title: 'Unpositioned', body: 'No coords', attachedTo: null },
+                ],
+            });
+            await server.callTool('slate_place_notes', { replyTo: 'n-pos', body: 'Agent reply' });
+            // Ensure n-pos has coordinates and n-nopos has none so both pos-present and pos-null branches are exercised.
+            const layoutPath = path.join(tmpDir, 'slate', 'layout.json');
+            const rawLayout = JSON.parse(await fs.readFile(layoutPath, 'utf8'));
+            rawLayout.positions['n-pos'] = { x: 120, y: 240 };
+            delete rawLayout.positions['n-nopos'];
+            await fs.writeFile(layoutPath, JSON.stringify(rawLayout, null, 2));
+
+            const compactNotes = JSON.parse((await server.callTool('slate_find', { scope: 'notes', compact: true })).content[0].text);
+            const cnPos = compactNotes.notes.find((n: any) => n.id === 'n-pos');
+            const cnNoPos = compactNotes.notes.find((n: any) => n.id === 'n-nopos');
+            expect(cnPos.position).toEqual({ x: 120, y: 240 });
+            expect(cnPos.mode).toBe('overlay');
+            expect(cnPos.author).toBe('human');
+            expect(cnPos.status).toBe('addressed');
+            expect(cnPos.tag).toBe('fix');
+            expect(cnPos.replies).toHaveLength(1);
+            expect('position' in cnNoPos).toBe(false);
+
+            const fullNotes = JSON.parse((await server.callTool('slate_find', { scope: 'notes', compact: false })).content[0].text);
+            const fnPos = fullNotes.notes.find((n: any) => n.id === 'n-pos');
+            const fnNoPos = fullNotes.notes.find((n: any) => n.id === 'n-nopos');
+            expect(fnPos.position).toEqual({ x: 120, y: 240 });
+            expect('position' in fnNoPos).toBe(true);
+            expect(fnNoPos.position).toBeNull();
+        });
+
         it('reports MCP payload token estimates in slate_usage including failed and unknown tool calls', async () => {
             await server.callTool('slate_find', { scope: 'nodes', compact: true });
             const failed = await server.callTool('slate_find', { scope: 'nodes', limit: 0 });
@@ -1448,6 +1516,7 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                             instances: [
                                 { id: 'threshold_val', kind: 'value', value: '5' },
                                 { id: 'flow-card:orphan', kind: 'value', value: '9' },
+                                { id: 'flow-item:main:missing', kind: 'value', value: '4' },
                                 { id: 'flow-item:review:step', kind: 'value', value: '3' },
                                 { id: 'call_report', node: 'report' },
                                 { id: 'call_prefixed', node: 'flow-item:review' },
@@ -1539,10 +1608,12 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(resolveFocusTarget(composeRoot.nodes, 'placeholder:ph-valid', ROOT_SCOPE)?.id).toBe('ph-valid');
             expect(resolveFocusTarget(composeRoot.nodes, 'placeholder:missing', ROOT_SCOPE)).toBeUndefined();
 
-            // flow-item: resolves flow-local item in Compose, does NOT select same-named callable in Map view,
+            // flow-item: resolves flow-local item in Compose, falls back to same-scope literal ID when
+            // itemId is absent (`flow-item:main:missing`), does NOT select same-named callable in Map view,
             // does NOT fall back to an unrelated main-flow value when out of scope, and falls through to normal
             // lookup when the target has no second separator (e.g. valid flow name `flow-item:review`).
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:threshold_val', ROOT_SCOPE)?.id).toBe('threshold_val');
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:missing', ROOT_SCOPE)?.id).toBe('flow-item:main:missing');
             expect(resolveFocusTarget(mapRoot.nodes, 'flow-item:main:threshold', { view: 'map', flow: null })).toBeUndefined();
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:review:step', ROOT_SCOPE)).toBeUndefined();
             expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:review', ROOT_SCOPE)?.id).toBe('call_prefixed');
