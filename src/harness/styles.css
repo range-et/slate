@@ -1921,6 +1921,10 @@ button, input, textarea, select { font: inherit; }
 .slate-node__overlay.slate-node__overlay--composing {
     z-index: 1200;
 }
+.slate-node__overlay:focus-visible {
+    outline: 2px solid var(--strata-info);
+    outline-offset: 1px;
+}
 .slate-node__overlay--addressed {
     border-color: var(--strata-info);
 }

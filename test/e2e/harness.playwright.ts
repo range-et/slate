@@ -1588,9 +1588,16 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await page.mouse.move(letterCard.x + letterCard.width / 2, letterCard.y + 10);
     await page.mouse.down();
     await page.mouse.move(letterCard.x + letterCard.width / 2 + 90, letterCard.y + 70, { steps: 8 });
-    await expectUnder('placeholder-letter'); // mid-drag
+    const dragged = (await node('placeholder-letter').boundingBox())!;
+    expect(dragged.x - letterCard.x).toBeGreaterThan(60);
+    expect(dragged.y - letterCard.y).toBeGreaterThan(40);
+    await expectUnder('placeholder-letter'); // mid-drag, at the moved position
     await page.mouse.move(letterCard.x + letterCard.width / 2, letterCard.y + 10, { steps: 8 });
     await page.mouse.up();
+    const restored = (await node('placeholder-letter').boundingBox())!;
+    // Dragged back near its start (React Flow's drag threshold leaves a small offset).
+    expect(Math.abs(restored.x - letterCard.x)).toBeLessThan(20);
+    expect(Math.abs(restored.y - letterCard.y)).toBeLessThan(20);
     await expectUnder('placeholder-letter');
 
     // 1. Class frame editor above a selected card (Greptile: "Cards cover class note editors").
@@ -1684,25 +1691,65 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await node('scoring/normalize_score').locator('strong.slate-node__title').click();
     expect(await zOf(letterOverlay)).toBe('50');
 
+    // 3b. Keyboard: a thread opened from its badge with Enter takes focus (it lives outside the card's tab
+    // order), Tab walks its controls instead of jumping to the next card, and Escape returns to the badge.
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
+    await expect(letterOverlay).toHaveCount(0);
+    const letterBadge = page.getByTestId('node-annotation-badge-placeholder-letter');
+    await letterBadge.focus();
+    await page.keyboard.press('Enter');
+    await expect(letterOverlay).toBeFocused();
+    expect(await zOf(letterOverlay)).toBe('1100');
+    await page.keyboard.press('Tab');
+    await expect(letterOverlay.getByRole('button', { name: 'Reply to annotation' })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(letterOverlay.getByRole('button', { name: 'Resolve annotation' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(letterBadge).toBeFocused();
+    await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
+    // A mouse click on the badge toggles the thread without moving focus into it.
+    await letterBadge.click();
+    await expect(letterOverlay).toHaveCount(0);
+    await letterBadge.click();
+    await expect(letterOverlay).toBeVisible();
+    await expect(letterOverlay).not.toBeFocused();
+    await letterBadge.click();
+    await page.keyboard.press('o');
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');
+
     // 4. Animated fits (palette "Fit view", duration 300) animate normally but jump instantly under reduced motion.
+    /** Run palette "Fit view" while recording the viewport transform on every animation frame; returns the
+     * distinct transforms seen, from the pre-fit view to the settled view (settled = 30 unchanged frames). */
     const fitFromPalette = async () => {
         await page.mouse.move(640, 500);
         await page.mouse.wheel(0, 300);
         await page.keyboard.press('Control+k');
         await page.getByRole('listbox', { name: 'Commands' }).waitFor();
         await page.keyboard.type('Fit view');
-        const before = await viewportTransform();
+        await page.evaluate(() => {
+            const el = document.querySelector<HTMLElement>('.react-flow__viewport')!;
+            const rec = { seen: [el.style.transform], still: 0 };
+            (window as unknown as { __fitRec: typeof rec }).__fitRec = rec;
+            const tick = () => {
+                const t = el.style.transform;
+                if (t === rec.seen[rec.seen.length - 1]) rec.still += 1;
+                else { rec.seen.push(t); rec.still = 0; }
+                if (rec.still < 30 || rec.seen.length === 1) requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+        });
         await page.keyboard.press('Enter');
-        await page.waitForTimeout(60);
-        const early = await viewportTransform();
-        await page.waitForTimeout(600);
-        return { before, early, settled: await viewportTransform() };
+        await expect.poll(() => page.evaluate(() => {
+            const rec = (window as unknown as { __fitRec: { seen: string[]; still: number } }).__fitRec;
+            return rec.seen.length > 1 && rec.still >= 30;
+        })).toBe(true);
+        return page.evaluate(() => (window as unknown as { __fitRec: { seen: string[] } }).__fitRec.seen);
     };
-    const animated = await fitFromPalette();
-    expect(animated.settled).not.toBe(animated.before);
-    expect(animated.early).not.toBe(animated.settled);
+    // Animated: the view passes through intermediate transforms on its way to the fit.
+    expect((await fitFromPalette()).length).toBeGreaterThan(2);
+    // Reduced motion: it jumps straight from the old view to the fit.
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    const instant = await fitFromPalette();
-    expect(instant.settled).not.toBe(instant.before);
-    expect(instant.early).toBe(instant.settled);
+    expect(await fitFromPalette()).toHaveLength(2);
 });

@@ -2850,6 +2850,7 @@ suite('Slate native persistence and proposal QA', () => {
             // noteUpdate attachment changes: omitted keeps, a different valid target re-attaches,
             // and null, unknown, or non-string targets detach. Each write stamps updatedAt on overlays.
             const attachedAfter = async (attachedTo: unknown, omit = false) => {
+                const startedAt = Date.now();
                 await post({
                     type: 'noteUpdate',
                     noteId: unitNote.id,
@@ -2861,7 +2862,8 @@ suite('Slate native persistence and proposal QA', () => {
                 assert.ok(result.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(result));
                 assert.ok(!result.some(m => m.type === 'selectUnit'), 'overlay edits never move the canvas selection');
                 const note = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id);
-                assert.ok(typeof note?.updatedAt === 'string');
+                // A fresh stamp from this edit, not the creation/earlier-edit stamp carried over by `...prev`.
+                assert.ok(Date.parse(note?.updatedAt) >= startedAt, `stale updatedAt ${note?.updatedAt} < ${new Date(startedAt).toISOString()}`);
                 return note?.attachedTo;
             };
             assert.equal(await attachedAfter(undefined, true), 'normalize');

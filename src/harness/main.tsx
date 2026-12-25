@@ -178,6 +178,11 @@ function NodeAnnotationOverlay({
     const [tag, setTag] = useState<NoteTag | undefined>(undefined);
     const [replyingId, setReplyingId] = useState<string | null>(null);
     const [replyDraft, setReplyDraft] = useState('');
+    const badgeRef = useRef<HTMLButtonElement>(null);
+    const threadRef = useRef<HTMLDivElement>(null);
+    // The thread lives in the viewport portal, outside the card's tab order, so a keyboard-opened
+    // thread takes focus itself; Escape hands focus back to the badge.
+    const focusThreadOnOpen = useRef(false);
 
     useEffect(() => {
         setDraft('');
@@ -197,6 +202,12 @@ function NodeAnnotationOverlay({
     const addressedCount = annotations.filter(a => a.status === 'addressed').length;
     const badgeVariant = openCount > 0 ? 'open' : addressedCount > 0 ? 'addressed' : 'resolved';
     const showBody = composerOpen || (overlayVisibility !== 'hidden' && annotations.length > 0 && threadExpanded);
+
+    useEffect(() => {
+        if (!showBody || !focusThreadOnOpen.current) return;
+        focusThreadOnOpen.current = false;
+        threadRef.current?.focus({ preventScroll: true });
+    }, [showBody]);
 
     const submitNew = () => {
         const text = draft.trim();
@@ -224,7 +235,11 @@ function NodeAnnotationOverlay({
                         className={`slate-node__pin-btn slate-node__pin-btn--${badgeVariant}`}
                         data-testid={`node-annotation-badge-${nodeId}`}
                         title={`${annotations.length} overlay note(s) (${openCount} open) — click to toggle`}
-                        onClick={onToggleThread}
+                        ref={badgeRef}
+                        onClick={e => {
+                            focusThreadOnOpen.current = e.detail === 0 && !showBody;
+                            onToggleThread();
+                        }}
                     >
                         ✎ {annotations.length}
                     </button>
@@ -247,6 +262,10 @@ function NodeAnnotationOverlay({
                 // a class frame above its own child methods.
                 <ViewportPortal>
                     <div
+                        ref={threadRef}
+                        tabIndex={-1}
+                        role="group"
+                        aria-label={`Annotations on ${targetId}`}
                         className={`slate-node__overlay slate-node__overlay--${badgeVariant} ${composerOpen ? 'slate-node__overlay--composing' : isActiveThread || ownerSelected ? 'slate-node__overlay--active' : ''} nodrag nopan nowheel`}
                         data-testid={`node-annotation-overlay-${nodeId}`}
                         style={{ transform: `translate(${placement.x - 1}px, ${placement.y + placement.height + 6}px)`, width: placement.width + 2 }}
@@ -254,11 +273,11 @@ function NodeAnnotationOverlay({
                         onClick={e => e.stopPropagation()}
                         onDoubleClick={e => e.stopPropagation()}
                         onKeyDown={e => {
-                            if (e.key === 'Escape' && composerOpen) {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                onCloseComposer();
-                            }
+                            if (e.key !== 'Escape') return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (composerOpen) onCloseComposer();
+                            else badgeRef.current?.focus({ preventScroll: true });
                         }}
                     >
                         {annotations.map(note => {

@@ -34,6 +34,19 @@ import {
 import { MCP_SCHEMA_TOKENS_EST, MCP_TOOLS, SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
 import { applyPointDelta, mergeBoardNotes, mergeFlowPositions, mergeLayouts, parseLayout, serializeLayout, type SlateLayout } from '../vscode-extension/src/slate_model';
 
+/** Independent reference decoder: the canonical `flow-item:<enc flow>:<enc item>` form of a target, or null when malformed. */
+function decodeTargetOrNull(target: string): string | null {
+    const match = /^flow-item:([^:]+):(.+)$/.exec(target);
+    if (!match) return null;
+    try {
+        const flow = decodeURIComponent(match[1]);
+        const item = decodeURIComponent(match[2]);
+        return flow && item ? `flow-item:${encodeURIComponent(flow)}:${encodeURIComponent(item)}` : null;
+    } catch {
+        return null;
+    }
+}
+
 describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
     let tmpDir: string;
     let server: SlateMcpServer;
@@ -2618,6 +2631,72 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(fitBounds).toHaveBeenCalledTimes(1);
             expect(fitBounds).toHaveBeenCalledWith(boundsWithBottom, { padding: 0.2, duration: 300 });
             expect(fitView).toHaveBeenCalledTimes(1);
+        });
+
+        it('flow-item targets attach, focus, and match activity on exactly their own node for arbitrary ids (seeded fast-check)', () => {
+            // Ids drawn from the characters that broke earlier encodings: separators, percent signs, slashes, unicode.
+            const idArb = fc.string({ unit: fc.constantFrom('a', 'b', '2', 'F', ':', '%', '/', ' ', 'é'), minLength: 1, maxLength: 8 });
+            fc.assert(
+                fc.property(idArb, idArb, fc.uniqueArray(idArb, { minLength: 2, maxLength: 4 }), (flowId, otherFlow, itemIds) => {
+                    fc.pre(flowId !== otherFlow && flowId !== 'main' && otherFlow !== 'main');
+                    const [target] = itemIds;
+                    const pin = formatFlowItemTarget(flowId, target);
+                    const values = (ids: string[]) => ids.map(id => ({ id, kind: 'value' as const, value: '1' }));
+                    const snapshot: HarnessSnapshot = {
+                        projectName: 'p',
+                        revision: 1,
+                        documents: [],
+                        layout: {},
+                        flows: [
+                            { id: flowId, flow: { name: flowId, inputs: [], outputs: [], instances: values(itemIds), wires: [] } },
+                            // The same local id in another flow must never pick up the pin.
+                            { id: otherFlow, flow: { name: otherFlow, inputs: [], outputs: [], instances: values([target]), wires: [] } },
+                        ],
+                        notes: [{ id: 'pin', title: 't', body: 'b', attachedTo: pin, mode: 'overlay', author: 'human', status: 'open' }],
+                    };
+                    const scope = { view: 'compose' as const, flow: flowId };
+                    const otherScope = { view: 'compose' as const, flow: otherFlow };
+                    const graph = buildGraph(snapshot, scope);
+                    const other = buildGraph(snapshot, otherScope);
+                    const items = graph.nodes.filter(n => itemIds.includes(n.id));
+                    expect(items.map(n => n.id).sort()).toEqual([...itemIds].sort());
+                    for (const node of items) {
+                        expect(node.data.annotations?.map(a => a.id) ?? []).toEqual(node.id === target ? ['pin'] : []);
+                        expect(annotationTargetForNode(node.id, node.data, flowId)).toBe(formatFlowItemTarget(flowId, node.id));
+                        const activity: AgentActivityEvent = { phase: 'stubbing', nodeIds: [pin] };
+                        expect(isNodeActiveForActivity(node.id, node.data, flowId, annotationTargetForNode(node.id, node.data, flowId), activity))
+                            .toBe(node.id === target);
+                    }
+                    const otherTarget = other.nodes.find(n => n.id === target)!;
+                    expect(otherTarget.data.annotations ?? []).toEqual([]);
+                    expect(isNodeActiveForActivity(target, otherTarget.data, otherFlow, annotationTargetForNode(target, otherTarget.data, otherFlow), { phase: 'stubbing', nodeIds: [pin] })).toBe(false);
+                    expect(resolveFocusTarget(graph.nodes, pin, scope)?.id).toBe(target);
+                    expect(resolveFocusTarget(other.nodes, pin, otherScope)).toBeUndefined();
+                }),
+                { seed: 20261225, numRuns: 100 },
+            );
+        });
+
+        it('malformed flow-item targets never throw and never resolve to the wrong node (seeded fast-check)', () => {
+            const nodes = buildGraph({
+                projectName: 'p',
+                revision: 1,
+                documents: [],
+                layout: {},
+                flows: [{ id: 'f', flow: { name: 'f', inputs: [], outputs: [], instances: [{ id: 'x', kind: 'value', value: '1' }, { id: '%', kind: 'value', value: '2' }], wires: [] } }],
+            }, { view: 'compose', flow: 'f' }).nodes;
+            const valueNode = nodes.find(n => n.id === 'x')!;
+            fc.assert(
+                fc.property(fc.string({ unit: fc.constantFrom('f', 'x', ':', '%', 'E', '0', 'A', '2', '5'), maxLength: 10 }), suffix => {
+                    const target = `flow-item:${suffix}`;
+                    const found = resolveFocusTarget(nodes, target, { view: 'compose', flow: 'f' });
+                    // Anything it resolves must be the node whose canonical target this string is.
+                    if (found) expect(formatFlowItemTarget('f', found.id)).toBe(decodeTargetOrNull(target) ?? 'unreachable');
+                    const active = isNodeActiveForActivity('x', valueNode.data, 'f', 'flow-item:f:x', { phase: 'stubbing', nodeIds: [target] });
+                    expect(active).toBe(decodeTargetOrNull(target) === 'flow-item:f:x');
+                }),
+                { seed: 20261225, numRuns: 300 },
+            );
         });
 
         it('prefersReducedMotion reads the media query and fitCanvasWithOverlays zeroes animated fits under it', () => {
