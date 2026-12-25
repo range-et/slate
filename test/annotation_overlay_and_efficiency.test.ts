@@ -2,7 +2,7 @@ import * as fs from 'fs/promises';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildGraph } from '../src/harness/graph';
 import type { AgentActivityEvent, BoardNote, HarnessSnapshot } from '../vscode-extension/src/harness_protocol';
@@ -262,6 +262,108 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(merged).toHaveLength(1);
             expect(merged[0].status).toBe('open');
             expect((merged[0].replies ?? []).map(r => r.id)).toEqual(['r0', 'r-human-2', 'r-agent-2']);
+        });
+
+        it('validates all parseBoardNote metadata, reply filtering, defaults, and rejection branches', () => {
+            const rawLayout = JSON.stringify({
+                positions: {},
+                notes: [
+                    // Rejected invalid note entries
+                    null,
+                    'not-an-object',
+                    { id: 123, title: 'Bad id', body: 'x', attachedTo: null },
+                    { id: 'bad-title', title: 99, body: 'x', attachedTo: null },
+                    { id: 'bad-body', title: 'T', body: false, attachedTo: null },
+                    { id: 'bad-target', title: 'T', body: 'B', attachedTo: 42 },
+                    { id: 'undef-target', title: 'T', body: 'B' },
+                    // Valid note with invalid optional metadata, blank timestamps, and empty replies
+                    {
+                        id: 'invalid-meta',
+                        title: 'Meta',
+                        body: 'Body',
+                        attachedTo: null,
+                        mode: 'floating',
+                        author: 'bot',
+                        status: 'archived',
+                        tag: 'urgent',
+                        replies: [],
+                        createdAt: '',
+                        updatedAt: '',
+                    },
+                    // Valid note whose replies contain only invalid entries (suppressed to undefined) and non-string timestamps
+                    {
+                        id: 'only-bad-replies',
+                        title: 'Bad replies',
+                        body: 'Body',
+                        attachedTo: 'clamp',
+                        mode: 'board',
+                        author: 'agent',
+                        status: 'resolved',
+                        tag: 'keep',
+                        replies: [null, 'str', { id: 1, body: 'no' }, { id: 'r-no-body' }],
+                        createdAt: 123,
+                        updatedAt: null,
+                    },
+                    // Valid note with mixed replies testing filtering and defaults (author='human', createdAt='')
+                    {
+                        id: 'mixed-replies',
+                        title: 'Mixed',
+                        body: 'Body',
+                        attachedTo: 'clamp',
+                        mode: 'overlay',
+                        replies: [
+                            null,
+                            { body: 'missing id' },
+                            { id: 'r-valid', author: 'agent', body: 'Fixed', createdAt: '2026-12-25T00:00:00.000Z' },
+                            { id: 'r-default-author', author: 'unknown', body: 'Fallback author', createdAt: '2026-12-25T00:01:00.000Z' },
+                            { id: 'r-missing-fields', body: 'Missing author & ts', createdAt: 999 },
+                        ],
+                    },
+                    // Valid note with non-array replies
+                    {
+                        id: 'non-array-replies',
+                        title: 'Non-array',
+                        body: 'Body',
+                        attachedTo: 'clamp',
+                        replies: 'oops',
+                    },
+                ],
+            });
+            const parsed = parseLayout(rawLayout);
+            expect(parsed.notes.map(n => n.id)).toEqual([
+                'invalid-meta',
+                'only-bad-replies',
+                'mixed-replies',
+                'non-array-replies',
+            ]);
+
+            const invalidMeta = parsed.notes[0];
+            expect(invalidMeta.attachedTo).toBeNull();
+            expect(invalidMeta.mode).toBeUndefined();
+            expect(invalidMeta.author).toBeUndefined();
+            expect(invalidMeta.status).toBeUndefined();
+            expect(invalidMeta.tag).toBeUndefined();
+            expect(invalidMeta.replies).toBeUndefined();
+            expect(invalidMeta.createdAt).toBeUndefined();
+            expect(invalidMeta.updatedAt).toBeUndefined();
+
+            const onlyBadReplies = parsed.notes[1];
+            expect(onlyBadReplies.mode).toBe('board');
+            expect(onlyBadReplies.author).toBe('agent');
+            expect(onlyBadReplies.status).toBe('resolved');
+            expect(onlyBadReplies.tag).toBe('keep');
+            expect(onlyBadReplies.replies).toBeUndefined();
+            expect(onlyBadReplies.createdAt).toBeUndefined();
+            expect(onlyBadReplies.updatedAt).toBeUndefined();
+
+            const mixed = parsed.notes[2];
+            expect(mixed.replies).toEqual([
+                { id: 'r-valid', author: 'agent', body: 'Fixed', createdAt: '2026-12-25T00:00:00.000Z' },
+                { id: 'r-default-author', author: 'human', body: 'Fallback author', createdAt: '2026-12-25T00:01:00.000Z' },
+                { id: 'r-missing-fields', author: 'human', body: 'Missing author & ts', createdAt: '' },
+            ]);
+
+            expect(parsed.notes[3].replies).toBeUndefined();
         });
     });
 
@@ -1155,8 +1257,9 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             const jobsSub = buildGraph(flowCardSnap, { view: 'compose', flow: 'jobs' });
             expect(jobsSub.nodes.find(n => n.id === 'daily')?.data.annotations?.map(a => a.id)).toEqual(['item-pin']);
 
-            // Lowercase hex percent-encoding (`%3a`), malformed encoding (`%ZZ`), and root items
-            // literally named `flow-item:jobs:daily` are handled deterministically without loss.
+            // Lowercase hex percent-encoding (`%3a`), malformed encoding (`%ZZ`), and orphaned
+            // scoped addresses (`flow-item:jobs:daily` after `daily` is removed from `jobs`) never
+            // move onto an unrelated main-flow value literally named `flow-item:jobs:daily`.
             const encSnap: HarnessSnapshot = {
                 projectName: 'demo',
                 revision: 1,
@@ -1187,12 +1290,15 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                     { id: 'lower-hex', title: 'Lower hex', body: 'Encoded with %3a', attachedTo: 'flow-item:jobs%3adaily:threshold', mode: 'overlay', author: 'human', status: 'open' },
                     { id: 'bad-hex', title: 'Bad hex', body: 'Malformed percent', attachedTo: 'flow-item:%ZZ:threshold', mode: 'overlay', author: 'human', status: 'open' },
                     { id: 'root-tricky', title: 'Root tricky', body: 'Main item named flow-item', attachedTo: 'flow-item:main:flow-item%3Ajobs%3Adaily', mode: 'overlay', author: 'human', status: 'open' },
-                    { id: 'root-tricky-bare', title: 'Root tricky bare', body: 'Legacy bare ID match', attachedTo: 'flow-item:jobs:daily', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'orphaned-scoped', title: 'Orphaned scoped', body: 'Deleted daily in jobs', attachedTo: 'flow-item:jobs:daily', mode: 'overlay', author: 'human', status: 'open' },
                 ],
                 layout: {},
             };
             const encRoot = buildGraph(encSnap);
-            expect(encRoot.nodes.find(n => n.id === 'flow-item:jobs:daily')?.data.annotations?.map(a => a.id).sort()).toEqual(['root-tricky', 'root-tricky-bare']);
+            // Only the canonical `flow-item:main:...` pin attaches to the literal main-flow value;
+            // the orphaned `flow-item:jobs:daily` stays detached rather than hijacking it.
+            expect(encRoot.nodes.find(n => n.id === 'flow-item:jobs:daily')?.data.annotations?.map(a => a.id)).toEqual(['root-tricky']);
+            expect(encRoot.nodes.some(n => n.id === 'orphaned-scoped')).toBe(true);
             expect(encRoot.nodes.some(n => n.id === 'lower-hex')).toBe(false);
             // Malformed flow-item encoding falls back visibly to an unattached board card instead of vanishing.
             expect(encRoot.nodes.some(n => n.id === 'bad-hex')).toBe(true);
@@ -1339,6 +1445,25 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 instances: [{ id: 'step_0', kind: 'value', value: '1' }],
             })).content[0].text);
             expect(flowRunRes._pendingAnnotations[0].id).toMatch(/^flow-jobs-/);
+
+            // When NO callable shares a flow's name (`reports`), a bare `attachedTo: "reports"`
+            // note is unambiguous and IS prioritized ahead of 12+ earlier unrelated notes.
+            await server.callTool('slate_place_notes', {
+                notes: [{
+                    id: 'bare-flow-reports',
+                    title: 'Reports flow note',
+                    body: 'Check reports output format',
+                    attachedTo: 'reports',
+                    mode: 'overlay',
+                    author: 'human',
+                    status: 'open',
+                }],
+            });
+            const reportsFlowRes = JSON.parse((await server.callTool('slate_wire_flow', {
+                flow: 'reports',
+                instances: [{ id: 'val_0', kind: 'value', value: '42' }],
+            })).content[0].text);
+            expect(reportsFlowRes._pendingAnnotations[0].id).toBe('bare-flow-reports');
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {
@@ -1459,34 +1584,60 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 events.length = 0;
                 await jobServer.callTool('slate_place_notes', { id: 'sync-note', title: 'Note', body: 'Done' });
                 expect(events[events.length - 1]?.phase).toBe('idle');
-
-                // Periodic activity heartbeat fires during a slow tool call and stops cleanly on completion.
-                const hbEvents: AgentActivityEvent[] = [];
-                const hbServer = new SlateMcpServer(tmpDir, {
-                    reportActivity: async evt => {
-                        hbEvents.push(evt);
-                        return true;
-                    },
-                }, { isTrusted: true, activityHeartbeatMs: 25 });
-                try {
-                    const origPlace = hbServer.toolPlaceNotes.bind(hbServer);
-                    hbServer.toolPlaceNotes = async a => {
-                        await new Promise(resolve => setTimeout(resolve, 90));
-                        return origPlace(a);
-                    };
-                    await hbServer.callTool('slate_place_notes', { id: 'hb-note', title: 'HB', body: 'Slow', attachedTo: 'clamp' });
-                    const heartbeats = hbEvents.filter(e => e.phase === 'noting' && e.ttlMs === 20000);
-                    expect(heartbeats.length).toBeGreaterThanOrEqual(1);
-                    expect(hbEvents[hbEvents.length - 1]?.phase).toBe('idle');
-                } finally {
-                    hbServer.close();
-                }
             } finally {
                 for (const res of pendingResponses) {
                     try { res.destroy(); } catch { /* ignore */ }
                 }
                 jobServer.close();
                 await new Promise<void>(resolve => fakeLlm.close(() => resolve()));
+            }
+        });
+
+        it('emits periodic activity heartbeats deterministically under fake timers and stops on completion', async () => {
+            vi.useFakeTimers();
+            const hbEvents: AgentActivityEvent[] = [];
+            const hbServer = new SlateMcpServer(tmpDir, {
+                reportActivity: async evt => {
+                    hbEvents.push(evt);
+                    return true;
+                },
+            }, { isTrusted: true, activityHeartbeatMs: 10_000 });
+            try {
+                let markToolEntered!: () => void;
+                const toolEntered = new Promise<void>(resolve => { markToolEntered = resolve; });
+                let releaseTool!: () => void;
+                const toolGate = new Promise<void>(resolve => { releaseTool = resolve; });
+                const origPlace = hbServer.toolPlaceNotes.bind(hbServer);
+                hbServer.toolPlaceNotes = async a => {
+                    markToolEntered();
+                    await toolGate;
+                    return origPlace(a);
+                };
+
+                const callPromise = hbServer.callTool('slate_place_notes', {
+                    id: 'hb-note',
+                    title: 'HB',
+                    body: 'Slow',
+                    attachedTo: 'clamp',
+                });
+                // Wait until callTool has registered the heartbeat interval and entered toolPlaceNotes.
+                await toolEntered;
+                const beforeTicks = hbEvents.length;
+                // Advance frozen clock past two 10s heartbeat intervals while the tool is in flight.
+                await vi.advanceTimersByTimeAsync(20_000);
+                const heartbeatsDuring = hbEvents.slice(beforeTicks).filter(e => e.phase === 'noting' && e.ttlMs === 20000);
+                expect(heartbeatsDuring).toHaveLength(2);
+
+                // Release tool and confirm completion emits idle and cancels the heartbeat interval.
+                releaseTool();
+                await callPromise;
+                expect(hbEvents[hbEvents.length - 1]?.phase).toBe('idle');
+                const countAfterFinish = hbEvents.length;
+                await vi.advanceTimersByTimeAsync(30_000);
+                expect(hbEvents).toHaveLength(countAfterFinish);
+            } finally {
+                hbServer.close();
+                vi.useRealTimers();
             }
         });
     });

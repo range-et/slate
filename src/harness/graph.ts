@@ -1060,18 +1060,6 @@ function parseFlowItemTarget(attachedTo: string): { flowId: string; itemId: stri
     }
 }
 
-function flowItemExists(snapshot: HarnessSnapshot, flowId: string, itemId: string): boolean {
-    const entry = (snapshot.flows ?? []).find(f => f.id === flowId);
-    if (entry?.flow) {
-        if (entry.flow.instances.some(inst => inst.id === itemId)) return true;
-        if (entry.flow.regions?.some(region => region.id === itemId)) return true;
-    }
-    if (flowId === MAIN_FLOW && (snapshot.refs ?? []).some(ref => ref.id === itemId)) {
-        return true;
-    }
-    return false;
-}
-
 function attachOverlayAnnotations(
     snapshot: HarnessSnapshot,
     nodes: Node<SlateNodeData>[],
@@ -1130,14 +1118,7 @@ function attachOverlayAnnotations(
             if (!note.attachedTo) return false;
             const parsedItem = parseFlowItemTarget(note.attachedTo);
             if (parsedItem) {
-                if (isFlowLocalKind && parsedItem.flowId === effectiveFlow && parsedItem.itemId === node.id) {
-                    return true;
-                }
-                // Only block fallback when the decoded flow item actually exists in another scope;
-                // otherwise allow a literal bare ID such as `flow-item:jobs:daily` on root to match.
-                if (flowItemExists(snapshot, parsedItem.flowId, parsedItem.itemId)) {
-                    return false;
-                }
+                return isFlowLocalKind && parsedItem.flowId === effectiveFlow && parsedItem.itemId === node.id;
             }
             if (!matchKeys.has(note.attachedTo)) return false;
             // Subflow item pins (e.g. `flow:main:daily:threshold` for `threshold` in `main:daily`)

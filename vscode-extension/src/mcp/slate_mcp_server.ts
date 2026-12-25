@@ -1226,6 +1226,24 @@ export class SlateMcpServer {
                 return note.author === 'human' || lastReply?.author === 'human';
             });
             if (openHuman.length === 0) return { items: [], overflow: 0 };
+            const touchedFlowIds = new Set<string>();
+            for (const touched of touchedNodeIds) {
+                if (touched.startsWith('flow:')) {
+                    const flowId = touched.slice('flow:'.length);
+                    if (flowId) touchedFlowIds.add(flowId);
+                }
+            }
+            let collidingCallableIds: Set<string> | null = null;
+            if (touchedFlowIds.size > 0 && openHuman.some(n => Boolean(n.attachedTo && touchedFlowIds.has(n.attachedTo)))) {
+                collidingCallableIds = new Set<string>();
+                for (const file of await this.findNodeFiles()) {
+                    const id = nodeIdForPath(file);
+                    if (id) collidingCallableIds.add(id);
+                }
+                for (const placeholder of layout.placeholders ?? []) {
+                    if (placeholder.id) collidingCallableIds.add(placeholder.id);
+                }
+            }
             const touchedRank = (attachedTo: string | null | undefined): number => {
                 if (!attachedTo) return 0;
                 if (touchedNodeIds.has(attachedTo)) return 2;
@@ -1248,11 +1266,12 @@ export class SlateMcpServer {
                 if (attachedTo.startsWith('flow:')) {
                     const rest = attachedTo.slice('flow:'.length);
                     if (rest && touchedNodeIds.has(`flow:${rest}`)) return 2;
-                    for (const touched of touchedNodeIds) {
-                        if (!touched.startsWith('flow:')) continue;
-                        const flowId = touched.slice('flow:'.length);
-                        if (flowId && rest.startsWith(`${flowId}:`)) return 1;
+                    for (const flowId of touchedFlowIds) {
+                        if (rest.startsWith(`${flowId}:`)) return 1;
                     }
+                }
+                if (touchedFlowIds.has(attachedTo) && !(collidingCallableIds?.has(attachedTo) ?? false)) {
+                    return 2;
                 }
                 return 0;
             };

@@ -852,3 +852,172 @@ test('annotation overlay & agent activity accessibility (dark/light themes, redu
     await expect(page.locator('[data-testid^="node-annotation-composer-"]')).toHaveCount(0);
     await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
 });
+
+test('annotation overlays post exact noteCreate, noteReply, noteStatus, and noteDelete messages to VS Code host', async ({ page }) => {
+    await page.addInitScript((initialSnapshot) => {
+        const messages: Array<Record<string, unknown>> = [];
+        let snap = JSON.parse(JSON.stringify(initialSnapshot));
+        let nextNoteSeq = 1;
+        Object.defineProperty(window, '__slateHostMessages', { value: messages });
+        window.acquireVsCodeApi = () => ({
+            postMessage(message: unknown) {
+                const msg = message as Record<string, unknown>;
+                messages.push(msg);
+                const pushSnap = () => {
+                    snap = { ...snap, revision: (snap.revision ?? 0) + 1 };
+                    window.setTimeout(() => window.postMessage({ type: 'snapshot', snapshot: snap }, '*'), 0);
+                };
+                if (msg.type === 'noteCreate') {
+                    const id = `host-note-${nextNoteSeq++}`;
+                    const nowIso = '2026-12-25T00:00:00.000Z';
+                    snap = {
+                        ...snap,
+                        notes: [
+                            ...(snap.notes ?? []),
+                            {
+                                id,
+                                title: msg.title,
+                                body: msg.body,
+                                attachedTo: msg.attachedTo ?? null,
+                                mode: msg.mode,
+                                author: 'human',
+                                status: 'open',
+                                ...(msg.tag ? { tag: msg.tag } : {}),
+                                createdAt: nowIso,
+                                updatedAt: nowIso,
+                            },
+                        ],
+                    };
+                    pushSnap();
+                } else if (msg.type === 'noteReply') {
+                    snap = {
+                        ...snap,
+                        notes: (snap.notes ?? []).map((n: Record<string, unknown>) => (
+                            n.id === msg.noteId
+                                ? {
+                                    ...n,
+                                    status: 'open',
+                                    replies: [
+                                        ...((n.replies as unknown[]) ?? []),
+                                        { id: `reply-${nextNoteSeq++}`, author: 'human', body: msg.body, createdAt: '2026-12-25T00:01:00.000Z' },
+                                    ],
+                                }
+                                : n
+                        )),
+                    };
+                    pushSnap();
+                } else if (msg.type === 'noteStatus') {
+                    snap = {
+                        ...snap,
+                        notes: (snap.notes ?? []).map((n: Record<string, unknown>) => (
+                            n.id === msg.noteId ? { ...n, status: msg.status } : n
+                        )),
+                    };
+                    pushSnap();
+                } else if (msg.type === 'noteDelete') {
+                    snap = {
+                        ...snap,
+                        notes: (snap.notes ?? []).filter((n: Record<string, unknown>) => n.id !== msg.noteId),
+                    };
+                    pushSnap();
+                }
+            },
+        });
+    }, demoSnapshot);
+
+    await page.goto('/harness.html?demo');
+    const clampNode = page.locator('.react-flow__node[data-id="clamp"]');
+    await expect(clampNode).toBeVisible();
+
+    // 1. Create an overlay note with tag 'fix' -> posts noteCreate with exact fields.
+    await clampNode.locator('strong').click();
+    await page.keyboard.press('c');
+    const composer = page.getByTestId('node-annotation-composer-clamp');
+    await expect(composer).toBeVisible();
+    await composer.getByRole('button', { name: 'fix', exact: true }).click();
+    await composer.getByTestId('node-annotation-input').fill('Guard inverted bounds');
+    await composer.getByTestId('node-annotation-input').press('Enter');
+    const overlay = page.getByTestId('node-annotation-overlay-clamp');
+    await expect(overlay).toBeVisible();
+    await expect(overlay).toContainText('Guard inverted bounds');
+
+    // 2. Reply to the host-created note -> posts noteReply.
+    await overlay.getByRole('button', { name: 'Reply to annotation' }).click();
+    const replyInput = overlay.getByPlaceholder('Reply to thread…');
+    await replyInput.fill('Check lower > upper');
+    await replyInput.press('Enter');
+    await expect(overlay).toContainText('Check lower > upper');
+
+    // 3. Resolve and reopen the note -> posts noteStatus('resolved') and noteStatus('open').
+    await overlay.getByRole('button', { name: 'Resolve annotation' }).click();
+    await expect(overlay.getByRole('button', { name: 'Reopen annotation' })).toBeVisible();
+    await overlay.getByRole('button', { name: 'Reopen annotation' }).click();
+    await expect(overlay.getByRole('button', { name: 'Resolve annotation' })).toBeVisible();
+
+    // 4. Delete the note -> posts noteDelete.
+    await overlay.getByRole('button', { name: 'Delete annotation' }).click();
+    await expect(page.getByTestId('node-annotation-overlay-clamp')).toHaveCount(0);
+
+    // 5. Hide overlays, then create an untagged overlay note -> auto-expands and omits `tag` in noteCreate.
+    const overlayToggle = page.getByTestId('overlay-visibility-toggle');
+    await page.keyboard.press('o'); // badges
+    await page.keyboard.press('o'); // hidden
+    await expect(overlayToggle).toContainText('hidden');
+    await clampNode.locator('strong').click();
+    await page.keyboard.press('c');
+    await expect(composer).toBeVisible();
+    await composer.getByTestId('node-annotation-input').fill('Untagged follow-up');
+    await composer.getByTestId('node-annotation-input').press('Enter');
+    await expect(overlayToggle).toContainText('expanded');
+    await expect(page.getByTestId('node-annotation-overlay-clamp')).toContainText('Untagged follow-up');
+
+    const messages = await page.evaluate(
+        () => (window as unknown as { __slateHostMessages: Array<Record<string, unknown>> }).__slateHostMessages,
+    );
+    const noteCreates = messages.filter(m => m.type === 'noteCreate');
+    expect(noteCreates).toHaveLength(2);
+    expect(noteCreates[0]).toEqual({
+        type: 'noteCreate',
+        revision: demoSnapshot.revision,
+        mode: 'overlay',
+        attachedTo: 'clamp',
+        title: 'Guard inverted bounds',
+        body: 'Guard inverted bounds',
+        tag: 'fix',
+    });
+    expect(noteCreates[1]).toEqual({
+        type: 'noteCreate',
+        revision: demoSnapshot.revision + 5,
+        mode: 'overlay',
+        attachedTo: 'clamp',
+        title: 'Untagged follow-up',
+        body: 'Untagged follow-up',
+    });
+    expect('tag' in noteCreates[1]).toBe(false);
+
+    expect(messages.filter(m => m.type === 'noteReply')).toEqual([{
+        type: 'noteReply',
+        revision: demoSnapshot.revision + 1,
+        noteId: 'host-note-1',
+        body: 'Check lower > upper',
+    }]);
+    expect(messages.filter(m => m.type === 'noteStatus')).toEqual([
+        {
+            type: 'noteStatus',
+            revision: demoSnapshot.revision + 2,
+            noteId: 'host-note-1',
+            status: 'resolved',
+        },
+        {
+            type: 'noteStatus',
+            revision: demoSnapshot.revision + 3,
+            noteId: 'host-note-1',
+            status: 'open',
+        },
+    ]);
+    expect(messages.filter(m => m.type === 'noteDelete')).toEqual([{
+        type: 'noteDelete',
+        revision: demoSnapshot.revision + 4,
+        noteId: 'host-note-1',
+    }]);
+});
