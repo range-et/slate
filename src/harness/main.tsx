@@ -128,7 +128,7 @@ interface OverlayContextValue {
     closeComposer(): void;
     activateThread(nodeId: string): void;
     toggleThread(nodeId: string): void;
-    createOverlayNote(targetId: string, body: string, tag?: NoteTag): void;
+    createOverlayNote(nodeId: string, targetId: string, body: string, tag?: NoteTag): void;
     replyToNote(noteId: string, body: string): void;
     setNoteStatus(noteId: string, status: NoteStatus): void;
     deleteNote(noteId: string): void;
@@ -181,15 +181,13 @@ function NodeAnnotationOverlay({
     const [replyingId, setReplyingId] = useState<string | null>(null);
     const [replyDraft, setReplyDraft] = useState('');
     const badgeRef = useRef<HTMLButtonElement>(null);
-    const threadRef = useRef<HTMLDivElement>(null);
     // The thread lives in the viewport portal, outside the card's tab order, so a keyboard-opened
     // thread takes focus itself; Escape hands focus back to the badge.
     const focusThreadOnOpen = useRef(false);
     const { getViewport, setViewport } = useReactFlow();
     /** Focus a thread or badge without browser scrolling, then pan the canvas just enough to show it. */
-    const focusAndReveal = (el: HTMLElement | null) => {
-        const pane = el?.closest('.react-flow');
-        if (!el || !pane) return;
+    const focusAndReveal = (el: HTMLElement) => {
+        const pane = el.closest('.react-flow')!; // threads (via ViewportPortal) and badges render inside it
         el.focus({ preventScroll: true });
         const margin = 12;
         const r = el.getBoundingClientRect();
@@ -220,20 +218,21 @@ function NodeAnnotationOverlay({
     const badgeVariant = openCount > 0 ? 'open' : addressedCount > 0 ? 'addressed' : 'resolved';
     const showBody = composerOpen || (overlayVisibility !== 'hidden' && annotations.length > 0 && threadExpanded);
 
-    useEffect(() => {
-        if (!showBody || !focusThreadOnOpen.current) return;
-        focusThreadOnOpen.current = false;
-        focusAndReveal(threadRef.current);
-    }, [showBody]);
-
     const submitNew = () => {
         const text = draft.trim();
         if (!text) return;
         onCreate(text, tag);
         setDraft('');
         setTag(undefined);
-        // Open the thread so the pinned note shows in it (not only as a badge) once the host saves it.
-        onActivateThread();
+        onCloseComposer();
+    };
+
+    /** Discard the draft. If the card has notes by now (even ones an agent pinned while you drafted),
+     * keep its thread open so they stay visible in Badges mode. */
+    const cancelComposer = () => {
+        setDraft('');
+        setTag(undefined);
+        if (annotations.length > 0) onActivateThread();
         onCloseComposer();
     };
 
@@ -282,7 +281,12 @@ function NodeAnnotationOverlay({
                 // React parent) from treating Enter/Space/Escape inside the thread as select/unselect the card.
                 <ViewportPortal>
                     <div
-                        ref={threadRef}
+                        ref={el => {
+                            if (el && focusThreadOnOpen.current) {
+                                focusThreadOnOpen.current = false;
+                                focusAndReveal(el);
+                            }
+                        }}
                         tabIndex={-1}
                         role="group"
                         aria-label={`Annotations on ${targetId}`}
@@ -297,12 +301,12 @@ function NodeAnnotationOverlay({
                             if (composerOpen) {
                                 e.preventDefault();
                                 e.stopPropagation();
-                                onCloseComposer();
+                                cancelComposer();
                                 return;
                             }
                             // Hand focus back to the badge, and let Escape reach the canvas so it still closes
                             // another card's open editor or exits Annotate mode.
-                            focusAndReveal(badgeRef.current);
+                            focusAndReveal(badgeRef.current!); // a thread without an editor always has its badge
                         }}
                     >
                         {annotations.map(note => {
@@ -405,11 +409,11 @@ function NodeAnnotationOverlay({
                                         onKeyDown={e => {
                                             e.stopPropagation();
                                             if (e.key === 'Enter') { e.preventDefault(); submitNew(); }
-                                            if (e.key === 'Escape') { e.preventDefault(); setDraft(''); setTag(undefined); onCloseComposer(); }
+                                            if (e.key === 'Escape') { e.preventDefault(); cancelComposer(); }
                                         }}
                                     />
                                     <button type="button" className="slate-node__overlay-submit" data-testid="node-annotation-submit" onClick={submitNew}>Pin</button>
-                                    <button type="button" className="slate-node__overlay-cancel" onClick={() => { setDraft(''); setTag(undefined); onCloseComposer(); }}>Esc</button>
+                                    <button type="button" className="slate-node__overlay-cancel" onClick={cancelComposer}>Esc</button>
                                 </div>
                             </div>
                         )}
@@ -797,7 +801,7 @@ function SlateNode({ id, data, selected, positionAbsoluteX, positionAbsoluteY }:
                     onCloseComposer={() => overlayCtx.closeComposer()}
                     onActivateThread={() => overlayCtx.activateThread(id)}
                     onToggleThread={() => overlayCtx.toggleThread(id)}
-                    onCreate={(body, tag) => overlayCtx.createOverlayNote(targetId, body, tag)}
+                    onCreate={(body, tag) => overlayCtx.createOverlayNote(id, targetId, body, tag)}
                     onReply={(noteId, body) => overlayCtx.replyToNote(noteId, body)}
                     onSetStatus={(noteId, status) => overlayCtx.setNoteStatus(noteId, status)}
                     onDelete={noteId => overlayCtx.deleteNote(noteId)}
@@ -2363,7 +2367,10 @@ function HarnessApp() {
                     fitCanvasWithOverlays(flow.current, latestOverlayState.current, { duration: data.duration ?? 300, padding: 0.2 });
                 }
             }
-            if (data.type === 'commandResult') setCommandResult(data.message);
+            if (data.type === 'commandResult') {
+                setCommandResult(data.message);
+                if (!data.ok && data.message.startsWith('NOTE:')) pendingPin.current = null;
+            }
             if (data.type === 'searchResults') {
                 if (latestSearch.current !== null && data.query !== latestSearch.current) return;
                 setSearchQuery(data.query);
@@ -2718,14 +2725,20 @@ function HarnessApp() {
     const endpointOf = (nodeId: string, handle: string | null | undefined) =>
         nodeId === '__input' || nodeId === '__output' ? handle ?? '' : `${nodeId}.${handle ?? 'out'}`;
 
+    const annotationCount = (nodeId: string) => graph.nodes.find(node => node.id === nodeId)?.data.annotations?.length ?? 0;
+    // Pinning opens the card's thread once the saved note arrives, so it shows in Badges mode too. A failed
+    // pin (the host replies `NOTE: …`) or a scope change drops it, so a later agent note shows as a badge.
+    const pendingPin = useRef<{ nodeId: string; count: number } | null>(null);
+    useEffect(() => {
+        const pin = pendingPin.current;
+        if (!pin || annotationCount(pin.nodeId) <= pin.count) return;
+        pendingPin.current = null;
+        setOpenThreadNodeId(pin.nodeId);
+    }, [graph]);
+
     const openOverlayComposer = (nodeId: string) => {
         setAnnotateMode(false);
         setComposerNodeId(nodeId);
-        // Composing on a card that already has notes opens its thread, so it stays visible (badges mode)
-        // after Pin or Esc. A card without notes has no thread to keep; Pin opens one itself.
-        if (graph.nodes.some(node => node.id === nodeId && (node.data.annotations?.length ?? 0) > 0)) {
-            setOpenThreadNodeId(nodeId);
-        }
         setCollapsedNodeIds(cur => {
             if (!cur.has(nodeId)) return cur;
             const next = new Set(cur);
@@ -2745,6 +2758,7 @@ function HarnessApp() {
         setOpenThreadNodeId(null);
         setCollapsedNodeIds(new Set());
         setAnnotateMode(false);
+        pendingPin.current = null;
     }, [scopeKey]);
 
     useEffect(() => {
@@ -2813,6 +2827,8 @@ function HarnessApp() {
                 }
             } else if (event.key === 'Escape' && (composerNodeId || annotateMode)) {
                 event.preventDefault();
+                // Like the editor's own Esc: a card that has notes by now keeps its thread open.
+                if (composerNodeId && annotationCount(composerNodeId) > 0) setOpenThreadNodeId(composerNodeId);
                 setComposerNodeId(null);
                 setAnnotateMode(false);
                 setCommandResult(annotateMode ? 'Exited annotate mode.' : 'Closed note editor.');
@@ -3230,7 +3246,8 @@ function HarnessApp() {
                 setOpenThreadNodeId(cur => cur === nodeId ? null : nodeId);
             }
         },
-        createOverlayNote: (targetId: string, body: string, tag?: NoteTag) => {
+        createOverlayNote: (nodeId: string, targetId: string, body: string, tag?: NoteTag) => {
+            pendingPin.current = { nodeId, count: annotationCount(nodeId) };
             const title = body.slice(0, 48);
             if (overlayVisibility === 'hidden') {
                 setOverlayVisibility('expanded');
