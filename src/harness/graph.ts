@@ -1139,6 +1139,10 @@ function attachOverlayAnnotations(
                 const flowId = note.attachedTo.slice('flow-card:'.length);
                 return Boolean(flowId && isFlowCardOrFlowRef && node.data.flowId === flowId);
             }
+            if (note.attachedTo.startsWith('placeholder:')) {
+                const phId = note.attachedTo.slice('placeholder:'.length);
+                return Boolean(phId && node.data.kind === 'placeholder' && (node.data.placeholder?.id ?? node.id) === phId);
+            }
             if (!matchKeys.has(note.attachedTo)) return false;
             // Subflow item pins (e.g. `flow:main:daily:threshold` for `threshold` in `main:daily`)
             // must not alias onto an unrelated main-flow item (`daily:threshold` in `main`), while
@@ -1164,7 +1168,7 @@ function isPinnedInSubflow(snapshot: HarnessSnapshot, attachedTo: string | null 
         return entry.flow.instances.some(inst => inst.id === parsedItem.itemId)
             || (entry.flow.regions?.some(region => region.id === parsedItem.itemId) ?? false);
     }
-    if (attachedTo.startsWith('flow-card:')) return false;
+    if (attachedTo.startsWith('flow-card:') || attachedTo.startsWith('placeholder:')) return false;
     if (attachedTo.startsWith('flow:')) {
         const rest = attachedTo.slice('flow:'.length);
         // If `rest` itself is an exact flow ID (e.g. flow card `jobs:daily`), it targets that

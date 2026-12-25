@@ -1231,6 +1231,9 @@ export class SlateMcpServer {
                 if (touched.startsWith('flow:')) {
                     const flowId = touched.slice('flow:'.length);
                     if (flowId) touchedFlowIds.add(flowId);
+                } else if (touched.startsWith('flow-card:')) {
+                    const flowId = touched.slice('flow-card:'.length);
+                    if (flowId) touchedFlowIds.add(flowId);
                 }
             }
             let collidingCallableIds: Set<string> | null = null;
@@ -1247,15 +1250,19 @@ export class SlateMcpServer {
             const touchedRank = (attachedTo: string | null | undefined): number => {
                 if (!attachedTo) return 0;
                 if (touchedNodeIds.has(attachedTo)) return 2;
+                if (attachedTo.startsWith('placeholder:')) {
+                    const phId = attachedTo.slice('placeholder:'.length);
+                    return phId && touchedNodeIds.has(phId) ? 2 : 0;
+                }
                 if (attachedTo.startsWith('flow-item:')) {
                     const rest = attachedTo.slice('flow-item:'.length);
                     const sep = rest.indexOf(':');
                     if (sep > 0 && sep < rest.length - 1) {
                         try {
                             const flowId = decodeURIComponent(rest.slice(0, sep));
-                            // Match only when the flow itself (`flow:<flowId>`) was touched, not a
-                            // same-named callable node.
-                            if (flowId && touchedNodeIds.has(`flow:${flowId}`)) {
+                            // Match only when the flow itself (`flow:<flowId>` or `flow-card:<flowId>`)
+                            // was touched, not a same-named callable node.
+                            if (flowId && touchedFlowIds.has(flowId)) {
                                 return 1;
                             }
                         } catch {
@@ -1269,7 +1276,7 @@ export class SlateMcpServer {
                 }
                 if (attachedTo.startsWith('flow:')) {
                     const rest = attachedTo.slice('flow:'.length);
-                    if (rest && touchedNodeIds.has(`flow:${rest}`)) return 2;
+                    if (rest && touchedFlowIds.has(rest)) return 2;
                     for (const flowId of touchedFlowIds) {
                         if (rest.startsWith(`${flowId}:`)) return 1;
                     }

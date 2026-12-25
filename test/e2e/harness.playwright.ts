@@ -652,16 +652,36 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(overlay).toContainText('OPEN');
     await expect(page.getByTestId('copy-open-notes-btn')).toContainText('Copy Notes (1)');
 
-    // Tab while focused on an overlay thread action button moves focus naturally without opening Add node.
+    // Tab, Delete, Backspace, and Shift+A while focused on an overlay thread action button stay
+    // safely scoped to overlay controls (never deleting the node or opening Add node).
     await page.keyboard.press('Tab');
     await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
+    const resolveBtn = overlay.getByRole('button', { name: 'Resolve annotation' });
+    await resolveBtn.focus();
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Shift+A');
+    await expect(clampNode).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
 
-    // 3. Cycle overlay visibility via both O hotkey AND direct topbar Overlays button clicks.
+    // Missing clipboard API reports honest unavailable message without crashing.
+    await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    });
+    await copyBtn.click();
+    await expect(page.locator('.harness-statusbar')).toContainText('Clipboard unavailable — unable to copy open annotations.');
+
+    // 3. Cycle overlay visibility via both O hotkey AND direct topbar Overlays button clicks,
+    // including clicking a node badge in `badges` mode to toggle its single-node thread popup.
     const overlayToggle = page.getByTestId('overlay-visibility-toggle');
     await overlayToggle.click();
     await expect(overlayToggle).toContainText('badges');
     await expect(overlay).toHaveCount(0);
     await expect(page.getByTestId('node-annotation-badge-clamp')).toBeVisible();
+    await page.getByTestId('node-annotation-badge-clamp').click();
+    await expect(overlay).toBeVisible();
+    await page.getByTestId('node-annotation-badge-clamp').click();
+    await expect(overlay).toHaveCount(0);
 
     await overlayToggle.click();
     await expect(overlayToggle).toContainText('hidden');
@@ -857,11 +877,33 @@ test('annotation overlay & agent activity accessibility (dark/light themes, redu
 test('annotation overlays post exact noteCreate, noteReply, noteStatus, and noteDelete messages to VS Code host', async ({ page }) => {
     const hostSnapshot = {
         ...demoSnapshot,
+        placeholders: [
+            ...(demoSnapshot.placeholders ?? []),
+            { id: 'flow-card:review', name: 'Review placeholder' },
+        ],
+        refs: [
+            ...(demoSnapshot.refs ?? []),
+            { id: 'ref-missing-fn', target: 'missing_fn' },
+        ],
         flows: [
-            ...(demoSnapshot.flows ?? []),
+            ...(demoSnapshot.flows ?? []).map(entry => entry.id === 'main' && entry.flow ? {
+                ...entry,
+                flow: {
+                    ...entry.flow,
+                    instances: [
+                        ...entry.flow.instances,
+                        { id: 'flow-card:report', kind: 'value' as const, value: '7' },
+                        { id: 'call_report', node: 'report' },
+                    ],
+                },
+            } : entry),
             {
                 id: 'flow-item:jobs:daily',
                 flow: { name: 'flow-item:jobs:daily', inputs: [], outputs: [], instances: [], wires: [] },
+            },
+            {
+                id: 'review',
+                flow: { name: 'review', inputs: [], outputs: [], instances: [], wires: [] },
             },
         ],
     };
@@ -999,11 +1041,95 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     await trickyComposer.getByTestId('node-annotation-input').press('Enter');
     await expect(page.getByTestId('node-annotation-overlay-flow:flow-item:jobs:daily')).toContainText('Flow card pin check');
 
+    // 7. Pinning on a placeholder literally named `flow-card:review` posts canonical
+    // `attachedTo: "placeholder:flow-card:review"` and attaches ONLY to the placeholder (not flow `review`).
+    const trickyPlaceholder = page.locator('.react-flow__node[data-id="flow-card:review"]');
+    await expect(trickyPlaceholder).toBeVisible();
+    await trickyPlaceholder.locator('strong').click();
+    await page.keyboard.press('c');
+    const phComposer = page.getByTestId('node-annotation-composer-flow-card:review');
+    await expect(phComposer).toBeVisible();
+    await phComposer.getByTestId('node-annotation-input').fill('Placeholder pin check');
+    await phComposer.getByTestId('node-annotation-input').press('Enter');
+    await expect(page.getByTestId('node-annotation-overlay-flow-card:review')).toContainText('Placeholder pin check');
+    await expect(page.getByTestId('node-annotation-overlay-flow:review')).toHaveCount(0);
+
+    // 8. `focus` with `flow-card:report` selects and focuses the `report` flow card (not the value named `flow-card:report`).
+    await page.evaluate(() => {
+        window.postMessage({ type: 'focus', target: 'flow-card:report', duration: 0 }, '*');
+    });
+    await expect(page.locator('.react-flow__node[data-id="flow:report"] .slate-node')).toHaveClass(/is-selected/);
+    await expect(page.locator('.react-flow__node[data-id="flow-card:report"] .slate-node')).not.toHaveClass(/is-selected/);
+
+    // 9. Live activity halo scoping: `flow-card:report` never highlights value `flow-card:report`,
+    // bare `missing_fn` highlights broken ref `ref-missing-fn`, and bare `report` highlights both flow card and call instance.
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { nodeIds: ['flow-card:report'], phase: 'noting', label: 'Replying to report', ttlMs: 30000 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-flow:report')).toBeVisible();
+    await expect(page.getByTestId('agent-activity-node-call_report')).toBeVisible();
+    await expect(page.getByTestId('agent-activity-node-flow-card:report')).toHaveCount(0);
+
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { nodeIds: ['missing_fn'], phase: 'stubbing', label: 'Stubbing missing_fn', ttlMs: 30000 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-ref-missing-fn')).toBeVisible();
+
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { nodeIds: ['report'], phase: 'wiring', label: 'Wiring report', ttlMs: 30000 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-flow:report')).toBeVisible();
+    await expect(page.getByTestId('agent-activity-node-call_report')).toBeVisible();
+    await page.evaluate(() => {
+        window.postMessage({ type: 'agentActivity', activity: { phase: 'idle' } }, '*');
+    });
+
+    // 10. Hotkey guards: C and O do NOT trigger while boardMenu, liveConsentOpen, llamaModalOpen, or diagramExport are open.
+    await page.locator('.react-flow__pane').click({ position: { x: 15, y: 15 } });
+    // boardMenu guard
+    await page.locator('.react-flow__pane').click({ button: 'right', position: { x: 20, y: 20 } });
+    await page.keyboard.press('c');
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    await expect(overlayToggle).toContainText('expanded');
+    await page.locator('.react-flow__pane').click({ position: { x: 15, y: 15 } });
+    // liveConsentOpen guard
+    await page.getByTestId('flow-live-toggle').click();
+    await page.keyboard.press('c');
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    await expect(overlayToggle).toContainText('expanded');
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    // llamaModalOpen guard
+    await page.getByTestId('llama-health-dot').click();
+    await page.keyboard.press('c');
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    await expect(overlayToggle).toContainText('expanded');
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    // diagramExport guard
+    await page.getByRole('button', { name: 'Map', exact: true }).click();
+    await page.getByTestId('export-mermaid-btn').click();
+    await page.keyboard.press('c');
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('annotate-mode-banner')).toHaveCount(0);
+    await expect(overlayToggle).toContainText('expanded');
+    await page.getByRole('button', { name: 'Close export preview' }).click();
+
     const messages = await page.evaluate(
         () => (window as unknown as { __slateHostMessages: Array<Record<string, unknown>> }).__slateHostMessages,
     );
     const noteCreates = messages.filter(m => m.type === 'noteCreate');
-    expect(noteCreates).toHaveLength(3);
+    expect(noteCreates).toHaveLength(4);
     expect(noteCreates[0]).toEqual({
         type: 'noteCreate',
         revision: demoSnapshot.revision,
@@ -1029,6 +1155,14 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
         attachedTo: 'flow-card:flow-item:jobs:daily',
         title: 'Flow card pin check',
         body: 'Flow card pin check',
+    });
+    expect(noteCreates[3]).toEqual({
+        type: 'noteCreate',
+        revision: demoSnapshot.revision + 7,
+        mode: 'overlay',
+        attachedTo: 'placeholder:flow-card:review',
+        title: 'Placeholder pin check',
+        body: 'Placeholder pin check',
     });
 
     expect(messages.filter(m => m.type === 'noteReply')).toEqual([{

@@ -1312,7 +1312,10 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 projectName: 'demo',
                 revision: 1,
                 documents: [],
-                placeholders: [{ id: 'flow:review', name: 'Review placeholder' }],
+                placeholders: [
+                    { id: 'flow:review', name: 'Review placeholder' },
+                    { id: 'flow-card:review', name: 'Flow-card placeholder' },
+                ],
                 flows: [
                     {
                         id: 'main',
@@ -1367,6 +1370,8 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                 notes: [
                     { id: 'pin-worker', title: 'Worker', body: 'On worker card', attachedTo: 'flow-card:worker', mode: 'overlay', author: 'human', status: 'open' },
                     { id: 'pin-placeholder', title: 'Placeholder', body: 'On flow:review placeholder', attachedTo: 'flow:review', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-placeholder-card', title: 'Placeholder card', body: 'On flow-card:review placeholder', attachedTo: 'placeholder:flow-card:review', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'pin-empty-placeholder', title: 'Empty placeholder', body: 'Empty placeholder prefix', attachedTo: 'placeholder:', mode: 'overlay', author: 'human', status: 'open' },
                     { id: 'pin-review-card', title: 'Review card', body: 'On review flow card', attachedTo: 'flow-card:review', mode: 'overlay', author: 'human', status: 'open' },
                     { id: 'pin-report', title: 'Report', body: 'On report', attachedTo: 'flow-card:report', mode: 'overlay', author: 'human', status: 'open' },
                     { id: 'pin-flow-report', title: 'Flow:Report', body: 'On flow:report', attachedTo: 'flow-card:flow:report', mode: 'overlay', author: 'human', status: 'open' },
@@ -1384,9 +1389,12 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(isoRoot.nodes.find(n => n.id === 'loop_worker')?.data.annotations).toBeUndefined();
             // Placeholder `flow:review` keeps `flow:review` while flow card `review` gets `flow-card:review`.
             const placeholderNode = isoRoot.nodes.find(n => n.data.kind === 'placeholder' && n.id === 'flow:review');
+            const cardPlaceholderNode = isoRoot.nodes.find(n => n.data.kind === 'placeholder' && n.id === 'flow-card:review');
             const reviewCardNode = isoRoot.nodes.find(n => n.data.kind === 'flow' && n.data.flowId === 'review');
             expect(placeholderNode?.data.annotations?.map(a => a.id)).toEqual(['pin-placeholder']);
+            expect(cardPlaceholderNode?.data.annotations?.map(a => a.id)).toEqual(['pin-placeholder-card']);
             expect(reviewCardNode?.data.annotations?.map(a => a.id)).toEqual(['pin-review-card']);
+            expect(isoRoot.nodes.some(n => n.id === 'pin-empty-placeholder')).toBe(true);
             // `report` vs `flow:report` vs `flow-item:jobs:daily` stay completely separate.
             expect(isoRoot.nodes.find(n => n.id === 'flow:report')?.data.annotations?.map(a => a.id)).toEqual(['pin-report']);
             expect(isoRoot.nodes.find(n => n.id === 'flow:flow:report')?.data.annotations?.map(a => a.id)).toEqual(['pin-flow-report']);
@@ -1595,6 +1603,46 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             })).content[0].text);
             expect(findNested.notes.map((n: { id: string }) => n.id)).toContain('card-nested-flow');
             expect(findNested.notes.map((n: { id: string }) => n.id)).not.toContain('card-pct-flow');
+
+            // Replying to a `flow-card:pipe` note prioritizes related `flow:pipe` and
+            // `flow-item:pipe:step` notes ahead of 12+ unrelated notes in `_pendingAnnotations`.
+            await server.callTool('slate_place_notes', {
+                notes: [
+                    {
+                        id: 'pipe-card-note',
+                        title: 'Pipe card',
+                        body: 'Top-level pipe note',
+                        attachedTo: 'flow-card:pipe',
+                        mode: 'overlay',
+                        author: 'human',
+                        status: 'open',
+                    },
+                    {
+                        id: 'pipe-legacy-note',
+                        title: 'Pipe legacy',
+                        body: 'Legacy flow:pipe note',
+                        attachedTo: 'flow:pipe',
+                        mode: 'overlay',
+                        author: 'human',
+                        status: 'open',
+                    },
+                    {
+                        id: 'pipe-step-note',
+                        title: 'Pipe step',
+                        body: 'Step inside pipe',
+                        attachedTo: 'flow-item:pipe:step',
+                        mode: 'overlay',
+                        author: 'human',
+                        status: 'open',
+                    },
+                ],
+            });
+            const replyPipeRes = JSON.parse((await server.callTool('slate_place_notes', {
+                replyTo: 'pipe-card-note',
+                body: 'Addressed top-level pipe note',
+            })).content[0].text);
+            expect(replyPipeRes._pendingAnnotations[0].id).toBe('pipe-legacy-note');
+            expect(replyPipeRes._pendingAnnotations[1].id).toBe('pipe-step-note');
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {

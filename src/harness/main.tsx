@@ -130,6 +130,9 @@ function annotationTargetForNode(id: string, data: SlateNodeData, flowScope: str
     if ((data.kind === 'ref' || data.kind === 'instance') && data.broken) {
         return scopedId;
     }
+    if (data.kind === 'placeholder') {
+        return `placeholder:${data.placeholder?.id ?? id}`;
+    }
     if (data.unit?.id) return data.unit.id;
     if (data.flowId) return formatFlowTarget(data.flowId);
     if (data.target) return data.target;
@@ -592,20 +595,47 @@ function SlateNode({ id, data, selected }: NodeProps<Node<SlateNodeData>>) {
     const canonicalScopedId = formatFlowItemTarget(effectiveFlow, id);
     const legacyScopedId = `flow:${effectiveFlow}:${id}`;
     const activity = overlayCtx?.activeActivity;
+    const isFlowLocalKind = data.kind === 'region' || data.kind === 'value' || data.kind === 'viewer' || data.kind === 'ref' || data.kind === 'instance';
     const isFlowCardOrFlowRef = data.kind === 'flow' || ((data.kind === 'ref' || data.kind === 'instance') && !data.broken && Boolean(data.flowId));
+    const matchesActivityNodeId = (nid: string): boolean => {
+        if (nid.startsWith('flow-card:')) {
+            const flowId = nid.slice('flow-card:'.length);
+            return Boolean(flowId && isFlowCardOrFlowRef && data.flowId === flowId);
+        }
+        if (nid.startsWith('placeholder:')) {
+            const phId = nid.slice('placeholder:'.length);
+            return Boolean(phId && data.kind === 'placeholder' && (data.placeholder?.id ?? id) === phId);
+        }
+        if (nid.startsWith('flow-item:')) {
+            if (!isFlowLocalKind) return false;
+            if (nid === canonicalScopedId) return true;
+            const rest = nid.slice('flow-item:'.length);
+            const sep = rest.indexOf(':');
+            if (sep <= 0 || sep === rest.length - 1) return false;
+            try {
+                return decodeURIComponent(rest.slice(0, sep)) === effectiveFlow
+                    && decodeURIComponent(rest.slice(sep + 1)) === id;
+            } catch {
+                return false;
+            }
+        }
+        if (nid.startsWith('flow:')) {
+            if (isFlowCardOrFlowRef && data.flowId !== undefined && nid === `flow:${data.flowId}`) return true;
+            if (isFlowLocalKind && nid === legacyScopedId) return true;
+            if (data.kind === 'placeholder' && nid === (data.placeholder?.id ?? id)) return true;
+            return false;
+        }
+        return nid === id
+            || nid === targetId
+            || nid === data.unit?.id
+            || ((data.kind === 'ref' || data.kind === 'instance') && nid === data.target)
+            || (data.kind === 'flow' && nid === data.flowId);
+    };
     const isAgentActive = Boolean(
         activity
         && activity.phase !== 'idle'
         && (
-            (activity.nodeIds?.some(nid =>
-                nid === id
-                || nid === canonicalScopedId
-                || nid === legacyScopedId
-                || nid === targetId
-                || nid === data.unit?.id
-                || (!data.flowId && !data.broken && nid === data.target)
-                || (isFlowCardOrFlowRef && data.flowId !== undefined && (nid === `flow:${data.flowId}` || nid === `flow-card:${data.flowId}`))
-            ))
+            (activity.nodeIds?.some(matchesActivityNodeId))
             || (activity.flowId && isFlowCardOrFlowRef && (data.flowId === activity.flowId || id === `flow:${activity.flowId}`))
         ),
     );
@@ -2244,6 +2274,8 @@ function HarnessApp() {
     const [nodes, setNodes, onNodesChange] = useNodesState<Node<SlateNodeData>>(graph.nodes);
     const latestNodes = useRef(nodes);
     latestNodes.current = nodes;
+    const latestScopeFlow = useRef(scope.flow);
+    latestScopeFlow.current = scope.flow;
     const selectedNodes = nodes.filter(node => node.selected);
     const selected = selectedNodes[0] ?? null;
     useEffect(() => {
@@ -2299,18 +2331,44 @@ function HarnessApp() {
             if (data.type === 'focus') {
                 if (data.target) {
                     const target = data.target;
-                    const matchesTarget = (node: Node<SlateNodeData>) =>
-                        node.id === target ||
-                        node.data?.unit?.id === target ||
-                        node.data?.unit?.name === target ||
-                        (node.data as any)?.name === target ||
-                        (node.data as any)?.label === target ||
-                        (node.data as any)?.target === target;
+                    const focusFlowCardId = target.startsWith('flow-card:') ? target.slice('flow-card:'.length) : null;
+                    const focusPlaceholderId = target.startsWith('placeholder:') ? target.slice('placeholder:'.length) : null;
+                    const focusFlowItem = (() => {
+                        if (!target.startsWith('flow-item:')) return null;
+                        const rest = target.slice('flow-item:'.length);
+                        const sep = rest.indexOf(':');
+                        if (sep <= 0 || sep === rest.length - 1) return null;
+                        try {
+                            const flowId = decodeURIComponent(rest.slice(0, sep));
+                            const itemId = decodeURIComponent(rest.slice(sep + 1));
+                            return flowId && itemId ? { flowId, itemId } : null;
+                        } catch {
+                            return null;
+                        }
+                    })();
+                    const matchesTarget = (node: Node<SlateNodeData>) => {
+                        if (focusFlowCardId !== null) {
+                            return Boolean(focusFlowCardId && node.data?.kind === 'flow' && node.data?.flowId === focusFlowCardId);
+                        }
+                        if (focusPlaceholderId !== null) {
+                            return Boolean(focusPlaceholderId && node.data?.kind === 'placeholder' && (node.data?.placeholder?.id ?? node.id) === focusPlaceholderId);
+                        }
+                        if (focusFlowItem !== null) {
+                            return focusFlowItem.flowId === (latestScopeFlow.current ?? 'main') && node.id === focusFlowItem.itemId;
+                        }
+                        return node.id === target ||
+                            node.data?.unit?.id === target ||
+                            node.data?.unit?.name === target ||
+                            (node.data as any)?.name === target ||
+                            (node.data as any)?.label === target ||
+                            (node.data as any)?.target === target;
+                    };
 
                     // Use the latest rendered nodes (this listener is registered once, so a
                     // closed-over `nodes` would be the first render's stale list).
                     const allNodes = flow.current?.getNodes() ?? latestNodes.current;
-                    const exact = allNodes.find(node => node.id === target);
+                    const isTypedTarget = focusFlowCardId !== null || focusPlaceholderId !== null || focusFlowItem !== null;
+                    const exact = isTypedTarget ? undefined : allNodes.find(node => node.id === target);
                     const targetNode = exact ?? allNodes.find(matchesTarget);
                     const focusId = targetNode?.id ?? target;
                     setNodes(current => current.map(node => ({
