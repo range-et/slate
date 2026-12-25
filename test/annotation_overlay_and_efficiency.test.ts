@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { buildGraph } from '../src/harness/graph';
+import { buildGraph, isNodeActiveForActivity, resolveFocusTarget, ROOT_SCOPE } from '../src/harness/graph';
 import type { AgentActivityEvent, BoardNote, HarnessSnapshot } from '../vscode-extension/src/harness_protocol';
 import {
     generateBridgeToken,
@@ -1409,6 +1409,144 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             expect(isoJobs.nodes.find(n => n.id === 'daily')?.data.annotations).toBeUndefined();
         });
 
+        it('covers all isNodeActiveForActivity and resolveFocusTarget branches (typed targets, malformed encodings, Map view, literal fallbacks)', () => {
+            const snap: HarnessSnapshot = {
+                projectName: 'demo',
+                revision: 1,
+                documents: [{
+                    id: 'node:threshold',
+                    path: 'slate/nodes/threshold.json',
+                    sourceHash: 'sha256:t',
+                    valid: true,
+                    stale: false,
+                    diagnostics: [],
+                    units: [{
+                        id: 'threshold',
+                        identity: 'durable',
+                        kind: 'function',
+                        name: 'threshold',
+                        qualifiedName: 'threshold',
+                        parentId: null,
+                        ranges: { name: { start: { line: 0, character: 0 }, end: { line: 0, character: 9 } }, declaration: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } } },
+                        annotation: { intent: 'Threshold fn' },
+                        decorators: [],
+                        signature: 'def threshold(x: int) -> int',
+                    }],
+                }],
+                placeholders: [
+                    { id: 'ph-valid', name: 'Valid PH' },
+                    { id: 'flow:review', name: 'Flow-named PH' },
+                ],
+                refs: [{ id: 'ref-missing', target: 'missing_fn' }],
+                flows: [
+                    {
+                        id: 'main',
+                        flow: {
+                            name: 'main',
+                            inputs: [],
+                            outputs: [],
+                            instances: [
+                                { id: 'threshold_val', kind: 'value', value: '5' },
+                                { id: 'flow-card:orphan', kind: 'value', value: '9' },
+                                { id: 'call_report', node: 'report' },
+                            ],
+                            regions: [{ id: 'loop_report', kind: 'repeat', bodyFlow: 'report', maxIterations: 2 }],
+                            wires: [],
+                        },
+                    },
+                    {
+                        id: 'report',
+                        flow: {
+                            name: 'report',
+                            inputs: [],
+                            outputs: [],
+                            instances: [{ id: 'call_sub', node: 'sub_flow' }],
+                            wires: [],
+                        },
+                    },
+                    {
+                        id: 'sub_flow',
+                        flow: { name: 'sub_flow', inputs: [], outputs: [], instances: [], wires: [] },
+                    },
+                ],
+                notes: [],
+                layout: {},
+            };
+            const composeRoot = buildGraph(snap, ROOT_SCOPE);
+            const mapRoot = buildGraph(snap, { view: 'map', flow: null });
+            const reportSub = buildGraph(snap, { view: 'compose', flow: 'report' });
+
+            const flowCard = composeRoot.nodes.find(n => n.id === 'flow:report')!;
+            const flowCall = composeRoot.nodes.find(n => n.id === 'call_report')!;
+            const regionNode = composeRoot.nodes.find(n => n.id === 'loop_report')!;
+            const valNode = composeRoot.nodes.find(n => n.id === 'threshold_val')!;
+            const literalCardVal = composeRoot.nodes.find(n => n.id === 'flow-card:orphan')!;
+            const phNode = composeRoot.nodes.find(n => n.id === 'ph-valid')!;
+            const flowNamedPh = composeRoot.nodes.find(n => n.id === 'flow:review')!;
+            const brokenRef = composeRoot.nodes.find(n => n.id === 'ref-missing')!;
+            const unitNode = composeRoot.nodes.find(n => n.id === 'threshold')!;
+
+            // 1. isNodeActiveForActivity branches
+            expect(isNodeActiveForActivity(unitNode.id, unitNode.data, null, 'threshold', null)).toBe(false);
+            expect(isNodeActiveForActivity(unitNode.id, unitNode.data, null, 'threshold', { phase: 'idle', nodeIds: ['threshold'] })).toBe(false);
+
+            // flow-card: matches flow card & healthy flow ref, NOT region, NOT literal value, NOT empty prefix
+            expect(isNodeActiveForActivity(flowCard.id, flowCard.data, null, 'flow-card:report', { phase: 'noting', nodeIds: ['flow-card:report'] })).toBe(true);
+            expect(isNodeActiveForActivity(flowCall.id, flowCall.data, null, 'flow-card:report', { phase: 'noting', nodeIds: ['flow-card:report'] })).toBe(true);
+            expect(isNodeActiveForActivity(regionNode.id, regionNode.data, null, 'flow-item:main:loop_report', { phase: 'noting', nodeIds: ['flow-card:report'] })).toBe(false);
+            expect(isNodeActiveForActivity(literalCardVal.id, literalCardVal.data, null, 'flow-item:main:flow-card%3Aorphan', { phase: 'noting', nodeIds: ['flow-card:orphan'] })).toBe(false);
+            expect(isNodeActiveForActivity(flowCard.id, flowCard.data, null, 'flow-card:report', { phase: 'noting', nodeIds: ['flow-card:'] })).toBe(false);
+
+            // placeholder: matches matching placeholder only, NOT empty or other kinds
+            expect(isNodeActiveForActivity(phNode.id, phNode.data, null, 'placeholder:ph-valid', { phase: 'noting', nodeIds: ['placeholder:ph-valid'] })).toBe(true);
+            expect(isNodeActiveForActivity(phNode.id, phNode.data, null, 'placeholder:ph-valid', { phase: 'noting', nodeIds: ['placeholder:'] })).toBe(false);
+            expect(isNodeActiveForActivity(unitNode.id, unitNode.data, null, 'threshold', { phase: 'noting', nodeIds: ['placeholder:threshold'] })).toBe(false);
+
+            // flow-item: matches flow-local items (exact + lowercase %3a), rejects non-flow-local, malformed separator, and malformed percent
+            expect(isNodeActiveForActivity(valNode.id, valNode.data, null, 'flow-item:main:threshold_val', { phase: 'noting', nodeIds: ['flow-item:main:threshold_val'] })).toBe(true);
+            expect(isNodeActiveForActivity(literalCardVal.id, literalCardVal.data, null, 'flow-item:main:flow-card%3Aorphan', { phase: 'noting', nodeIds: ['flow-item:main:flow-card%3aorphan'] })).toBe(true);
+            expect(isNodeActiveForActivity(unitNode.id, unitNode.data, null, 'threshold', { phase: 'noting', nodeIds: ['flow-item:main:threshold'] })).toBe(false);
+            expect(isNodeActiveForActivity(valNode.id, valNode.data, null, 'flow-item:main:threshold_val', { phase: 'noting', nodeIds: ['flow-item:nosep'] })).toBe(false);
+            expect(isNodeActiveForActivity(valNode.id, valNode.data, null, 'flow-item:main:threshold_val', { phase: 'noting', nodeIds: ['flow-item:%ZZ:threshold_val'] })).toBe(false);
+
+            // flow: matches flow card, legacy flow:main:item, and legacy placeholder flow:review; rejects unrelated
+            expect(isNodeActiveForActivity(flowCard.id, flowCard.data, null, 'flow-card:report', { phase: 'wiring', nodeIds: ['flow:report'] })).toBe(true);
+            expect(isNodeActiveForActivity(valNode.id, valNode.data, null, 'flow-item:main:threshold_val', { phase: 'noting', nodeIds: ['flow:main:threshold_val'] })).toBe(true);
+            expect(isNodeActiveForActivity(flowNamedPh.id, flowNamedPh.data, null, 'placeholder:flow:review', { phase: 'noting', nodeIds: ['flow:review'] })).toBe(true);
+            expect(isNodeActiveForActivity(unitNode.id, unitNode.data, null, 'threshold', { phase: 'wiring', nodeIds: ['flow:report'] })).toBe(false);
+
+            // bare ID: matches unit, broken ref target, flow card, healthy flow call; NOT region
+            expect(isNodeActiveForActivity(brokenRef.id, brokenRef.data, null, 'flow-item:main:ref-missing', { phase: 'stubbing', nodeIds: ['missing_fn'] })).toBe(true);
+            expect(isNodeActiveForActivity(flowCard.id, flowCard.data, null, 'flow-card:report', { phase: 'noting', nodeIds: ['report'] })).toBe(true);
+            expect(isNodeActiveForActivity(flowCall.id, flowCall.data, null, 'flow-card:report', { phase: 'wiring', nodeIds: ['report'] })).toBe(true);
+            expect(isNodeActiveForActivity(regionNode.id, regionNode.data, null, 'flow-item:main:loop_report', { phase: 'wiring', nodeIds: ['report'] })).toBe(false);
+
+            // activity.flowId: highlights flow card and healthy flow call, NOT region
+            expect(isNodeActiveForActivity(flowCard.id, flowCard.data, null, 'flow-card:report', { phase: 'wiring', flowId: 'report' })).toBe(true);
+            expect(isNodeActiveForActivity(flowCall.id, flowCall.data, null, 'flow-card:report', { phase: 'wiring', flowId: 'report' })).toBe(true);
+            expect(isNodeActiveForActivity(regionNode.id, regionNode.data, null, 'flow-item:main:loop_report', { phase: 'wiring', flowId: 'report' })).toBe(false);
+
+            // 2. resolveFocusTarget branches
+            // flow-card: prefers flow card on root, falls back to visible flow call inside subflow, falls back to literal value ID when flow absent
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-card:report', ROOT_SCOPE)?.id).toBe('flow:report');
+            expect(resolveFocusTarget(reportSub.nodes, 'flow-card:sub_flow', { view: 'compose', flow: 'report' })?.id).toBe('call_sub');
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-card:orphan', ROOT_SCOPE)?.id).toBe('flow-card:orphan');
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-card:', ROOT_SCOPE)).toBeUndefined();
+
+            // placeholder: resolves placeholder node and falls back cleanly on missing/empty
+            expect(resolveFocusTarget(composeRoot.nodes, 'placeholder:ph-valid', ROOT_SCOPE)?.id).toBe('ph-valid');
+            expect(resolveFocusTarget(composeRoot.nodes, 'placeholder:missing', ROOT_SCOPE)).toBeUndefined();
+
+            // flow-item: resolves flow-local item in Compose, does NOT select same-named callable in Map view
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:main:threshold_val', ROOT_SCOPE)?.id).toBe('threshold_val');
+            expect(resolveFocusTarget(mapRoot.nodes, 'flow-item:main:threshold', { view: 'map', flow: null })).toBeUndefined();
+            expect(resolveFocusTarget(composeRoot.nodes, 'flow-item:%ZZ:bad', ROOT_SCOPE)).toBeUndefined();
+
+            // untyped target: exact ID and unit/target fallback
+            expect(resolveFocusTarget(composeRoot.nodes, 'threshold', ROOT_SCOPE)?.id).toBe('threshold');
+            expect(resolveFocusTarget(composeRoot.nodes, 'missing_fn', ROOT_SCOPE)?.id).toBe('ref-missing');
+        });
+
         it('covers remaining mergeBoardNotes conflict, tie-break, and reply-order branches', () => {
             // 1. !baseNote (same new ID present in both latest and next, absent from base)
             const latestNew: BoardNote = { id: 'both-new', title: 'Latest', body: 'L', attachedTo: 'clamp', updatedAt: '2026-12-24T01:00:00.000Z' };
@@ -1643,6 +1781,39 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
             })).content[0].text);
             expect(replyPipeRes._pendingAnnotations[0].id).toBe('pipe-legacy-note');
             expect(replyPipeRes._pendingAnnotations[1].id).toBe('pipe-step-note');
+
+            // Placeholders with colliding IDs (`flow-card:review`, `flow:review`, `ph-valid`):
+            // 1. Replying to `flow-card:review` does NOT promote `placeholder:flow-card:review`
+            //    or legacy placeholder note `flow:review` ahead of `flow-item:review:step`.
+            // 2. Replying to `placeholder:ph-valid` DOES promote an older bare `ph-valid` note.
+            const layoutFile = path.join(tmpDir, 'slate', 'layout.json');
+            const curLayout = JSON.parse(await fs.readFile(layoutFile, 'utf8'));
+            curLayout.placeholders = [
+                { id: 'flow-card:review', name: 'Card PH' },
+                { id: 'flow:review', name: 'Legacy Flow PH' },
+                { id: 'ph-valid', name: 'Valid PH' },
+            ];
+            await fs.writeFile(layoutFile, JSON.stringify(curLayout, null, 2));
+            await server.callTool('slate_place_notes', {
+                notes: [
+                    { id: 'ph-card-collision', title: 'PH card', body: 'Placeholder collision', attachedTo: 'placeholder:flow-card:review', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'ph-flow-legacy', title: 'PH legacy', body: 'Placeholder legacy flow:review', attachedTo: 'flow:review', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'review-card-note', title: 'Review card', body: 'On review flow', attachedTo: 'flow-card:review', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'review-step-note', title: 'Review step', body: 'Step in review', attachedTo: 'flow-item:review:step', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'ph-old-bare', title: 'Old PH', body: 'Legacy bare ph-valid', attachedTo: 'ph-valid', mode: 'overlay', author: 'human', status: 'open' },
+                    { id: 'ph-new-canon', title: 'New PH', body: 'Canonical placeholder:ph-valid', attachedTo: 'placeholder:ph-valid', mode: 'overlay', author: 'human', status: 'open' },
+                ],
+            });
+            const replyReviewRes = JSON.parse((await server.callTool('slate_place_notes', {
+                replyTo: 'review-card-note',
+                body: 'Addressed review card',
+            })).content[0].text);
+            expect(replyReviewRes._pendingAnnotations[0].id).toBe('review-step-note');
+            const replyPhRes = JSON.parse((await server.callTool('slate_place_notes', {
+                replyTo: 'ph-new-canon',
+                body: 'Addressed canonical placeholder note',
+            })).content[0].text);
+            expect(replyPhRes._pendingAnnotations[0].id).toBe('ph-old-bare');
         });
 
         it('preserves remaining running forge job halo when another job cancels or a sync tool finishes', async () => {

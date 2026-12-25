@@ -1226,14 +1226,25 @@ export class SlateMcpServer {
                 return note.author === 'human' || lastReply?.author === 'human';
             });
             if (openHuman.length === 0) return { items: [], overflow: 0 };
+            const placeholderIds = new Set((layout.placeholders ?? []).map(p => p.id).filter(Boolean));
             const touchedFlowIds = new Set<string>();
+            const touchedPlaceholderIds = new Set<string>();
             for (const touched of touchedNodeIds) {
-                if (touched.startsWith('flow:')) {
-                    const flowId = touched.slice('flow:'.length);
-                    if (flowId) touchedFlowIds.add(flowId);
+                if (touched.startsWith('placeholder:')) {
+                    const phId = touched.slice('placeholder:'.length);
+                    if (phId) touchedPlaceholderIds.add(phId);
                 } else if (touched.startsWith('flow-card:')) {
                     const flowId = touched.slice('flow-card:'.length);
                     if (flowId) touchedFlowIds.add(flowId);
+                } else if (touched.startsWith('flow:')) {
+                    if (placeholderIds.has(touched)) {
+                        touchedPlaceholderIds.add(touched);
+                    } else {
+                        const flowId = touched.slice('flow:'.length);
+                        if (flowId) touchedFlowIds.add(flowId);
+                    }
+                } else if (placeholderIds.has(touched)) {
+                    touchedPlaceholderIds.add(touched);
                 }
             }
             let collidingCallableIds: Set<string> | null = null;
@@ -1249,12 +1260,16 @@ export class SlateMcpServer {
             }
             const touchedRank = (attachedTo: string | null | undefined): number => {
                 if (!attachedTo) return 0;
-                if (touchedNodeIds.has(attachedTo)) return 2;
                 if (attachedTo.startsWith('placeholder:')) {
                     const phId = attachedTo.slice('placeholder:'.length);
-                    return phId && touchedNodeIds.has(phId) ? 2 : 0;
+                    return phId && (touchedNodeIds.has(attachedTo) || touchedPlaceholderIds.has(phId)) ? 2 : 0;
+                }
+                if (attachedTo.startsWith('flow-card:')) {
+                    const flowId = attachedTo.slice('flow-card:'.length);
+                    return flowId && touchedFlowIds.has(flowId) ? 2 : 0;
                 }
                 if (attachedTo.startsWith('flow-item:')) {
+                    if (touchedNodeIds.has(attachedTo)) return 2;
                     const rest = attachedTo.slice('flow-item:'.length);
                     const sep = rest.indexOf(':');
                     if (sep > 0 && sep < rest.length - 1) {
@@ -1269,18 +1284,21 @@ export class SlateMcpServer {
                             return 0;
                         }
                     }
-                }
-                if (attachedTo.startsWith('flow-card:')) {
-                    const flowId = attachedTo.slice('flow-card:'.length);
-                    return flowId && touchedFlowIds.has(flowId) ? 2 : 0;
+                    return 0;
                 }
                 if (attachedTo.startsWith('flow:')) {
+                    if (placeholderIds.has(attachedTo)) {
+                        return touchedPlaceholderIds.has(attachedTo) ? 2 : 0;
+                    }
                     const rest = attachedTo.slice('flow:'.length);
                     if (rest && touchedFlowIds.has(rest)) return 2;
                     for (const flowId of touchedFlowIds) {
                         if (rest.startsWith(`${flowId}:`)) return 1;
                     }
+                    return 0;
                 }
+                if (touchedNodeIds.has(attachedTo)) return 2;
+                if (touchedPlaceholderIds.has(attachedTo)) return 2;
                 if (touchedFlowIds.has(attachedTo) && !(collidingCallableIds?.has(attachedTo) ?? false)) {
                     return 2;
                 }

@@ -652,16 +652,8 @@ test('interactive node annotation overlays (C hotkey, thread, O cycle, Copy Note
     await expect(overlay).toContainText('OPEN');
     await expect(page.getByTestId('copy-open-notes-btn')).toContainText('Copy Notes (1)');
 
-    // Tab, Delete, Backspace, and Shift+A while focused on an overlay thread action button stay
-    // safely scoped to overlay controls (never deleting the node or opening Add node).
+    // Tab while focused on an overlay thread action button moves focus naturally without opening Add node.
     await page.keyboard.press('Tab');
-    await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
-    const resolveBtn = overlay.getByRole('button', { name: 'Resolve annotation' });
-    await resolveBtn.focus();
-    await page.keyboard.press('Delete');
-    await page.keyboard.press('Backspace');
-    await page.keyboard.press('Shift+A');
-    await expect(clampNode).toBeVisible();
     await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
 
     // Missing clipboard API reports honest unavailable message without crashing.
@@ -1000,6 +992,14 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     await expect(overlay).toContainText('Guard inverted bounds');
 
     // 2. Reply to the host-created note -> posts noteReply.
+    // While focused on an overlay control button, Delete/Backspace/Shift+A must NOT post deleteItems or open Add node.
+    const hostResolveBtn = overlay.getByRole('button', { name: 'Resolve annotation' });
+    await hostResolveBtn.focus();
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Shift+A');
+    await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
+
     await overlay.getByRole('button', { name: 'Reply to annotation' }).click();
     const replyInput = overlay.getByPlaceholder('Reply to thread…');
     await replyInput.fill('Check lower > upper');
@@ -1054,14 +1054,25 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     await expect(page.getByTestId('node-annotation-overlay-flow-card:review')).toContainText('Placeholder pin check');
     await expect(page.getByTestId('node-annotation-overlay-flow:review')).toHaveCount(0);
 
-    // 8. `focus` with `flow-card:report` selects and focuses the `report` flow card (not the value named `flow-card:report`).
+    // 8. `focus` resolves `flow-card:report`, `placeholder:flow-card:review`, and `flow-item:main:flow-card%3Areport`.
     await page.evaluate(() => {
         window.postMessage({ type: 'focus', target: 'flow-card:report', duration: 0 }, '*');
     });
     await expect(page.locator('.react-flow__node[data-id="flow:report"] .slate-node')).toHaveClass(/is-selected/);
     await expect(page.locator('.react-flow__node[data-id="flow-card:report"] .slate-node')).not.toHaveClass(/is-selected/);
 
+    await page.evaluate(() => {
+        window.postMessage({ type: 'focus', target: 'placeholder:flow-card:review', duration: 0 }, '*');
+    });
+    await expect(page.locator('.react-flow__node[data-id="flow-card:review"] .slate-node')).toHaveClass(/is-selected/);
+
+    await page.evaluate(() => {
+        window.postMessage({ type: 'focus', target: 'flow-item:main:flow-card%3Areport', duration: 0 }, '*');
+    });
+    await expect(page.locator('.react-flow__node[data-id="flow-card:report"] .slate-node')).toHaveClass(/is-selected/);
+
     // 9. Live activity halo scoping: `flow-card:report` never highlights value `flow-card:report`,
+    // `placeholder:` highlights placeholder, `flow-item:` highlights main value, `activity.flowId` highlights flow + call,
     // bare `missing_fn` highlights broken ref `ref-missing-fn`, and bare `report` highlights both flow card and call instance.
     await page.evaluate(() => {
         window.postMessage({
@@ -1072,6 +1083,24 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     await expect(page.getByTestId('agent-activity-node-flow:report')).toBeVisible();
     await expect(page.getByTestId('agent-activity-node-call_report')).toBeVisible();
     await expect(page.getByTestId('agent-activity-node-flow-card:report')).toHaveCount(0);
+
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { nodeIds: ['placeholder:flow-card:review', 'flow-item:main:flow-card%3Areport'], phase: 'noting', label: 'Typed targets', ttlMs: 30000 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-flow-card:review')).toBeVisible();
+    await expect(page.getByTestId('agent-activity-node-flow-card:report')).toBeVisible();
+
+    await page.evaluate(() => {
+        window.postMessage({
+            type: 'agentActivity',
+            activity: { flowId: 'report', phase: 'wiring', label: 'Flow activity', ttlMs: 30000 },
+        }, '*');
+    });
+    await expect(page.getByTestId('agent-activity-node-flow:report')).toBeVisible();
+    await expect(page.getByTestId('agent-activity-node-call_report')).toBeVisible();
 
     await page.evaluate(() => {
         window.postMessage({
@@ -1128,6 +1157,8 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     const messages = await page.evaluate(
         () => (window as unknown as { __slateHostMessages: Array<Record<string, unknown>> }).__slateHostMessages,
     );
+    // Delete/Backspace pressed while focused on overlay controls must never post deleteItems.
+    expect(messages.filter(m => m.type === 'action' && (m.action as { kind?: string } | undefined)?.kind === 'deleteItems')).toEqual([]);
     const noteCreates = messages.filter(m => m.type === 'noteCreate');
     expect(noteCreates).toHaveLength(4);
     expect(noteCreates[0]).toEqual({

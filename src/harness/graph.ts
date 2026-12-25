@@ -5,7 +5,7 @@ import {
 } from '../../vscode-extension/src/flow';
 import { analyzeProjectGraph, type GraphAnalyticsReport } from '../../vscode-extension/src/graph_analytics';
 import { classFrameColumns, placeUnpositioned } from './auto_layout';
-import type { BoardNote, ClassCohesionMetrics, ClassFrameField, FlowRegion, HarnessDocument, HarnessSnapshot, HarnessUnit, InstanceRunObservation, NodeGuardrailsReport, NodeUsageInfo, NodeVerificationResult, ObservedValue, Placeholder, SemanticGraphEdgeKind, SlateFlow, TestCase, UnitAnalytics, UnitMetrics } from './types';
+import type { AgentActivityEvent, BoardNote, ClassCohesionMetrics, ClassFrameField, FlowRegion, HarnessDocument, HarnessSnapshot, HarnessUnit, InstanceRunObservation, NodeGuardrailsReport, NodeUsageInfo, NodeVerificationResult, ObservedValue, Placeholder, SemanticGraphEdgeKind, SlateFlow, TestCase, UnitAnalytics, UnitMetrics } from './types';
 
 const GROUP_COLORS = ['var(--strata-info)', 'var(--strata-end)', 'var(--strata-warning)', 'var(--strata-start)'];
 
@@ -1265,4 +1265,110 @@ function addNotesAndEdges(
         });
     }
     return validContextCount;
+}
+
+function isFlowLocalNodeKind(kind: SlateNodeData['kind']): boolean {
+    return kind === 'region' || kind === 'value' || kind === 'viewer' || kind === 'ref' || kind === 'instance';
+}
+
+function isFlowCardOrFlowRefData(data: SlateNodeData): boolean {
+    return data.kind === 'flow' || ((data.kind === 'ref' || data.kind === 'instance') && !data.broken && Boolean(data.flowId));
+}
+
+/** Determine whether a rendered node should show the live agent activity halo. */
+export function isNodeActiveForActivity(
+    nodeId: string,
+    data: SlateNodeData,
+    flowScope: string | null,
+    targetId: string,
+    activity: AgentActivityEvent | null | undefined,
+): boolean {
+    if (!activity || activity.phase === 'idle') return false;
+    const effectiveFlow = flowScope ?? MAIN_FLOW;
+    const canonicalScopedId = formatFlowItemTarget(effectiveFlow, nodeId);
+    const legacyScopedId = `flow:${effectiveFlow}:${nodeId}`;
+    const isFlowLocal = isFlowLocalNodeKind(data.kind);
+    const isFlowCardOrRef = isFlowCardOrFlowRefData(data);
+
+    const matchesNodeId = (nid: string): boolean => {
+        if (nid.startsWith('flow-card:')) {
+            const flowId = nid.slice('flow-card:'.length);
+            return Boolean(flowId && isFlowCardOrRef && data.flowId === flowId);
+        }
+        if (nid.startsWith('placeholder:')) {
+            const phId = nid.slice('placeholder:'.length);
+            return Boolean(phId && data.kind === 'placeholder' && (data.placeholder?.id ?? nodeId) === phId);
+        }
+        if (nid.startsWith('flow-item:')) {
+            if (!isFlowLocal) return false;
+            if (nid === canonicalScopedId) return true;
+            const parsed = parseFlowItemTarget(nid);
+            return Boolean(parsed && parsed.flowId === effectiveFlow && parsed.itemId === nodeId);
+        }
+        if (nid.startsWith('flow:')) {
+            if (isFlowCardOrRef && data.flowId !== undefined && nid === `flow:${data.flowId}`) return true;
+            if (isFlowLocal && nid === legacyScopedId) return true;
+            if (data.kind === 'placeholder' && nid === (data.placeholder?.id ?? nodeId)) return true;
+            return false;
+        }
+        return nid === nodeId
+            || nid === targetId
+            || nid === data.unit?.id
+            || ((data.kind === 'ref' || data.kind === 'instance') && nid === data.target)
+            || (data.kind === 'flow' && nid === data.flowId);
+    };
+
+    return Boolean(
+        activity.nodeIds?.some(matchesNodeId)
+        || (activity.flowId && isFlowCardOrRef && (data.flowId === activity.flowId || nodeId === `flow:${activity.flowId}`)),
+    );
+}
+
+/** Resolve an MCP `slate_focus` target against the currently rendered canvas nodes and scope. */
+export function resolveFocusTarget(
+    nodes: readonly Node<SlateNodeData>[],
+    target: string,
+    scope: CanvasScope,
+): Node<SlateNodeData> | undefined {
+    if (target.startsWith('flow-card:')) {
+        const flowId = target.slice('flow-card:'.length);
+        if (flowId) {
+            const flowCard = nodes.find(node => node.data?.kind === 'flow' && node.data?.flowId === flowId);
+            if (flowCard) return flowCard;
+            const flowCall = nodes.find(node =>
+                (node.data?.kind === 'ref' || node.data?.kind === 'instance')
+                && !node.data?.broken
+                && node.data?.flowId === flowId,
+            );
+            if (flowCall) return flowCall;
+        }
+        return nodes.find(node => node.id === target);
+    }
+    if (target.startsWith('placeholder:')) {
+        const phId = target.slice('placeholder:'.length);
+        if (phId) {
+            const phNode = nodes.find(node =>
+                node.data?.kind === 'placeholder' && (node.data?.placeholder?.id ?? node.id) === phId,
+            );
+            if (phNode) return phNode;
+        }
+        return nodes.find(node => node.id === target);
+    }
+    if (target.startsWith('flow-item:')) {
+        const parsed = parseFlowItemTarget(target);
+        if (parsed && scope.view === 'compose' && parsed.flowId === (scope.flow ?? MAIN_FLOW)) {
+            const itemNode = nodes.find(node => isFlowLocalNodeKind(node.data?.kind) && node.id === parsed.itemId);
+            if (itemNode) return itemNode;
+        }
+        return nodes.find(node => node.id === target);
+    }
+    const exact = nodes.find(node => node.id === target);
+    if (exact) return exact;
+    return nodes.find(node =>
+        node.data?.unit?.id === target
+        || node.data?.unit?.name === target
+        || (node.data as unknown as { name?: string })?.name === target
+        || node.data?.label === target
+        || node.data?.target === target,
+    );
 }
