@@ -1244,6 +1244,7 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     expect(noteCreates).toHaveLength(4);
     expect(noteCreates[0]).toEqual({
         type: 'noteCreate',
+        requestId: 'pin-1',
         revision: demoSnapshot.revision,
         mode: 'overlay',
         attachedTo: 'clamp',
@@ -1253,6 +1254,7 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     });
     expect(noteCreates[1]).toEqual({
         type: 'noteCreate',
+        requestId: 'pin-2',
         revision: demoSnapshot.revision + 5,
         mode: 'overlay',
         attachedTo: 'clamp',
@@ -1262,6 +1264,7 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     expect('tag' in noteCreates[1]).toBe(false);
     expect(noteCreates[2]).toEqual({
         type: 'noteCreate',
+        requestId: 'pin-3',
         revision: demoSnapshot.revision + 6,
         mode: 'overlay',
         attachedTo: 'flow-card:flow-item:jobs:daily',
@@ -1270,6 +1273,7 @@ test('annotation overlays post exact noteCreate, noteReply, noteStatus, and note
     });
     expect(noteCreates[3]).toEqual({
         type: 'noteCreate',
+        requestId: 'pin-4',
         revision: demoSnapshot.revision + 7,
         mode: 'overlay',
         attachedTo: 'placeholder:flow-card:review',
@@ -1614,7 +1618,7 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
 
     // 1. Class frame editor above a selected card (Greptile: "Cards cover class note editors").
     await selectCard('clamp');
-    expect(await zOf(node('clamp'))).toBe('1000');
+    await expect.poll(() => zOf(node('clamp'))).toBe('1000');
     await openNoteEditor('scoring/Grader');
     const graderOverlay = page.getByTestId('node-annotation-overlay-scoring/Grader');
     const graderInput = graderOverlay.getByTestId('node-annotation-input');
@@ -1623,8 +1627,8 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     const graderBox = await graderOverlay.boundingBox();
     const clampBox = await node('clamp').boundingBox();
     expect(graderBox && clampBox && graderBox.y < clampBox.y + clampBox.height && graderBox.y + graderBox.height > clampBox.y).toBe(true);
-    expect(await zOf(graderOverlay)).toBe('1200');
-    expect(await zOf(node('scoring/Grader'))).toBe('0');
+    await expect.poll(() => zOf(graderOverlay)).toBe('1200');
+    await expect.poll(() => zOf(node('scoring/Grader'))).toBe('0');
     expect(await unobstructed(graderInput, 'node-annotation-overlay-scoring/Grader')).toBe(true);
     expect(await unobstructed(graderOverlay.getByTestId('node-annotation-submit'), 'node-annotation-overlay-scoring/Grader')).toBe(true);
     // While the frame's editor is open, the frame is not raised over its own child method.
@@ -1639,7 +1643,7 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
         .filter(m => m.type === 'noteCreate').map(m => [m.attachedTo, m.body]))).toEqual([['scoring/Grader', 'Split grade into cutoff lookup']]);
     await expect(graderOverlay.getByTestId('node-annotation-composer-scoring/Grader')).toHaveCount(0);
     // The just-pinned thread stays open and on top until the selection changes.
-    expect(await zOf(graderOverlay)).toBe('1100');
+    await expect.poll(() => zOf(graderOverlay)).toBe('1100');
 
     // 1b. A class frame's thread opened from its badge also rises above the selected card.
     await page.keyboard.press('o');
@@ -1648,7 +1652,7 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await expect(graderOverlay).toHaveCount(0);
     await page.getByTestId('node-annotation-badge-scoring/Grader').click();
     await expect(node('clamp')).toHaveClass(/selected/);
-    expect(await zOf(graderOverlay)).toBe('1100');
+    await expect.poll(() => zOf(graderOverlay)).toBe('1100');
     const graderBody = graderOverlay.getByText('Keep grade pure');
     const bodyBox = await graderBody.boundingBox();
     const clampNow = await node('clamp').boundingBox();
@@ -1678,8 +1682,8 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     // Click the exposed right edge of the letter thread: it activates without closing the editor.
     await page.mouse.click(letterBox!.x + letterBox!.width - 8, letterBox!.y + letterBox!.height / 2);
     await expect(letterOverlay).toHaveClass(/slate-node__overlay--active/);
-    expect(await zOf(letterOverlay)).toBe('1100');
-    expect(await zOf(normOverlay)).toBe('1200');
+    await expect.poll(() => zOf(letterOverlay)).toBe('1100');
+    await expect.poll(() => zOf(normOverlay)).toBe('1200');
     expect(await unobstructed(normInput, 'node-annotation-overlay-scoring/normalize_score')).toBe(true);
     // Escape from a control in letter's thread returns focus to letter's badge and still reaches the canvas,
     // which closes normalize_score's open editor; letter's clicked thread stays active.
@@ -1687,24 +1691,24 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await page.keyboard.press('Escape');
     await expect(normOverlay).toHaveCount(0);
     await expect(page.getByTestId('node-annotation-badge-placeholder-letter')).toBeFocused();
-    expect(await zOf(letterOverlay)).toBe('1100');
+    await expect.poll(() => zOf(letterOverlay)).toBe('1100');
 
     // 3. Old threads never stay raised above a newly selected card (Greptile: "Old threads block selected cards").
     await node('placeholder-letter').locator('.slate-node__kind').first().click();
     await expect(node('placeholder-letter')).toHaveClass(/selected/);
-    expect(await zOf(letterOverlay)).toBe('1100'); // the selected card's own thread
+    await expect.poll(() => zOf(letterOverlay)).toBe('1100'); // the selected card's own thread
     await page.keyboard.press('c');
     await expect(letterOverlay.getByTestId('node-annotation-input')).toBeFocused();
-    expect(await zOf(letterOverlay)).toBe('1200');
+    await expect.poll(() => zOf(letterOverlay)).toBe('1200');
     await letterOverlay.getByTestId('node-annotation-input').press('Escape');
     await selectCard('clamp');
     await expect(letterOverlay).not.toHaveClass(/slate-node__overlay--active/);
-    expect(await zOf(letterOverlay)).toBe('50');
+    await expect.poll(() => zOf(letterOverlay)).toBe('50');
     // A thread activated by clicking also drops back when the selection changes.
     await letterOverlay.click({ position: { x: 20, y: 12 } });
-    expect(await zOf(letterOverlay)).toBe('1100');
+    await expect.poll(() => zOf(letterOverlay)).toBe('1100');
     await node('scoring/normalize_score').locator('strong.slate-node__title').click();
-    expect(await zOf(letterOverlay)).toBe('50');
+    await expect.poll(() => zOf(letterOverlay)).toBe('50');
 
     // 3b. Keyboard: a thread opened from its badge with Enter takes focus (it lives outside the card's tab
     // order), Tab walks its controls instead of jumping to the next card, and Escape returns to the badge.
@@ -1715,28 +1719,24 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await page.locator('.react-flow__pane').click({ position: { x: 15, y: 15 } });
     await expect(page.locator('.react-flow__node.selected')).toHaveCount(0);
     const letterBadge = page.getByTestId('node-annotation-badge-placeholder-letter');
-    // Shrink the canvas until the card, its thread, and the 12px reveal margins no longer fit together (sized
-    // from measured boxes so font metrics on any platform give the same situation). Then pan the card (and its
-    // badge) to just above the bottom edge: the keyboard open pans to show the whole thread, pushing the badge
-    // above the top edge, and Escape pans the badge back into view.
-    await letterBadge.click();
-    const threadHeight = (await letterOverlay.boundingBox())!.height;
-    await letterBadge.click();
-    await expect(letterOverlay).toHaveCount(0);
-    const cardHeight = (await node('placeholder-letter').boundingBox())!.height;
-    const chrome = 800 - (await page.locator('.react-flow').boundingBox())!.height;
-    await page.setViewportSize({ width: 1280, height: Math.round(chrome + cardHeight + 6 + threadHeight + 24 - 16) });
+    // Pan the card (and its badge) to just above the bottom edge of the full-size canvas, so its thread would
+    // open below the edge: the keyboard open pans the canvas to show the whole thread, and Escape keeps the
+    // badge in view. The window is never resized, so the canvas always spans the visible page.
     const paneBox = (await page.locator('.react-flow').boundingBox())!;
-    const cardBeforePan = (await node('placeholder-letter').boundingBox())!;
-    const panBy = (paneBox.y + paneBox.height - 8) - (cardBeforePan.y + cardBeforePan.height);
-    await page.mouse.move(paneBox.x + 15, paneBox.y + 15);
-    await page.mouse.down();
-    await page.mouse.move(paneBox.x + 15, paneBox.y + 15 + panBy, { steps: 6 });
-    await page.mouse.up();
-    await expect.poll(async () => {
-        const card = (await node('placeholder-letter').boundingBox())!;
-        return Math.round(paneBox.y + paneBox.height - (card.y + card.height));
-    }).toBeLessThan(20);
+    const panLetterToBottomEdge = async () => {
+        const cardBeforePan = (await node('placeholder-letter').boundingBox())!;
+        const panBy = (paneBox.y + paneBox.height - 8) - (cardBeforePan.y + cardBeforePan.height);
+        await page.mouse.move(paneBox.x + 15, paneBox.y + 15);
+        await page.mouse.down();
+        await page.mouse.move(paneBox.x + 15, paneBox.y + 15 + panBy, { steps: 6 });
+        await page.mouse.up();
+        await expect.poll(async () => {
+            const card = (await node('placeholder-letter').boundingBox())!;
+            return Math.round(paneBox.y + paneBox.height - (card.y + card.height));
+        }, { message: 'card bottom should sit just above the canvas bottom edge' }).toBeLessThan(20);
+    };
+    await panLetterToBottomEdge();
+    const cardAtEdge = (await node('placeholder-letter').boundingBox())!;
     await expect(letterBadge).toBeInViewport();
     await letterBadge.focus();
     await page.keyboard.press('Enter');
@@ -1745,22 +1745,68 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
         const box = (await locator.boundingBox())!;
         return box.y >= paneBox.y && box.y + box.height <= paneBox.y + paneBox.height;
     };
-    await expect.poll(() => insidePane(letterOverlay)).toBe(true);
-    expect(await insidePane(letterBadge)).toBe(false);
-    expect(await zOf(letterOverlay)).toBe('1100');
+    await expect.poll(() => insidePane(letterOverlay), { message: 'keyboard-opened thread is revealed inside the canvas' }).toBe(true);
+    // Revealing it panned the canvas up.
+    expect((await node('placeholder-letter').boundingBox())!.y).toBeLessThan(cardAtEdge.y - 20);
+    await expect.poll(() => zOf(letterOverlay)).toBe('1100');
     await page.keyboard.press('Tab');
     await expect(letterOverlay.getByRole('button', { name: 'Reply to annotation' })).toBeFocused();
     await page.keyboard.press('Tab');
     await expect(letterOverlay.getByRole('button', { name: 'Resolve annotation' })).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(letterBadge).toBeFocused();
-    await expect.poll(() => insidePane(letterBadge)).toBe(true);
+    await expect.poll(() => insidePane(letterBadge), { message: 'badge stays inside the canvas after Escape' }).toBe(true);
     await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
     // Enter on the badge of an open thread closes it and leaves focus on the badge.
     await page.keyboard.press('Enter');
     await expect(letterOverlay).toHaveCount(0);
     await expect(letterBadge).toBeFocused();
-    await page.setViewportSize({ width: 1280, height: 800 });
+    // An editor opened with C on a card at the bottom edge pans into view along with its focused input.
+    await panLetterToBottomEdge();
+    await node('placeholder-letter').locator('.slate-node__kind').first().click();
+    await expect(node('placeholder-letter')).toHaveClass(/selected/);
+    await page.keyboard.press('c');
+    await expect(letterOverlay.getByTestId('node-annotation-input')).toBeFocused();
+    await expect.poll(() => insidePane(letterOverlay.getByTestId('node-annotation-composer-placeholder-letter')), { message: 'editor is revealed inside the canvas' }).toBe(true);
+    // Controls that unmount under focus hand it to the thread, never to the page body: Esc in the editor...
+    await page.keyboard.press('Escape');
+    await expect(letterOverlay.getByTestId('node-annotation-composer-placeholder-letter')).toHaveCount(0);
+    await expect(letterOverlay).toBeFocused();
+    // ...and Esc in a reply input.
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+    const replyInput = letterOverlay.getByRole('textbox', { name: 'Reply to annotation' });
+    await expect(replyInput).toBeFocused();
+    await replyInput.press('Escape');
+    await expect(replyInput).toHaveCount(0);
+    await expect(letterOverlay).toBeFocused();
+    // Escape on the badge stays with the badge: React Flow does not unselect its card (closing the thread).
+    await letterBadge.focus();
+    await page.keyboard.press('Escape');
+    await expect(node('placeholder-letter')).toHaveClass(/selected/);
+    await expect(letterOverlay).toBeVisible();
+    // Cmd/Ctrl+C inside a thread copies text, not the selected cards; on the canvas it copies the cards.
+    await page.locator('.react-flow__controls-fitview').click();
+    await selectCard('clamp');
+    await letterBadge.click();
+    await letterOverlay.getByRole('button', { name: 'Reply to annotation' }).focus();
+    await page.keyboard.press('ControlOrMeta+c');
+    await expect(node('clamp')).toHaveClass(/selected/);
+    await expect(page.locator('.harness-statusbar')).not.toContainText('Copied');
+    await page.locator('.react-flow__pane').focus();
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.keyboard.press('ControlOrMeta+c');
+    await expect(page.locator('.harness-statusbar')).toContainText('Copied 1 item(s).');
+    // The O cycle hiding a focused thread and its badge leaves focus on the card's "+ Note" button.
+    await letterOverlay.getByRole('button', { name: 'Reply to annotation' }).focus();
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('hidden');
+    await expect(letterBadge).toHaveCount(0);
+    await expect(page.getByTestId('node-annotate-btn-placeholder-letter')).toBeFocused();
+    await page.locator('.react-flow__pane').click({ position: { x: 15, y: 15 } });
+    await page.keyboard.press('o');
+    await page.keyboard.press('o');
+    await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
     await page.locator('.react-flow__controls-fitview').click();
     // Closing by keyboard does not leave the thread primed to grab focus: opening the editor next keeps
     // focus in its input; Esc keeps the thread open because the card has notes.
@@ -1814,7 +1860,11 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     // A refresh that lands first (here, an agent note on clamp) must not count as the pin succeeding.
     await pushNotes(102, [noteOn('agent-clamp', 'Unrelated', 'clamp')]);
     await expect(page.getByTestId('node-annotation-badge-clamp')).toBeVisible();
-    await page.evaluate(() => window.postMessage({ type: 'commandResult', ok: false, message: 'NOTE: layout is locked' }, '*'));
+    const lastPinRequest = () => page.evaluate(() => (window as unknown as { __messages: { type: string; requestId?: string }[] }).__messages
+        .filter(m => m.type === 'noteCreate').at(-1)?.requestId);
+    const rejectedId = await lastPinRequest();
+    expect(rejectedId).toMatch(/^pin-\d+$/);
+    await page.evaluate(requestId => window.postMessage({ type: 'commandResult', ok: false, message: 'NOTE: layout is locked', requestId }, '*'), rejectedId);
     await expect(page.locator('.harness-statusbar')).toContainText('NOTE: layout is locked');
     await pushNotes(103, [noteOn('agent-2', 'Agent after failure')]);
     await expect(page.getByTestId('node-annotation-badge-scoring/normalize_score')).toBeVisible();
@@ -1825,6 +1875,12 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await normInput.fill('Pinned by keyboard');
     await normInput.press('Enter');
     await expect(normOverlay).toHaveCount(0);
+    // The editor closed with the card's only thread, so focus lands on its "+ Note" button.
+    await expect(page.getByTestId('node-annotate-btn-scoring/normalize_score')).toBeFocused();
+    // A failure answering an earlier note command (not this pin's request) does not cancel the pin.
+    expect(await lastPinRequest()).not.toBe(rejectedId);
+    await page.evaluate(requestId => window.postMessage({ type: 'commandResult', ok: false, message: 'NOTE: invalid note status', requestId }, '*'), rejectedId);
+    await expect(page.locator('.harness-statusbar')).toContainText('NOTE: invalid note status');
     await pushNotes(105, [noteOn('human-1', 'Pinned by keyboard')]);
     await expect(normOverlay).toContainText('Pinned by keyboard');
     // A save that lands after you select another card does not reopen the pinned card's thread.

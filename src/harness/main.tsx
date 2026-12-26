@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
     Background,
@@ -47,6 +47,7 @@ import {
     type SlateEdgeData,
     type SlateNodeData,
 } from './graph';
+import { initialOverlayState, nextOverlayVisibility, overlayReducer, type OverlayVisibility } from './overlay_state';
 import { computeAutoArrange, unsavedTopLevelPositions } from './auto_layout';
 import { buildNodeHealthReport, diffNodeCode } from './health';
 import {
@@ -113,7 +114,6 @@ function InlineIntent({ unitId, intent }: { unitId: string; intent: string }) {
 /** The flow the canvas shows (null = root), for node-local edits such as value literals. */
 const ScopeContext = React.createContext<string | null>(null);
 
-type OverlayVisibility = 'expanded' | 'badges' | 'hidden';
 const OVERLAY_TAGS: readonly NoteTag[] = ['fix', 'change', 'question', 'keep', 'split'];
 
 interface OverlayContextValue {
@@ -125,7 +125,7 @@ interface OverlayContextValue {
     collapsedNodeIds: ReadonlySet<string>;
     activeActivity: AgentActivityEvent | null;
     openComposer(nodeId: string): void;
-    closeComposer(): void;
+    cancelComposer(): void;
     activateThread(nodeId: string): void;
     toggleThread(nodeId: string): void;
     createOverlayNote(nodeId: string, targetId: string, body: string, tag?: NoteTag): void;
@@ -148,7 +148,7 @@ function NodeAnnotationOverlay({
     placement,
     overlayVisibility,
     onOpenComposer,
-    onCloseComposer,
+    onCancelComposer,
     onActivateThread,
     onToggleThread,
     onCreate,
@@ -168,7 +168,7 @@ function NodeAnnotationOverlay({
     placement: { x: number; y: number; width: number; height: number };
     overlayVisibility: OverlayVisibility;
     onOpenComposer(): void;
-    onCloseComposer(): void;
+    onCancelComposer(): void;
     onActivateThread(): void;
     onToggleThread(): void;
     onCreate(body: string, tag?: NoteTag): void;
@@ -181,23 +181,52 @@ function NodeAnnotationOverlay({
     const [replyingId, setReplyingId] = useState<string | null>(null);
     const [replyDraft, setReplyDraft] = useState('');
     const badgeRef = useRef<HTMLButtonElement>(null);
+    const addRef = useRef<HTMLButtonElement>(null);
+    const pinBarRef = useRef<HTMLDivElement>(null);
+    const threadRef = useRef<HTMLDivElement | null>(null);
     // The thread lives in the viewport portal, outside the card's tab order, so a keyboard-opened
     // thread takes focus itself; Escape hands focus back to the badge.
     const focusThreadOnOpen = useRef(false);
     const { getViewport, setViewport } = useReactFlow();
-    /** Focus a thread or badge without browser scrolling, then pan the canvas just enough to show it. */
-    const focusAndReveal = (el: HTMLElement) => {
+    /**
+     * Focus an overlay control without browser scrolling (React Flow's wrapper undoes it anyway), then pan
+     * the canvas just enough to show `shown` (the control itself by default).
+     */
+    const focusAndReveal = useCallback((el: HTMLElement, shown: HTMLElement = el) => {
         const pane = el.closest('.react-flow')!; // threads (via ViewportPortal) and badges render inside it
         el.focus({ preventScroll: true });
         const margin = 12;
-        const r = el.getBoundingClientRect();
+        const r = shown.getBoundingClientRect();
         const p = pane.getBoundingClientRect();
         const dx = revealOffset(r.left, r.right, p.left + margin, p.right - margin);
         const dy = revealOffset(r.top, r.bottom, p.top + margin, p.bottom - margin);
         if (dx === 0 && dy === 0) return;
         const viewport = getViewport();
         void setViewport({ ...viewport, x: viewport.x - dx, y: viewport.y - dy });
+    }, [getViewport, setViewport]);
+    // Inputs that open with the editor or a reply take focus once, panning their row into view.
+    const focusOnMount = useCallback((el: HTMLInputElement | null) => {
+        if (el) focusAndReveal(el, el.closest<HTMLElement>('.slate-node__overlay-composer, .slate-node__overlay-input-row') ?? el);
+    }, [focusAndReveal]);
+    // While focus is inside this card's badge bar or thread, a control that unmounts under it (pinning,
+    // cancelling, closing a reply, the O cycle, a deleted note) hands focus to the thread if it is still open,
+    // else the badge, else "+ Note", instead of dropping it on the page body.
+    const focusInside = useRef(false);
+    const trackFocus = {
+        onFocus: () => { focusInside.current = true; },
+        onBlur: (e: React.FocusEvent) => {
+            const next = e.relatedTarget as HTMLElement | null;
+            // Focus moved elsewhere, or the user clicked away from a control that is still in the page.
+            if (next ? !(threadRef.current?.contains(next) || pinBarRef.current?.contains(next)) : e.target.isConnected) {
+                focusInside.current = false;
+            }
+        },
     };
+    useEffect(() => {
+        if (!focusInside.current || (document.activeElement && document.activeElement !== document.body)) return;
+        const next = threadRef.current ?? badgeRef.current ?? addRef.current;
+        if (next) focusAndReveal(next);
+    });
 
     useEffect(() => {
         setDraft('');
@@ -221,19 +250,15 @@ function NodeAnnotationOverlay({
     const submitNew = () => {
         const text = draft.trim();
         if (!text) return;
-        onCreate(text, tag);
+        onCreate(text, tag); // closes the editor
         setDraft('');
         setTag(undefined);
-        onCloseComposer();
     };
 
-    /** Discard the draft. If the card has notes by now (even ones an agent pinned while you drafted),
-     * keep its thread open so they stay visible in Badges mode. */
     const cancelComposer = () => {
         setDraft('');
         setTag(undefined);
-        if (annotations.length > 0) onActivateThread();
-        onCloseComposer();
+        onCancelComposer();
     };
 
     const submitReply = (noteId: string) => {
@@ -246,13 +271,21 @@ function NodeAnnotationOverlay({
 
     return (
         <>
-            <div className="slate-node__pin-bar nodrag nopan" onClick={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()}>
+            <div
+                ref={pinBarRef}
+                className="slate-node__pin-bar nodrag nopan nokey"
+                onClick={e => e.stopPropagation()}
+                onDoubleClick={e => e.stopPropagation()}
+                {...trackFocus}
+            >
                 {annotations.length > 0 && overlayVisibility !== 'hidden' && (
                     <button
                         type="button"
                         className={`slate-node__pin-btn slate-node__pin-btn--${badgeVariant}`}
                         data-testid={`node-annotation-badge-${nodeId}`}
                         title={`${annotations.length} overlay note(s) (${openCount} open) — click to toggle`}
+                        aria-label={`${annotations.length} ${annotations.length === 1 ? 'note' : 'notes'} on ${targetId} (${openCount} open)`}
+                        aria-expanded={showBody}
                         ref={badgeRef}
                         onClick={e => {
                             focusThreadOnOpen.current = e.detail === 0 && !showBody;
@@ -268,6 +301,7 @@ function NodeAnnotationOverlay({
                     data-testid={`node-annotate-btn-${nodeId}`}
                     title="Attach overlay note (C)"
                     aria-label={`Annotate ${targetId}`}
+                    ref={addRef}
                     onClick={onOpenComposer}
                 >
                     + Note
@@ -282,6 +316,7 @@ function NodeAnnotationOverlay({
                 <ViewportPortal>
                     <div
                         ref={el => {
+                            threadRef.current = el;
                             if (el && focusThreadOnOpen.current) {
                                 focusThreadOnOpen.current = false;
                                 focusAndReveal(el);
@@ -296,6 +331,9 @@ function NodeAnnotationOverlay({
                         onMouseDown={e => { e.stopPropagation(); onActivateThread(); }}
                         onClick={e => e.stopPropagation()}
                         onDoubleClick={e => e.stopPropagation()}
+                        // Right-click in a thread keeps the browser's text menu instead of the card's menu.
+                        onContextMenu={e => e.stopPropagation()}
+                        {...trackFocus}
                         onKeyDown={e => {
                             if (e.key !== 'Escape') return;
                             if (composerOpen) {
@@ -366,7 +404,7 @@ function NodeAnnotationOverlay({
                                                 className="slate-node__overlay-input"
                                                 aria-label="Reply to annotation"
                                                 placeholder="Reply to thread…"
-                                                autoFocus
+                                                ref={focusOnMount}
                                                 value={replyDraft}
                                                 onChange={e => setReplyDraft(e.target.value)}
                                                 onKeyDown={e => {
@@ -403,7 +441,7 @@ function NodeAnnotationOverlay({
                                         data-testid="node-annotation-input"
                                         aria-label={`Overlay note for ${targetId}`}
                                         placeholder="Leave a note for the agent… (Enter)"
-                                        autoFocus
+                                        ref={focusOnMount}
                                         value={draft}
                                         onChange={e => setDraft(e.target.value)}
                                         onKeyDown={e => {
@@ -798,7 +836,7 @@ function SlateNode({ id, data, selected, positionAbsoluteX, positionAbsoluteY }:
                     placement={placement}
                     overlayVisibility={overlayCtx.overlayVisibility}
                     onOpenComposer={() => overlayCtx.openComposer(id)}
-                    onCloseComposer={() => overlayCtx.closeComposer()}
+                    onCancelComposer={() => overlayCtx.cancelComposer()}
                     onActivateThread={() => overlayCtx.activateThread(id)}
                     onToggleThread={() => overlayCtx.toggleThread(id)}
                     onCreate={(body, tag) => overlayCtx.createOverlayNote(id, targetId, body, tag)}
@@ -2246,13 +2284,13 @@ function HarnessApp() {
     const [liveConsentOpen, setLiveConsentOpen] = useState(false);
     const [showAllContext, setShowAllContext] = useState(false);
     const [activeContextNodes, setActiveContextNodes] = useState<string[]>([]);
-    const [annotateMode, setAnnotateMode] = useState(false);
-    const [overlayVisibility, setOverlayVisibility] = useState<OverlayVisibility>('expanded');
-    const [composerNodeId, setComposerNodeId] = useState<string | null>(null);
-    const [openThreadNodeId, setOpenThreadNodeId] = useState<string | null>(null);
-    const [collapsedNodeIds, setCollapsedNodeIds] = useState<ReadonlySet<string>>(() => new Set());
-    const latestOverlayState = useRef({ overlayVisibility, composerNodeId, openThreadNodeId, collapsedNodeIds });
-    latestOverlayState.current = { overlayVisibility, composerNodeId, openThreadNodeId, collapsedNodeIds };
+    // All overlay UI state (display mode, annotate mode, editor, open thread, pending pin) goes through one
+    // reducer; see overlay_state.ts for the rules it keeps.
+    const [overlay, dispatchOverlay] = useReducer(overlayReducer, initialOverlayState);
+    const pinRequests = useRef(0);
+    const { annotateMode, overlayVisibility, composerNodeId, openThreadNodeId, collapsedNodeIds } = overlay;
+    const latestOverlayState = useRef(overlay);
+    latestOverlayState.current = overlay;
     const [activeActivity, setActiveActivity] = useState<AgentActivityEvent | null>(null);
     const [inspectorWidth, setInspectorWidth] = useState(360);
     const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
@@ -2369,7 +2407,7 @@ function HarnessApp() {
             }
             if (data.type === 'commandResult') {
                 setCommandResult(data.message);
-                if (!data.ok && data.message.startsWith('NOTE:')) pendingPin.current = null;
+                if (!data.ok && data.requestId) dispatchOverlay({ type: 'pinFailed', requestId: data.requestId });
             }
             if (data.type === 'searchResults') {
                 if (latestSearch.current !== null && data.query !== latestSearch.current) return;
@@ -2725,43 +2763,16 @@ function HarnessApp() {
     const endpointOf = (nodeId: string, handle: string | null | undefined) =>
         nodeId === '__input' || nodeId === '__output' ? handle ?? '' : `${nodeId}.${handle ?? 'out'}`;
 
-    const annotationCount = (nodeId: string) => graph.nodes.find(node => node.id === nodeId)?.data.annotations?.length ?? 0;
-    // Pinning opens the card's thread once the saved note arrives, so it shows in Badges mode too. A failed
-    // pin (the host replies `NOTE: …`) or a scope change drops it, so a later agent note shows as a badge.
-    const pendingPin = useRef<{ nodeId: string; count: number } | null>(null);
-    useEffect(() => {
-        const pin = pendingPin.current;
-        if (!pin || annotationCount(pin.nodeId) <= pin.count) return;
-        pendingPin.current = null;
-        setOpenThreadNodeId(pin.nodeId);
-    }, [graph]);
-
-    const openOverlayComposer = (nodeId: string) => {
-        setAnnotateMode(false);
-        setComposerNodeId(nodeId);
-        setCollapsedNodeIds(cur => {
-            if (!cur.has(nodeId)) return cur;
-            const next = new Set(cur);
-            next.delete(nodeId);
-            return next;
-        });
-    };
-
-    // A selection change drops another card's open thread back to its passive tier, but keeps the newly
-    // selected card's own thread open.
-    useEffect(() => {
-        setOpenThreadNodeId(cur => (cur === selected?.id ? cur : null));
-        // Likewise a pin still being saved on another card must not reopen that card's thread later.
-        if (pendingPin.current && pendingPin.current.nodeId !== selected?.id) pendingPin.current = null;
-    }, [selected?.id]);
-
-    useEffect(() => {
-        setComposerNodeId(null);
-        setOpenThreadNodeId(null);
-        setCollapsedNodeIds(new Set());
-        setAnnotateMode(false);
-        pendingPin.current = null;
-    }, [scopeKey]);
+    const openOverlayComposer = (nodeId: string) => dispatchOverlay({ type: 'openComposer', nodeId });
+    // Feed the overlay reducer the facts it reacts to: scope, notes per card, and the selection.
+    useEffect(() => dispatchOverlay({ type: 'scopeChanged' }), [scopeKey]);
+    const noteCounts = useMemo(
+        () => new Map(graph.nodes.filter(node => isAnnotatableNodeKind(node.data.kind)).map(node => [node.id, node.data.annotations?.length ?? 0])),
+        [graph],
+    );
+    useEffect(() => dispatchOverlay({ type: 'notesChanged', counts: noteCounts }), [noteCounts]);
+    const selectionKey = selectedNodes.map(node => node.id).join('\n');
+    useEffect(() => dispatchOverlay({ type: 'selectionChanged', selectedIds: selectionKey ? selectionKey.split('\n') : [] }), [selectionKey]);
 
     useEffect(() => {
         const onKey = (event: KeyboardEvent) => {
@@ -2770,7 +2781,9 @@ function HarnessApp() {
             if (
                 target?.matches('input, textarea, select, [contenteditable="true"]')
                 || target?.closest('.cm-editor, .slate-node__overlay-composer')
-                || (inOverlayControls && (event.key === 'Tab' || event.key === 'Delete' || event.key === 'Backspace' || (event.key === 'A' && event.shiftKey)))
+                // Inside a thread or badge bar, keys act on the focused control or the selected text: Cmd/Ctrl
+                // shortcuts copy text instead of cards, and Tab, Delete, and Shift+A never reach the canvas.
+                || (inOverlayControls && (event.metaKey || event.ctrlKey || event.key === 'Tab' || event.key === 'Delete' || event.key === 'Backspace' || (event.key === 'A' && event.shiftKey)))
                 || paletteOpen
                 || adding
                 || healthOpen
@@ -2829,11 +2842,7 @@ function HarnessApp() {
                 }
             } else if (event.key === 'Escape' && (composerNodeId || annotateMode)) {
                 event.preventDefault();
-                // Like the editor's own Esc: a card that has notes by now keeps its thread open, unless another
-                // card's thread is the open one (Escape pressed from inside it).
-                if (composerNodeId && annotationCount(composerNodeId) > 0) setOpenThreadNodeId(cur => cur ?? composerNodeId);
-                setComposerNodeId(null);
-                setAnnotateMode(false);
+                dispatchOverlay(composerNodeId ? { type: 'cancelComposer', from: 'canvas' } : { type: 'exitAnnotateMode' });
                 setCommandResult(annotateMode ? 'Exited annotate mode.' : 'Closed note editor.');
             } else if (event.key.toLowerCase() === 'c' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
                 event.preventDefault();
@@ -2842,21 +2851,13 @@ function HarnessApp() {
                     openOverlayComposer(selected.id);
                     setCommandResult(`Annotating ${targetId} — Enter to pin, Esc to cancel.`);
                 } else {
-                    setAnnotateMode(cur => {
-                        const next = !cur;
-                        setCommandResult(next ? 'Annotate mode ON — click any node to pin a note (Esc to exit).' : 'Annotate mode OFF.');
-                        return next;
-                    });
+                    dispatchOverlay({ type: 'toggleAnnotateMode' });
+                    setCommandResult(!annotateMode ? 'Annotate mode ON — click any node to pin a note (Esc to exit).' : 'Annotate mode OFF.');
                 }
             } else if (event.key.toLowerCase() === 'o' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
                 event.preventDefault();
-                setOpenThreadNodeId(null);
-                setCollapsedNodeIds(new Set());
-                setOverlayVisibility(cur => {
-                    const next: OverlayVisibility = cur === 'expanded' ? 'badges' : cur === 'badges' ? 'hidden' : 'expanded';
-                    setCommandResult(`Annotation overlays: ${next}.`);
-                    return next;
-                });
+                dispatchOverlay({ type: 'cycleVisibility' });
+                setCommandResult(`Annotation overlays: ${nextOverlayVisibility(overlayVisibility)}.`);
             } else if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
                 event.preventDefault();
                 if (selected?.data.flowId) enterFlow(selected.data.flowId);
@@ -3230,35 +3231,18 @@ function HarnessApp() {
         openThreadNodeId,
         collapsedNodeIds,
         activeActivity,
-        openComposer: (nodeId: string) => {
-            openOverlayComposer(nodeId);
-        },
-        closeComposer: () => setComposerNodeId(null),
-        activateThread: (nodeId: string) => setOpenThreadNodeId(nodeId),
-        toggleThread: (nodeId: string) => {
-            if (overlayVisibility === 'expanded') {
-                const expanding = collapsedNodeIds.has(nodeId);
-                setCollapsedNodeIds(cur => {
-                    const next = new Set(cur);
-                    if (expanding) next.delete(nodeId);
-                    else next.add(nodeId);
-                    return next;
-                });
-                setOpenThreadNodeId(expanding ? nodeId : null);
-            } else {
-                setOpenThreadNodeId(cur => cur === nodeId ? null : nodeId);
-            }
-        },
+        openComposer: openOverlayComposer,
+        cancelComposer: () => dispatchOverlay({ type: 'cancelComposer', from: 'editor' }),
+        activateThread: (nodeId: string) => dispatchOverlay({ type: 'activateThread', nodeId }),
+        toggleThread: (nodeId: string) => dispatchOverlay({ type: 'toggleThread', nodeId }),
         createOverlayNote: (nodeId: string, targetId: string, body: string, tag?: NoteTag) => {
-            pendingPin.current = { nodeId, count: annotationCount(nodeId) };
+            const requestId = `pin-${++pinRequests.current}`;
+            dispatchOverlay({ type: 'pinSubmitted', nodeId, requestId });
             const title = body.slice(0, 48);
-            if (overlayVisibility === 'hidden') {
-                setOverlayVisibility('expanded');
-                setCollapsedNodeIds(new Set());
-            }
             if (vscode) {
                 vscode.postMessage({
                     type: 'noteCreate',
+                    requestId,
                     revision: snapshot.revision,
                     mode: 'overlay',
                     attachedTo: targetId,
@@ -3318,7 +3302,7 @@ function HarnessApp() {
                 setSnapshot(cur => ({ ...cur, notes: (cur.notes ?? []).filter(n => n.id !== noteId) }));
             }
         },
-    }), [scopeKey, annotateMode, overlayVisibility, composerNodeId, openThreadNodeId, collapsedNodeIds, activeActivity, snapshot.revision]);
+    }), [scopeKey, overlay, activeActivity, snapshot.revision]);
 
     return (
         <main className="harness-shell" style={{ '--inspector-width': `${effectiveInspectorWidth}px` } as React.CSSProperties}>
@@ -3372,7 +3356,7 @@ function HarnessApp() {
                             if (selected && isAnnotatableNodeKind(selected.data.kind) && !annotateMode) {
                                 openOverlayComposer(selected.id);
                             } else {
-                                setAnnotateMode(cur => !cur);
+                                dispatchOverlay({ type: 'toggleAnnotateMode' });
                             }
                         }}
                     >
@@ -3383,11 +3367,7 @@ function HarnessApp() {
                         className="harness-overlay-toggle"
                         data-testid="overlay-visibility-toggle"
                         title="Cycle annotation overlay display: expanded → badges → hidden (O)"
-                        onClick={() => {
-                            setOpenThreadNodeId(null);
-                            setCollapsedNodeIds(new Set());
-                            setOverlayVisibility(cur => cur === 'expanded' ? 'badges' : cur === 'badges' ? 'hidden' : 'expanded');
-                        }}
+                        onClick={() => dispatchOverlay({ type: 'cycleVisibility' })}
                     >
                         Overlays: {overlayVisibility}
                     </button>
@@ -3583,7 +3563,7 @@ function HarnessApp() {
                 {annotateMode && (
                     <div className="harness-annotate-banner" data-testid="annotate-mode-banner" role="status">
                         <span>ANNOTATE MODE · Click any node to pin a note for the agent</span>
-                        <button type="button" onClick={() => setAnnotateMode(false)}>Exit [Esc]</button>
+                        <button type="button" onClick={() => dispatchOverlay({ type: 'exitAnnotateMode' })}>Exit [Esc]</button>
                     </div>
                 )}
                 {graph.nodes.length === 0 && <div className="harness-empty">{scope.flow
@@ -3615,7 +3595,7 @@ function HarnessApp() {
                     zoomOnDoubleClick={false}
                     onNodeContextMenu={(event, node) => openBoardMenu(event, node)}
                     onPaneContextMenu={event => openBoardMenu(event, null)}
-                    onPaneClick={() => { setBoardMenu(null); setHighlight(null); setActiveContextNodes([]); setOpenThreadNodeId(null); }}
+                    onPaneClick={() => { setBoardMenu(null); setHighlight(null); setActiveContextNodes([]); dispatchOverlay({ type: 'paneClicked' }); }}
                     onNodeDragStop={(_, node, dragged) => {
                         const moved = Object.fromEntries((dragged.length ? dragged : [node]).map(item => [item.id, item.position]));
                         // The first drag pins every node still on a fallback spot, so the board keeps its

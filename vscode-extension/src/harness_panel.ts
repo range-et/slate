@@ -697,8 +697,9 @@ export class HarnessPanel implements vscode.Disposable {
         };
     }
 
-    private postCommandResult(ok: boolean, message: string): void {
-        void this.postMessage({ type: 'commandResult', ok, message });
+    /** `requestId` echoes the webview's id for the request this answers, so it can match its own results. */
+    private postCommandResult(ok: boolean, message: string, requestId?: unknown): void {
+        void this.postMessage({ type: 'commandResult', ok, message, ...(typeof requestId === 'string' ? { requestId } : {}) });
     }
 
     private fallbackLlmSettings(): LlmConfigInput {
@@ -3026,9 +3027,9 @@ export class HarnessPanel implements vscode.Disposable {
             await folder.writeLayout();
             await this.refresh();
             if (select) await this.postMessage({ type: 'selectUnit', unitId: select });
-            this.postCommandResult(true, 'NOTE: saved to slate/layout.json');
+            this.postCommandResult(true, 'NOTE: saved to slate/layout.json', message.requestId);
         } catch (error) {
-            this.postCommandResult(false, `NOTE: ${error instanceof Error ? error.message : String(error)}`);
+            this.postCommandResult(false, `NOTE: ${error instanceof Error ? error.message : String(error)}`, message.requestId);
         }
     }
 

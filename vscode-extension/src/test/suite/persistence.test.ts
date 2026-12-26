@@ -15,7 +15,7 @@ const candidate = 'def normalize(score: int, maximum: int) -> int:\n    return s
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value, null, 2) + '\n');
 const post = (message: unknown) => vscode.commands.executeCommand('slate.test.postMessage', message);
 const act = (action: Record<string, unknown>) => post({ type: 'action', action });
-type Message = { type: string; message?: string; ok?: boolean; proposal?: { id: string; candidate: string }; proposalId?: string; unitId?: string };
+type Message = { type: string; message?: string; ok?: boolean; proposal?: { id: string; candidate: string }; proposalId?: string; unitId?: string; requestId?: string };
 const messages = async () => await vscode.commands.executeCommand<Message[]>('slate.test.takeMessages') ?? [];
 
 async function eventually(check: () => Promise<boolean>, label: string, timeoutMs = 8000): Promise<void> {
@@ -2648,9 +2648,11 @@ suite('Slate native persistence and proposal QA', () => {
                 attachedTo: 'normalize',
                 body: 'Guard division by zero',
                 tag: 'fix',
+                requestId: 'pin-1',
             });
             let out = await messages();
-            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            // The result echoes the webview's request id so it can tell its own pin's result from other commands'.
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true && m.requestId === 'pin-1'), JSON.stringify(out));
 
             await post({
                 type: 'noteCreate',
@@ -2760,10 +2762,11 @@ suite('Slate native persistence and proposal QA', () => {
                 mode: 'overlay',
                 attachedTo: 'normalize',
                 body: '   ',
+                requestId: 'pin-2',
             });
             out = await messages();
             assert.ok(
-                out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('empty')),
+                out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('empty') && m.requestId === 'pin-2'),
                 JSON.stringify(out),
             );
             assert.equal((await read('slate', 'layout.json')).notes.length, countBeforeInvalid);
