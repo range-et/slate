@@ -1711,6 +1711,9 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await page.keyboard.press('o');
     await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
     await expect(letterOverlay).toHaveCount(0);
+    // Clear the selection so the selected normalize_score card (z-index 1000) cannot cover letter's badge.
+    await page.locator('.react-flow__pane').click({ position: { x: 15, y: 15 } });
+    await expect(page.locator('.react-flow__node.selected')).toHaveCount(0);
     const letterBadge = page.getByTestId('node-annotation-badge-placeholder-letter');
     // Shrink the canvas until the card, its thread, and the 12px reveal margins no longer fit together (sized
     // from measured boxes so font metrics on any platform give the same situation). Then pan the card (and its
@@ -1824,16 +1827,39 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await expect(normOverlay).toHaveCount(0);
     await pushNotes(105, [noteOn('human-1', 'Pinned by keyboard')]);
     await expect(normOverlay).toContainText('Pinned by keyboard');
+    // A save that lands after you select another card does not reopen the pinned card's thread.
+    await selectCard('placeholder-letter');
+    await expect(normOverlay).toHaveCount(0);
+    await openNoteEditor('scoring/normalize_score');
+    await normInput.fill('Saved late');
+    await normInput.press('Enter');
+    await selectCard('clamp');
+    await pushNotes(106, [noteOn('human-1', 'Pinned by keyboard'), noteOn('human-2', 'Saved late')]);
+    await expect(page.getByTestId('node-annotation-badge-scoring/normalize_score')).toContainText('2');
+    await expect(normOverlay).toHaveCount(0);
     // An agent note that lands while you draft on a card stays visible after Esc.
     await selectCard('placeholder-letter');
     await expect(normOverlay).toHaveCount(0);
-    await pushNotes(106, []);
+    await pushNotes(107, []);
     await openNoteEditor('scoring/normalize_score');
-    await pushNotes(107, [noteOn('agent-3', 'Agent while drafting')]);
+    await pushNotes(108, [noteOn('agent-3', 'Agent while drafting')]);
     await expect(normOverlay).toContainText('Agent while drafting');
     await normInput.press('Escape');
     await expect(normOverlay.getByTestId('node-annotation-composer-scoring/normalize_score')).toHaveCount(0);
     await expect(normOverlay).toContainText('Agent while drafting');
+    // Escape from inside letter's open thread closes normalize_score's editor (its card has notes) but keeps
+    // letter's thread the open one.
+    await page.locator('.react-flow__pane').click({ position: { x: 15, y: 15 } });
+    await letterBadge.focus();
+    await page.keyboard.press('Enter');
+    await expect(letterOverlay).toBeFocused();
+    await openNoteEditor('scoring/normalize_score');
+    await expect(normInput).toBeFocused();
+    await letterOverlay.getByRole('button', { name: 'Reply to annotation' }).focus();
+    await page.keyboard.press('Escape');
+    await expect(normOverlay).toHaveCount(0);
+    await expect(letterOverlay).toBeVisible();
+    await expect(letterBadge).toBeFocused();
     await selectCard('clamp');
     await page.keyboard.press('o');
     await page.keyboard.press('o');

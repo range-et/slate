@@ -2751,6 +2751,8 @@ function HarnessApp() {
     // selected card's own thread open.
     useEffect(() => {
         setOpenThreadNodeId(cur => (cur === selected?.id ? cur : null));
+        // Likewise a pin still being saved on another card must not reopen that card's thread later.
+        if (pendingPin.current && pendingPin.current.nodeId !== selected?.id) pendingPin.current = null;
     }, [selected?.id]);
 
     useEffect(() => {
@@ -2827,8 +2829,9 @@ function HarnessApp() {
                 }
             } else if (event.key === 'Escape' && (composerNodeId || annotateMode)) {
                 event.preventDefault();
-                // Like the editor's own Esc: a card that has notes by now keeps its thread open.
-                if (composerNodeId && annotationCount(composerNodeId) > 0) setOpenThreadNodeId(composerNodeId);
+                // Like the editor's own Esc: a card that has notes by now keeps its thread open, unless another
+                // card's thread is the open one (Escape pressed from inside it).
+                if (composerNodeId && annotationCount(composerNodeId) > 0) setOpenThreadNodeId(cur => cur ?? composerNodeId);
                 setComposerNodeId(null);
                 setAnnotateMode(false);
                 setCommandResult(annotateMode ? 'Exited annotate mode.' : 'Closed note editor.');
