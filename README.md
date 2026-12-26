@@ -32,6 +32,16 @@ Above the 60-line atomic level, logic is wired as typed flow graphs combining pr
 
 ![Slate flow graph showing typed ports wired end to end with live observed execution values](src/assets/slate-flow-graph.png)
 
+### Notes on the Canvas & Live Agent Activity
+
+Press `C` to pin a note on any card, tag it (`fix`, `change`, `question`, `keep`, `split`), and reply or resolve it in place; `O` switches between full threads, badges only, and hidden. The agent receives open notes with its MCP tool results, answers in the thread, and resolves what it addressed:
+
+![Slate canvas with note threads under cards: a fix note with an agent reply, an open question, a resolved note, and an open note editor with tag chips](src/assets/slate-note-threads.png)
+
+While MCP tools run, an `AGENT · phase` halo marks the card the agent is working on (shown here in badges mode):
+
+![Slate canvas in badges mode with an AGENT forging halo on normalize_score and an agent reply in the clamp thread](src/assets/slate-agent-activity.png)
+
 ## Language Support
 
 | Language | Parse & Edit | Flow Compile | Tier 2 Batch Forge & Per-Node Verification |

@@ -17,8 +17,8 @@ test.describe('Landing Page (src/index.html) Monad & STE E2E', () => {
             await expect(page.locator(`#${id}`)).toBeVisible();
         }
         const shots = page.locator('#interface img');
-        await expect(shots).toHaveCount(3);
-        for (let i = 0; i < 3; i += 1) {
+        await expect(shots).toHaveCount(5);
+        for (let i = 0; i < 5; i += 1) {
             await shots.nth(i).scrollIntoViewIfNeeded();
             await expect.poll(async () => shots.nth(i).evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true);
         }

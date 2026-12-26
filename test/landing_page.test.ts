@@ -82,6 +82,8 @@ describe('Product landing page (src/index.html)', () => {
             'slate-canvas-overview.png',
             'slate-workbench-forge.png',
             'slate-flow-graph.png',
+            'slate-note-threads.png',
+            'slate-agent-activity.png',
         ];
         for (const file of files) {
             const diskPath = path.resolve(__dirname, '../src/assets', file);
