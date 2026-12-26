@@ -1767,7 +1767,21 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await expect(node('placeholder-letter')).toHaveClass(/selected/);
     await page.keyboard.press('c');
     await expect(letterOverlay.getByTestId('node-annotation-input')).toBeFocused();
-    await expect.poll(() => insidePane(letterOverlay.getByTestId('node-annotation-composer-placeholder-letter')), { message: 'editor is revealed inside the canvas' }).toBe(true);
+    const letterComposer = letterOverlay.getByTestId('node-annotation-composer-placeholder-letter');
+    await expect.poll(() => insidePane(letterComposer), { message: 'editor is revealed inside the canvas' }).toBe(true);
+    // At the top edge too: with the editor's tag chips panned above the canvas, reopening it with C reveals
+    // the whole editor, not just its input row.
+    const composerTop = (await letterComposer.boundingBox())!.y;
+    await page.mouse.move(paneBox.x + 15, paneBox.y + paneBox.height - 15);
+    await page.mouse.down();
+    await page.mouse.move(paneBox.x + 15, paneBox.y + paneBox.height - 15 - (composerTop - (paneBox.y - 10)), { steps: 6 });
+    await page.mouse.up();
+    await expect.poll(async () => (await letterComposer.boundingBox())!.y, { message: 'tag chips sit above the canvas top edge' }).toBeLessThan(paneBox.y);
+    await page.keyboard.press('Escape');
+    await expect(letterComposer).toHaveCount(0);
+    await page.keyboard.press('c');
+    await expect(letterOverlay.getByTestId('node-annotation-input')).toBeFocused();
+    await expect.poll(() => insidePane(letterComposer), { message: 'whole editor is revealed at the top edge' }).toBe(true);
     // Controls that unmount under focus hand it to the thread, never to the page body: Esc in the editor...
     await page.keyboard.press('Escape');
     await expect(letterOverlay.getByTestId('node-annotation-composer-placeholder-letter')).toHaveCount(0);
@@ -1802,7 +1816,8 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await page.keyboard.press('o');
     await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('hidden');
     await expect(letterBadge).toHaveCount(0);
-    await expect(page.getByTestId('node-annotate-btn-placeholder-letter')).toBeFocused();
+    // ("+ Note" is hidden on an unselected card, so the card itself takes focus.)
+    await expect(node('placeholder-letter')).toBeFocused();
     await page.locator('.react-flow__pane').click({ position: { x: 15, y: 15 } });
     await page.keyboard.press('o');
     await page.keyboard.press('o');
@@ -1875,8 +1890,8 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await normInput.fill('Pinned by keyboard');
     await normInput.press('Enter');
     await expect(normOverlay).toHaveCount(0);
-    // The editor closed with the card's only thread, so focus lands on its "+ Note" button.
-    await expect(page.getByTestId('node-annotate-btn-scoring/normalize_score')).toBeFocused();
+    // The editor closed with the card's only thread, so focus lands on the card.
+    await expect(node('scoring/normalize_score')).toBeFocused();
     // A failure answering an earlier note command (not this pin's request) does not cancel the pin.
     expect(await lastPinRequest()).not.toBe(rejectedId);
     await page.evaluate(requestId => window.postMessage({ type: 'commandResult', ok: false, message: 'NOTE: invalid note status', requestId }, '*'), rejectedId);
@@ -1920,6 +1935,22 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await page.keyboard.press('o');
     await page.keyboard.press('o');
     await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('expanded');
+    // In a thread taller than its scroll area, C scrolls the thread so the editor below the notes shows.
+    await pushNotes(109, Array.from({ length: 6 }, (_, i) => noteOn(`long-${i}`, `Long thread note ${i} with enough words to wrap onto a second line`)));
+    await selectCard('scoring/normalize_score');
+    await expect(normOverlay).toContainText('Long thread note 5');
+    await page.keyboard.press('c');
+    await expect(normInput).toBeFocused();
+    const normComposer = normOverlay.getByTestId('node-annotation-composer-scoring/normalize_score');
+    await expect.poll(async () => {
+        const thread = (await normOverlay.boundingBox())!;
+        const composer = (await normComposer.boundingBox())!;
+        return composer.y >= thread.y - 1 && composer.y + composer.height <= thread.y + thread.height + 1;
+    }, { message: 'editor is scrolled into view inside its thread' }).toBe(true);
+    expect(await normOverlay.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    await normInput.press('Escape');
+    await pushNotes(110, [noteOn('agent-3', 'Agent while drafting')]);
+    await selectCard('clamp');
 
     // 4. Animated fits (palette "Fit view", duration 300) animate normally but jump instantly under reduced motion.
     /** Run palette "Fit view" while recording the viewport transform on every animation frame; returns the

@@ -1070,7 +1070,7 @@ function attachOverlayAnnotations(
     flowScope: string | null = null,
 ): Set<string> {
     const attachedIds = new Set<string>();
-    const overlays = (snapshot.notes ?? []).filter(note => note.mode === 'overlay' && Boolean(note.attachedTo));
+    const overlays = (snapshot.notes ?? []).filter((note): note is BoardNote & { attachedTo: string } => note.mode === 'overlay' && Boolean(note.attachedTo));
     if (overlays.length === 0) return attachedIds;
     const exactFlowIds = new Set((snapshot.flows ?? []).map(entry => entry.id));
     const placeholderIds = new Set((snapshot.placeholders ?? []).map(ph => ph.id));
@@ -1134,7 +1134,6 @@ function attachOverlayAnnotations(
         const isFlowLocalKind = node.data.kind === 'region' || node.data.kind === 'value' || node.data.kind === 'viewer' || node.data.kind === 'ref' || node.data.kind === 'instance';
         const isFlowCardOrFlowRef = node.data.kind === 'flow' || ((node.data.kind === 'ref' || node.data.kind === 'instance') && !node.data.broken && Boolean(node.data.flowId));
         const matched = overlays.filter(note => {
-            if (!note.attachedTo) return false;
             const parsedItem = parseFlowItemTarget(note.attachedTo);
             if (parsedItem) {
                 return isFlowLocalKind && parsedItem.flowId === effectiveFlow && parsedItem.itemId === node.id;

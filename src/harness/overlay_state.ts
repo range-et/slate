@@ -119,12 +119,13 @@ export function overlayReducer(state: OverlayUiState, event: OverlayEvent): Over
             return { ...state, composerNodeId: null, annotateMode: false, openThreadNodeId: order.find(hasNotes) ?? null };
         }
         case 'pinSubmitted': {
-            if (!state.noteCounts.has(event.nodeId)) return state;
+            const count = state.noteCounts.get(event.nodeId);
+            if (count === undefined) return state;
             const reveal = state.overlayVisibility === 'hidden';
             return {
                 ...state,
                 composerNodeId: null,
-                pendingPin: { nodeId: event.nodeId, count: state.noteCounts.get(event.nodeId) ?? 0, requestId: event.requestId },
+                pendingPin: { nodeId: event.nodeId, count, requestId: event.requestId },
                 overlayVisibility: reveal ? 'expanded' : state.overlayVisibility,
                 collapsedNodeIds: reveal ? new Set() : state.collapsedNodeIds,
             };

@@ -181,7 +181,6 @@ function NodeAnnotationOverlay({
     const [replyingId, setReplyingId] = useState<string | null>(null);
     const [replyDraft, setReplyDraft] = useState('');
     const badgeRef = useRef<HTMLButtonElement>(null);
-    const addRef = useRef<HTMLButtonElement>(null);
     const pinBarRef = useRef<HTMLDivElement>(null);
     const threadRef = useRef<HTMLDivElement | null>(null);
     // The thread lives in the viewport portal, outside the card's tab order, so a keyboard-opened
@@ -189,12 +188,21 @@ function NodeAnnotationOverlay({
     const focusThreadOnOpen = useRef(false);
     const { getViewport, setViewport } = useReactFlow();
     /**
-     * Focus an overlay control without browser scrolling (React Flow's wrapper undoes it anyway), then pan
-     * the canvas just enough to show `shown` (the control itself by default).
+     * Focus an overlay control without browser scrolling (React Flow's wrapper undoes it anyway), scroll its
+     * thread's own scroll area to show `shown` (the control itself by default), then pan the canvas just
+     * enough to show it.
      */
     const focusAndReveal = useCallback((el: HTMLElement, shown: HTMLElement = el) => {
         const pane = el.closest('.react-flow')!; // threads (via ViewportPortal) and badges render inside it
         el.focus({ preventScroll: true });
+        // Looked up from the DOM: during a commit the thread's ref can still be detached when a child mounts.
+        const thread = shown.parentElement?.closest<HTMLElement>('.slate-node__overlay');
+        if (thread) {
+            const t = thread.getBoundingClientRect();
+            const s = shown.getBoundingClientRect();
+            // Screen pixels carry the canvas zoom; scrollTop is in the thread's own unzoomed pixels.
+            thread.scrollTop += revealOffset(s.top, s.bottom, t.top, t.bottom) * thread.offsetHeight / t.height;
+        }
         const margin = 12;
         const r = shown.getBoundingClientRect();
         const p = pane.getBoundingClientRect();
@@ -204,13 +212,15 @@ function NodeAnnotationOverlay({
         const viewport = getViewport();
         void setViewport({ ...viewport, x: viewport.x - dx, y: viewport.y - dy });
     }, [getViewport, setViewport]);
-    // Inputs that open with the editor or a reply take focus once, panning their row into view.
+    // Inputs that open with the editor or a reply take focus once, revealing the whole editor (tag chips
+    // included) or the reply row.
     const focusOnMount = useCallback((el: HTMLInputElement | null) => {
-        if (el) focusAndReveal(el, el.closest<HTMLElement>('.slate-node__overlay-composer, .slate-node__overlay-input-row') ?? el);
+        if (el) focusAndReveal(el, el.closest<HTMLElement>('.slate-node__overlay-composer') ?? el.closest<HTMLElement>('.slate-node__overlay-input-row')!);
     }, [focusAndReveal]);
     // While focus is inside this card's badge bar or thread, a control that unmounts under it (pinning,
     // cancelling, closing a reply, the O cycle, a deleted note) hands focus to the thread if it is still open,
-    // else the badge, else "+ Note", instead of dropping it on the page body.
+    // else the badge, else the card itself (always focusable, unlike "+ Note", which is hidden on unselected
+    // cards), instead of dropping it on the page body.
     const focusInside = useRef(false);
     const trackFocus = {
         onFocus: () => { focusInside.current = true; },
@@ -224,8 +234,7 @@ function NodeAnnotationOverlay({
     };
     useEffect(() => {
         if (!focusInside.current || (document.activeElement && document.activeElement !== document.body)) return;
-        const next = threadRef.current ?? badgeRef.current ?? addRef.current;
-        if (next) focusAndReveal(next);
+        focusAndReveal(threadRef.current ?? badgeRef.current ?? pinBarRef.current!.closest<HTMLElement>('.react-flow__node')!);
     });
 
     useEffect(() => {
@@ -301,7 +310,6 @@ function NodeAnnotationOverlay({
                     data-testid={`node-annotate-btn-${nodeId}`}
                     title="Attach overlay note (C)"
                     aria-label={`Annotate ${targetId}`}
-                    ref={addRef}
                     onClick={onOpenComposer}
                 >
                     + Note
