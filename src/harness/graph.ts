@@ -5,7 +5,7 @@ import {
 } from '../../vscode-extension/src/flow';
 import { analyzeProjectGraph, type GraphAnalyticsReport } from '../../vscode-extension/src/graph_analytics';
 import { classFrameColumns, placeUnpositioned } from './auto_layout';
-import type { BoardNote, ClassCohesionMetrics, ClassFrameField, FlowRegion, HarnessDocument, HarnessSnapshot, HarnessUnit, InstanceRunObservation, NodeGuardrailsReport, NodeUsageInfo, NodeVerificationResult, ObservedValue, Placeholder, SemanticGraphEdgeKind, SlateFlow, TestCase, UnitAnalytics, UnitMetrics } from './types';
+import type { AgentActivityEvent, BoardNote, ClassCohesionMetrics, ClassFrameField, FlowRegion, HarnessDocument, HarnessSnapshot, HarnessUnit, InstanceRunObservation, NodeGuardrailsReport, NodeUsageInfo, NodeVerificationResult, ObservedValue, Placeholder, SemanticGraphEdgeKind, SlateFlow, TestCase, UnitAnalytics, UnitMetrics } from './types';
 
 const GROUP_COLORS = ['var(--strata-info)', 'var(--strata-end)', 'var(--strata-warning)', 'var(--strata-start)'];
 
@@ -108,6 +108,8 @@ export type SlateNodeData = {
     analytics?: UnitAnalytics;
     /** Class cohesion & coupling metrics for Class-as-Frame nodes (#72). */
     classCohesion?: ClassCohesionMetrics;
+    /** On-node overlay annotations attached to this node (`mode === 'overlay'`). */
+    annotations?: BoardNote[];
 };
 
 function compactOutsideStrings(text: string): string {
@@ -936,6 +938,7 @@ export function buildGraph(
     const saved = savedPositionIds(snapshot, scope);
     if (scope.flow) {
         buildFlow(snapshot, scope.flow, nodes, edges);
+        attachOverlayAnnotations(snapshot, nodes, scope.flow);
         placeUnpositioned(nodes, saved, { flow: true, edges });
         return { nodes, edges };
     }
@@ -945,6 +948,7 @@ export function buildGraph(
             { includePercolation: false, includeImpactSets: false },
         );
         buildDefinitionNodes(snapshot, nodes, true, analytics);
+        attachOverlayAnnotations(snapshot, nodes, null);
         placeUnpositioned(nodes, saved);
         const rfIdByNodeId = new Map<string, string>();
         for (const n of nodes) {
@@ -1005,13 +1009,202 @@ export function buildGraph(
     return { nodes, edges, ...(options?.contextFilter && options.contextFilter !== 'all' ? { totalContextEdges } : {}) };
 }
 
+function rootOwnedIds(snapshot: HarnessSnapshot): Set<string> {
+    const owned = new Set<string>();
+    for (const doc of snapshot.documents) {
+        const docNodeId = nodeIdOf(doc.path);
+        if (docNodeId) owned.add(docNodeId);
+        for (const unit of doc.units) owned.add(unit.id);
+    }
+    for (const entry of snapshot.flows ?? []) {
+        owned.add(entry.id);
+        owned.add(`flow:${entry.id}`);
+        if (entry.id === MAIN_FLOW && entry.flow) {
+            for (const inst of entry.flow.instances) owned.add(inst.id);
+            for (const region of entry.flow.regions ?? []) owned.add(region.id);
+        }
+    }
+    for (const ph of snapshot.placeholders ?? []) owned.add(ph.id);
+    for (const ref of snapshot.refs ?? []) owned.add(ref.id);
+    return owned;
+}
+
+function uniqueSubflowLocalIdOwner(snapshot: HarnessSnapshot, localId: string): string | null {
+    let ownerFlow: string | null = null;
+    for (const entry of snapshot.flows ?? []) {
+        if (entry.id === MAIN_FLOW || !entry.flow) continue;
+        const hasItem = entry.flow.instances.some(inst => inst.id === localId)
+            || (entry.flow.regions?.some(region => region.id === localId) ?? false);
+        if (!hasItem) continue;
+        if (ownerFlow !== null && ownerFlow !== entry.id) return null; // ambiguous across multiple subflows
+        ownerFlow = entry.id;
+    }
+    return ownerFlow;
+}
+
+export function formatFlowTarget(flowId: string): string {
+    return `flow-card:${flowId}`;
+}
+
+export function formatFlowItemTarget(flowId: string, itemId: string): string {
+    return `flow-item:${encodeURIComponent(flowId)}:${encodeURIComponent(itemId)}`;
+}
+
+function parseFlowItemTarget(attachedTo: string): { flowId: string; itemId: string } | null {
+    if (!attachedTo.startsWith('flow-item:')) return null;
+    const rest = attachedTo.slice('flow-item:'.length);
+    const sep = rest.indexOf(':');
+    if (sep <= 0 || sep === rest.length - 1) return null;
+    try {
+        const flowId = decodeURIComponent(rest.slice(0, sep));
+        const itemId = decodeURIComponent(rest.slice(sep + 1));
+        return flowId && itemId ? { flowId, itemId } : null;
+    } catch {
+        return null;
+    }
+}
+
+function attachOverlayAnnotations(
+    snapshot: HarnessSnapshot,
+    nodes: Node<SlateNodeData>[],
+    flowScope: string | null = null,
+): Set<string> {
+    const attachedIds = new Set<string>();
+    const overlays = (snapshot.notes ?? []).filter((note): note is BoardNote & { attachedTo: string } => note.mode === 'overlay' && Boolean(note.attachedTo));
+    if (overlays.length === 0) return attachedIds;
+    const exactFlowIds = new Set((snapshot.flows ?? []).map(entry => entry.id));
+    const placeholderIds = new Set((snapshot.placeholders ?? []).map(ph => ph.id));
+    const rootOwned = flowScope ? rootOwnedIds(snapshot) : null;
+    for (const node of nodes) {
+        if (node.data.kind === 'note' || node.data.kind === 'folder' || node.data.kind === 'group') continue;
+        const effectiveFlow = flowScope ?? MAIN_FLOW;
+        const canonicalFlowItemId = formatFlowItemTarget(effectiveFlow, node.id);
+        const legacyFlowItemId = `flow:${effectiveFlow}:${node.id}`;
+        const legacyCollidesWithFlowCard = exactFlowIds.has(`${effectiveFlow}:${node.id}`);
+        const matchKeys = new Set<string>();
+        const canMatchUnscopedSubflowId = Boolean(
+            flowScope
+            && rootOwned
+            && !rootOwned.has(node.id)
+            && uniqueSubflowLocalIdOwner(snapshot, node.id) === flowScope,
+        );
+        if (node.data.kind === 'region' || node.data.kind === 'value' || node.data.kind === 'viewer') {
+            matchKeys.add(canonicalFlowItemId);
+            if (!legacyCollidesWithFlowCard) matchKeys.add(legacyFlowItemId);
+            if (!flowScope) {
+                matchKeys.add(node.id);
+            } else if (canMatchUnscopedSubflowId) {
+                matchKeys.add(node.id);
+            }
+        } else if (node.data.kind === 'ref' || node.data.kind === 'instance') {
+            matchKeys.add(canonicalFlowItemId);
+            if (!legacyCollidesWithFlowCard) matchKeys.add(legacyFlowItemId);
+            if (!flowScope) {
+                matchKeys.add(node.id);
+            } else if (canMatchUnscopedSubflowId) {
+                matchKeys.add(node.id);
+            }
+            if (!node.data.broken) {
+                if (node.data.unit?.id) matchKeys.add(node.data.unit.id);
+                if (node.data.target && !node.data.flowId) matchKeys.add(node.data.target);
+                if (node.data.flowId) {
+                    if (!node.data.flowId.startsWith('flow:') && !node.data.flowId.startsWith('flow-item:') && !node.data.flowId.startsWith('flow-card:')) {
+                        matchKeys.add(node.data.flowId);
+                    }
+                    if (!placeholderIds.has(`flow:${node.data.flowId}`)) {
+                        matchKeys.add(`flow:${node.data.flowId}`);
+                    }
+                }
+            }
+        } else {
+            if (!(node.data.kind === 'flow' && placeholderIds.has(node.id))) {
+                matchKeys.add(node.id);
+            }
+            if (node.data.unit?.id) matchKeys.add(node.data.unit.id);
+            if (node.data.placeholder?.id) matchKeys.add(node.data.placeholder.id);
+            if (node.data.flowId) {
+                if (!node.data.flowId.startsWith('flow:') && !node.data.flowId.startsWith('flow-item:') && !node.data.flowId.startsWith('flow-card:')) {
+                    matchKeys.add(node.data.flowId);
+                }
+                if (!placeholderIds.has(`flow:${node.data.flowId}`)) {
+                    matchKeys.add(`flow:${node.data.flowId}`);
+                }
+            }
+        }
+        const isFlowLocalKind = node.data.kind === 'region' || node.data.kind === 'value' || node.data.kind === 'viewer' || node.data.kind === 'ref' || node.data.kind === 'instance';
+        const isFlowCardOrFlowRef = node.data.kind === 'flow' || ((node.data.kind === 'ref' || node.data.kind === 'instance') && !node.data.broken && Boolean(node.data.flowId));
+        const matched = overlays.filter(note => {
+            const parsedItem = parseFlowItemTarget(note.attachedTo);
+            if (parsedItem) {
+                return isFlowLocalKind && parsedItem.flowId === effectiveFlow && parsedItem.itemId === node.id;
+            }
+            if (note.attachedTo.startsWith('flow-card:')) {
+                const flowId = note.attachedTo.slice('flow-card:'.length);
+                return Boolean(flowId && isFlowCardOrFlowRef && node.data.flowId === flowId);
+            }
+            if (note.attachedTo.startsWith('placeholder:')) {
+                const phId = note.attachedTo.slice('placeholder:'.length);
+                return Boolean(phId && node.data.kind === 'placeholder' && (node.data.placeholder?.id ?? node.id) === phId);
+            }
+            if (!matchKeys.has(note.attachedTo)) return false;
+            // Subflow item pins (e.g. `flow:main:daily:threshold` for `threshold` in `main:daily`)
+            // must not alias onto an unrelated main-flow item (`daily:threshold` in `main`), while
+            // top-level flow cards (e.g. `flow:jobs:daily`) always keep their own flow pins.
+            if (!flowScope && node.data.kind !== 'flow' && isPinnedInSubflow(snapshot, note.attachedTo)) return false;
+            return true;
+        });
+        if (matched.length > 0) {
+            node.data.annotations = matched;
+            for (const item of matched) attachedIds.add(item.id);
+        }
+    }
+    return attachedIds;
+}
+
+function isPinnedInSubflow(snapshot: HarnessSnapshot, attachedTo: string | null | undefined): boolean {
+    if (!attachedTo) return false;
+    const parsedItem = parseFlowItemTarget(attachedTo);
+    if (parsedItem) {
+        if (parsedItem.flowId === MAIN_FLOW) return false;
+        const entry = (snapshot.flows ?? []).find(f => f.id === parsedItem.flowId);
+        if (!entry?.flow) return false;
+        return entry.flow.instances.some(inst => inst.id === parsedItem.itemId)
+            || (entry.flow.regions?.some(region => region.id === parsedItem.itemId) ?? false);
+    }
+    if (attachedTo.startsWith('flow-card:') || attachedTo.startsWith('placeholder:')) return false;
+    if (attachedTo.startsWith('flow:')) {
+        const rest = attachedTo.slice('flow:'.length);
+        // If `rest` itself is an exact flow ID (e.g. flow card `jobs:daily`), it targets that
+        // flow card on root, not an item named `daily` inside another flow `jobs`.
+        if ((snapshot.flows ?? []).some(entry => entry.id === rest)) return false;
+        for (const entry of snapshot.flows ?? []) {
+            if (entry.id === MAIN_FLOW || !entry.flow) continue;
+            const prefix = `${entry.id}:`;
+            if (!rest.startsWith(prefix)) continue;
+            const localId = rest.slice(prefix.length);
+            if (!localId) continue;
+            if (entry.flow.instances.some(inst => inst.id === localId)
+                || (entry.flow.regions?.some(region => region.id === localId) ?? false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    const rootOwned = rootOwnedIds(snapshot);
+    if (rootOwned.has(attachedTo)) return false;
+    return uniqueSubflowLocalIdOwner(snapshot, attachedTo) !== null;
+}
+
 function addNotesAndEdges(
     snapshot: HarnessSnapshot,
     nodes: Node<SlateNodeData>[],
     edges: Edge[],
     contextFilter: 'all' | 'none' | ReadonlySet<string>,
 ): number {
+    const pinnedOverlayIds = attachOverlayAnnotations(snapshot, nodes, null);
     for (const [index, note] of (snapshot.notes ?? []).entries()) {
+        if (pinnedOverlayIds.has(note.id)) continue;
+        if (note.mode === 'overlay' && isPinnedInSubflow(snapshot, note.attachedTo)) continue;
         nodes.push({
             id: note.id,
             type: 'slate',
@@ -1021,7 +1214,7 @@ function addNotesAndEdges(
                 detail: note.body || 'Board-only note',
                 kind: 'note',
                 groupColor: 'var(--strata-warning)',
-                path: 'Board note — slate/layout.json',
+                path: note.mode === 'overlay' ? 'Unattached annotation — slate/layout.json' : 'Board note — slate/layout.json',
                 note,
             },
         });
@@ -1060,6 +1253,7 @@ function addNotesAndEdges(
         });
     }
     for (const note of snapshot.notes ?? []) {
+        if (note.mode === 'overlay' || pinnedOverlayIds.has(note.id)) continue;
         if (!note.attachedTo || !nodeIds.has(note.attachedTo)) continue;
         edges.push({
             id: `note:${note.id}:${note.attachedTo}`,
@@ -1074,4 +1268,335 @@ function addNotesAndEdges(
         });
     }
     return validContextCount;
+}
+
+function isFlowLocalNodeKind(kind: SlateNodeData['kind']): boolean {
+    return kind === 'region' || kind === 'value' || kind === 'viewer' || kind === 'ref' || kind === 'instance';
+}
+
+function isFlowCardOrFlowRefData(data: SlateNodeData): boolean {
+    return data.kind === 'flow' || ((data.kind === 'ref' || data.kind === 'instance') && !data.broken && Boolean(data.flowId));
+}
+
+export interface ActivityExpiryController {
+    apply(activity: AgentActivityEvent): AgentActivityEvent | null;
+    dispose(): void;
+}
+
+/** Manages live agent activity auto-expiry timers with deterministic unmount cleanup. */
+export function createActivityExpiryController(onExpire: () => void): ActivityExpiryController {
+    let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+    const clear = () => {
+        if (timer !== null) {
+            globalThis.clearTimeout(timer);
+            timer = null;
+        }
+    };
+    return {
+        apply(activity: AgentActivityEvent): AgentActivityEvent | null {
+            clear();
+            if (activity.phase === 'idle') return null;
+            const ttl = activity.ttlMs ?? 5000;
+            if (ttl > 0) {
+                timer = globalThis.setTimeout(() => {
+                    timer = null;
+                    onExpire();
+                }, ttl);
+            }
+            return activity;
+        },
+        dispose: clear,
+    };
+}
+
+/** Determine whether a rendered node should show the live agent activity halo. */
+export function isNodeActiveForActivity(
+    nodeId: string,
+    data: SlateNodeData,
+    flowScope: string | null,
+    targetId: string,
+    activity: AgentActivityEvent | null | undefined,
+): boolean {
+    if (!activity || activity.phase === 'idle') return false;
+    const effectiveFlow = flowScope ?? MAIN_FLOW;
+    const canonicalScopedId = formatFlowItemTarget(effectiveFlow, nodeId);
+    const legacyScopedId = `flow:${effectiveFlow}:${nodeId}`;
+    const isFlowLocal = isFlowLocalNodeKind(data.kind);
+    const isFlowCardOrRef = isFlowCardOrFlowRefData(data);
+
+    const matchesNodeId = (nid: string): boolean => {
+        if (nid.startsWith('flow-card:')) {
+            const flowId = nid.slice('flow-card:'.length);
+            return Boolean(flowId && isFlowCardOrRef && data.flowId === flowId);
+        }
+        if (nid.startsWith('placeholder:')) {
+            const phId = nid.slice('placeholder:'.length);
+            return Boolean(phId && data.kind === 'placeholder' && (data.placeholder?.id ?? nodeId) === phId);
+        }
+        if (nid.startsWith('flow-item:')) {
+            if (!isFlowLocal) return false;
+            if (nid === canonicalScopedId) return true;
+            const parsed = parseFlowItemTarget(nid);
+            return Boolean(parsed && parsed.flowId === effectiveFlow && parsed.itemId === nodeId);
+        }
+        if (nid.startsWith('flow:')) {
+            if (isFlowCardOrRef && data.flowId !== undefined && nid === `flow:${data.flowId}`) return true;
+            if (isFlowLocal && nid === legacyScopedId) return true;
+            if (data.kind === 'placeholder' && nid === (data.placeholder?.id ?? nodeId)) return true;
+            return false;
+        }
+        return nid === nodeId
+            || nid === targetId
+            || nid === data.unit?.id
+            || ((data.kind === 'ref' || data.kind === 'instance') && nid === data.target)
+            || (data.kind === 'flow' && nid === data.flowId);
+    };
+
+    return Boolean(
+        activity.nodeIds?.some(matchesNodeId)
+        || (activity.flowId && isFlowCardOrRef && (data.flowId === activity.flowId || nodeId === `flow:${activity.flowId}`)),
+    );
+}
+
+/** Resolve an MCP `slate_focus` target against the currently rendered canvas nodes and scope. */
+export function resolveFocusTarget(
+    nodes: readonly Node<SlateNodeData>[],
+    target: string,
+    scope: CanvasScope,
+): Node<SlateNodeData> | undefined {
+    if (target.startsWith('flow-card:')) {
+        const flowId = target.slice('flow-card:'.length);
+        if (flowId) {
+            const flowCard = nodes.find(node => node.data?.kind === 'flow' && node.data?.flowId === flowId);
+            if (flowCard) return flowCard;
+            const flowCall = nodes.find(node =>
+                (node.data?.kind === 'ref' || node.data?.kind === 'instance')
+                && !node.data?.broken
+                && node.data?.flowId === flowId,
+            );
+            if (flowCall) return flowCall;
+        }
+        return nodes.find(node => node.id === target);
+    }
+    if (target.startsWith('placeholder:')) {
+        const phId = target.slice('placeholder:'.length);
+        if (phId) {
+            const phNode = nodes.find(node =>
+                node.data?.kind === 'placeholder' && (node.data?.placeholder?.id ?? node.id) === phId,
+            );
+            if (phNode) return phNode;
+        }
+        return nodes.find(node => node.id === target);
+    }
+    if (target.startsWith('flow-item:')) {
+        const parsed = parseFlowItemTarget(target);
+        if (parsed) {
+            if (scope.view === 'compose' && parsed.flowId === (scope.flow ?? MAIN_FLOW)) {
+                return nodes.find(node => isFlowLocalNodeKind(node.data?.kind) && node.id === parsed.itemId)
+                    ?? nodes.find(node => node.data?.kind === 'note' && node.id === target);
+            }
+            return undefined;
+        }
+    }
+    const exact = nodes.find(node => node.id === target);
+    if (exact) return exact;
+    return nodes.find(node =>
+        node.data?.unit?.id === target
+        || node.data?.unit?.name === target
+        || (node.data as unknown as { name?: string })?.name === target
+        || node.data?.label === target
+        || node.data?.target === target
+        || (node.data?.kind === 'flow' && node.data?.flowId === target),
+    );
+}
+
+/** Whether a canvas node kind supports pinned on-node overlay annotations. */
+export function isAnnotatableNodeKind(kind: SlateNodeData['kind']): boolean {
+    return kind !== 'note' && kind !== 'folder' && kind !== 'group';
+}
+
+/** Canonical `attachedTo` identifier for pinning an overlay note onto a rendered node. */
+export function annotationTargetForNode(id: string, data: SlateNodeData, flowScope: string | null): string {
+    const scopedId = formatFlowItemTarget(flowScope ?? MAIN_FLOW, id);
+    if (data.kind === 'region' || data.kind === 'value' || data.kind === 'viewer') {
+        return scopedId;
+    }
+    if ((data.kind === 'ref' || data.kind === 'instance') && data.broken) {
+        return scopedId;
+    }
+    if (data.kind === 'placeholder') {
+        return `placeholder:${data.placeholder?.id ?? id}`;
+    }
+    if (data.unit?.id) return data.unit.id;
+    if (data.flowId) return formatFlowTarget(data.flowId);
+    if (data.target) return data.target;
+    return flowScope ? scopedId : id;
+}
+
+/** Whether a note represents open human feedback requiring agent attention. */
+export function isOpenHumanNote(note: BoardNote): boolean {
+    if ((note.status ?? 'open') !== 'open') return false;
+    return note.author === 'human' || note.replies?.at(-1)?.author === 'human';
+}
+
+/** Format open human canvas annotations into a compact prompt digest for frontier LLMs. */
+export function formatOpenNotesPrompt(notes: readonly BoardNote[]): string {
+    const open = notes.filter(isOpenHumanNote);
+    if (open.length === 0) return '';
+    const lines = open.map(note => {
+        const target = note.attachedTo ? `@${note.attachedTo}` : '@canvas';
+        const tag = note.tag ? ` [${note.tag}]` : '';
+        const text = (note.body || note.title).trim().replace(/\s+/g, ' ');
+        const latestReply = note.replies?.at(-1);
+        const followUpBody = latestReply?.author === 'human' ? latestReply.body.trim().replace(/\s+/g, ' ') : '';
+        const followUp = followUpBody ? ` (follow-up: ${followUpBody})` : '';
+        return `- ${target}${tag}: ${text}${followUp}`;
+    });
+    return `Canvas annotations:\n${lines.join('\n')}`;
+}
+
+/** Maximum flow-space height below a card occupied by `.slate-node__overlay` (6px gap + 200px max-height + 2px margin). */
+export const OVERLAY_MAX_EXTENT_Y = 208;
+
+export interface BoundsNodeLike {
+    id: string;
+    position: { x: number; y: number };
+    measured?: { width?: number; height?: number };
+    width?: number;
+    height?: number;
+    parentId?: string;
+    data?: { annotations?: readonly BoardNote[] };
+}
+
+export interface ViewportRect {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
+
+export interface OverlayFitState {
+    overlayVisibility: 'expanded' | 'badges' | 'hidden';
+    composerNodeId: string | null;
+    openThreadNodeId: string | null;
+    collapsedNodeIds: ReadonlySet<string>;
+}
+
+export interface FitCanvasInstance {
+    getNodes(): readonly BoundsNodeLike[];
+    fitBounds(bounds: ViewportRect, options?: { padding?: number; duration?: number }): unknown;
+    fitView(options?: { padding?: number; duration?: number }): unknown;
+}
+
+/** Return the set of node IDs whose floating `.slate-node__overlay` popover is currently rendered. */
+export function visibleOverlayNodeIds(
+    nodes: readonly BoundsNodeLike[],
+    state: OverlayFitState,
+): Set<string> {
+    const visible = new Set<string>();
+    if (state.composerNodeId) visible.add(state.composerNodeId);
+    if (state.overlayVisibility === 'hidden') return visible;
+    for (const node of nodes) {
+        if ((node.data?.annotations?.length ?? 0) === 0) continue;
+        const expanded = state.overlayVisibility === 'expanded'
+            ? !state.collapsedNodeIds.has(node.id)
+            : state.openThreadNodeId === node.id;
+        if (expanded) visible.add(node.id);
+    }
+    return visible;
+}
+
+/**
+ * Compute flow-space bounds covering all measured nodes plus any visible floating
+ * `.slate-node__overlay` popovers extending below their cards.
+ * Returns `null` when no overlay is visible or no node has measured dimensions yet.
+ */
+export function computeCanvasBoundsWithOverlays(
+    nodes: readonly BoundsNodeLike[],
+    overlayNodeIds: ReadonlySet<string>,
+    extraHeight = OVERLAY_MAX_EXTENT_Y,
+): ViewportRect | null {
+    if (overlayNodeIds.size === 0) return null;
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    const absPos = (node: BoundsNodeLike): { x: number; y: number } => {
+        let x = node.position.x;
+        let y = node.position.y;
+        const seen = new Set<string>([node.id]);
+        let parentId = node.parentId;
+        while (parentId && !seen.has(parentId)) {
+            seen.add(parentId);
+            const parent = byId.get(parentId);
+            if (!parent) break;
+            x += parent.position.x;
+            y += parent.position.y;
+            parentId = parent.parentId;
+        }
+        return { x, y };
+    };
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const node of nodes) {
+        const w = node.measured?.width ?? node.width;
+        const h = node.measured?.height ?? node.height;
+        if (!w || !h) continue;
+        const pos = absPos(node);
+        const bottomExtra = overlayNodeIds.has(node.id) ? extraHeight : 0;
+        if (pos.x < minX) minX = pos.x;
+        if (pos.y < minY) minY = pos.y;
+        if (pos.x + w > maxX) maxX = pos.x + w;
+        if (pos.y + h + bottomExtra > maxY) maxY = pos.y + h + bottomExtra;
+    }
+    if (!Number.isFinite(minX)) return null;
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+/** Return whether the runtime prefers reduced motion (safely false outside browser contexts). */
+export function prefersReducedMotion(): boolean {
+    return typeof globalThis.matchMedia === 'function'
+        && globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/**
+ * How far content must move along one axis so the span [start, end] sits inside [min, max]: positive
+ * when it spills past `max`, negative past `min`, 0 when it fits. A span longer than the window aligns
+ * its start, so the top (or left) of a tall thread stays visible.
+ */
+export function revealOffset(start: number, end: number, min: number, max: number): number {
+    if (start < min || end - start > max - min) return start - min;
+    return end > max ? end - max : 0;
+}
+
+/**
+ * Total `revealOffset` that reveals each span in turn, so a later span wins: reveal a whole editor, then
+ * its input row, and the row stays visible even when the editor is taller than the window.
+ */
+export function revealSpans(spans: readonly (readonly [number, number])[], min: number, max: number): number {
+    return spans.reduce((moved, [start, end]) => moved + revealOffset(start - moved, end - moved, min, max), 0);
+}
+
+/**
+ * Fit the canvas viewport to all nodes, extending flow-space bounds to cover
+ * any visible floating `.slate-node__overlay` popovers so short panes never clip threads.
+ * Honors `prefers-reduced-motion: reduce` by zeroing JS pan/zoom transition duration.
+ */
+export function fitCanvasWithOverlays(
+    instance: FitCanvasInstance | null | undefined,
+    state: OverlayFitState,
+    options: { padding: number; duration?: number },
+): void {
+    if (!instance) return;
+    const effectiveOptions = options.duration && prefersReducedMotion()
+        ? { ...options, duration: 0 }
+        : options;
+    const rendered = instance.getNodes();
+    const overlays = visibleOverlayNodeIds(rendered, state);
+    const bounds = computeCanvasBoundsWithOverlays(rendered, overlays);
+    if (bounds) {
+        instance.fitBounds(bounds, effectiveOptions);
+    } else {
+        instance.fitView(effectiveOptions);
+    }
 }

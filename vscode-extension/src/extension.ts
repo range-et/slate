@@ -38,6 +38,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 const workspace = rootPath ?? HarnessPanel.current?.folderRoot.fsPath ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
                 return new SlateMcpServer(workspace, {
                     focusCamera: async opts => (await HarnessPanel.current?.focusCamera(opts)) ?? false,
+                    reportActivity: async activity => (await HarnessPanel.current?.reportActivity(activity)) ?? false,
                     onStubDefined: async () => { HarnessPanel.current?.scheduleRefresh(0); },
                     onFlowWired: async () => { HarnessPanel.current?.scheduleRefresh(0); },
                     onNotesPlaced: async () => { HarnessPanel.current?.scheduleRefresh(0); },

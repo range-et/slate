@@ -292,4 +292,94 @@ suite('Slate Frontier Architect MCP Suite', () => {
         } finally {
             child.kill();
         }
-    });});
+    });
+
+    test('overlay note persistence, reply/resolve loop, and authenticated /activity live bridge', async () => {
+        const projectRoot = path.join(vscode.workspace.workspaceFolders![0].uri.fsPath, 'folder_project');
+        const layoutPath = path.join(projectRoot, 'slate', 'layout.json');
+        const originalLayout = fs.readFileSync(layoutPath, 'utf8');
+        try {
+            // Place human overlay note via MCP and verify _pendingAnnotations surfaces on subsequent call
+            const createRes = await mcpServer.callTool('slate_place_notes', {
+                id: 'host-ov-1',
+                title: 'Check clamp',
+                body: 'Ensure lower <= upper',
+                attachedTo: 'clamp',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+                tag: 'fix',
+            });
+            assert.equal(createRes.isError, false);
+            const created = JSON.parse(createRes.content[0].text);
+            assert.equal(created.ok, true);
+            assert.ok(Array.isArray(created._pendingAnnotations));
+            assert.ok(created._pendingAnnotations.some((n: { id: string }) => n.id === 'host-ov-1'));
+
+            // Reply and resolve cleanly via slate_place_notes
+            const replyRes = await mcpServer.callTool('slate_place_notes', {
+                replyTo: 'host-ov-1',
+                body: 'Verified guard in clamp',
+            });
+            assert.equal(replyRes.isError, false);
+            const replied = JSON.parse(replyRes.content[0].text);
+            assert.equal(replied.notes[0].status, 'addressed');
+            assert.equal(replied._pendingAnnotations, undefined);
+
+            // Verify live bridge /activity enforces token auth when active
+            const { readValidatedLiveBridgeRecord, LIVE_BRIDGE_TOKEN_HEADER } = await import('../../live_bridge');
+            const http = await import('http');
+            const record = await readValidatedLiveBridgeRecord(projectRoot);
+            assert.ok(record, 'expected active live bridge record for folder_project');
+            const postActivity = (tokenHeader: string | undefined, payload: unknown) =>
+                new Promise<number>((resolve, reject) => {
+                    const req = http.request({
+                        hostname: '127.0.0.1',
+                        port: record.port,
+                        path: '/activity',
+                        method: 'POST',
+                        timeout: 5000,
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Host: `127.0.0.1:${record.port}`,
+                            ...(tokenHeader ? { [LIVE_BRIDGE_TOKEN_HEADER]: tokenHeader } : {}),
+                        },
+                    }, res => {
+                        res.resume();
+                        resolve(res.statusCode ?? 0);
+                    });
+                    req.on('timeout', () => {
+                        req.destroy(new Error('Activity request timed out'));
+                    });
+                    req.on('error', reject);
+                    req.write(JSON.stringify(payload));
+                    req.end();
+                });
+            assert.equal(await postActivity(undefined, { phase: 'forging', nodeIds: ['clamp'] }), 401);
+            assert.equal(await postActivity(record.token, null), 400);
+            assert.equal(await postActivity(record.token, ['forging']), 400);
+            assert.equal(await postActivity(record.token, { phase: 'invalid_phase' }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', nodeIds: 'clamp' }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', nodeIds: [123] }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', flowId: 42 }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', label: 99 }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', ttlMs: -1 }), 400);
+            assert.equal(await postActivity(record.token, { phase: 'forging', ttlMs: 'soon' }), 400);
+            // Non-number / non-finite timestamps are ignored gracefully (200 OK).
+            assert.equal(await postActivity(record.token, { phase: 'forging', timestamp: 'not-a-number' }), 200);
+            // Boundary caps: >64 nodeIds, >120-char label, >60000ms ttlMs are accepted and clamped cleanly
+            const manyNodes = Array.from({ length: 70 }, (_, i) => `n_${i}`);
+            assert.equal(await postActivity(record.token, {
+                phase: 'forging',
+                nodeIds: manyNodes,
+                flowId: 'main',
+                label: 'x'.repeat(150),
+                ttlMs: 120000,
+                timestamp: Date.now(),
+            }), 200);
+            assert.equal(await postActivity(record.token, { phase: 'idle' }), 200);
+        } finally {
+            fs.writeFileSync(layoutPath, originalLayout, 'utf8');
+        }
+    });
+});

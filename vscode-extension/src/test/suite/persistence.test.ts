@@ -3,16 +3,19 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { HarnessPanel } from '../../harness_panel';
 import type { HarnessSnapshot } from '../../harness_protocol';
 import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../../live_bridge';
 import { computeCodeHash } from '../../node_storage';
 import { compileSlateFolder } from '../../port_compile_host';
+import { PythonAdapter } from '../../python_adapter';
+import { SlateFolderHost } from '../../slate_folder_host';
 
 const candidate = 'def normalize(score: int, maximum: int) -> int:\n    return score * 100 // maximum';
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value, null, 2) + '\n');
 const post = (message: unknown) => vscode.commands.executeCommand('slate.test.postMessage', message);
 const act = (action: Record<string, unknown>) => post({ type: 'action', action });
-type Message = { type: string; message?: string; ok?: boolean; proposal?: { id: string; candidate: string }; proposalId?: string; unitId?: string };
+type Message = { type: string; message?: string; ok?: boolean; proposal?: { id: string; candidate: string }; proposalId?: string; unitId?: string; requestId?: string };
 const messages = async () => await vscode.commands.executeCommand<Message[]>('slate.test.takeMessages') ?? [];
 
 async function eventually(check: () => Promise<boolean>, label: string, timeoutMs = 8000): Promise<void> {
@@ -2590,6 +2593,458 @@ suite('Slate native persistence and proposal QA', () => {
             for (const listener of listeners) server.on('request', listener);
             await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
             try { await vscode.workspace.fs.delete(uri(...nodePath('conflict_stub'))); } catch {}
+        }
+    });
+
+    test('overlay noteCreate, noteReply, noteStatus, and noteDelete validate targets and persist to layout.json', async () => {
+        const originalConfig = await read('slate', 'slate.json');
+        await vscode.workspace.fs.createDirectory(uri('vendor'));
+        await vscode.workspace.fs.writeFile(
+            uri('vendor', 'ann_lib.py'),
+            new TextEncoder().encode('def helper(x: int) -> int:\n    return x + 1\n'),
+        );
+        await vscode.workspace.fs.writeFile(
+            uri('slate', 'slate.json'),
+            encode({ ...originalConfig, library: ['vendor/ann_lib.py'] }),
+        );
+        await vscode.workspace.fs.createDirectory(uri('slate', 'flows'));
+        await vscode.workspace.fs.writeFile(uri('slate', 'flows', 'main.json'), encode({
+            slate: 3,
+            name: 'main',
+            inputs: [],
+            outputs: [],
+            instances: [{ id: 'main_call', node: 'main_inst_target' }],
+            wires: [],
+        }));
+        await vscode.workspace.fs.writeFile(uri('slate', 'flows', 'sub_body.json'), encode({
+            slate: 3,
+            name: 'sub_body',
+            inputs: [{ name: 'x', annotation: 'int' }],
+            outputs: [{ name: 'y', annotation: 'int' }],
+            instances: [{ id: 'dup_step', kind: 'value', value: '1' }],
+            wires: [],
+        }));
+        await vscode.workspace.fs.writeFile(uri('slate', 'flows', 'pipe.json'), encode({
+            slate: 3,
+            name: 'pipe',
+            inputs: [{ name: 'scores', annotation: 'list[int]' }],
+            outputs: [{ name: 'result', annotation: 'list[int]' }],
+            instances: [
+                { id: 'norm_step', node: 'normalize' },
+                { id: 'dup_step', kind: 'value', value: '2' },
+            ],
+            wires: [],
+            regions: [{ id: 'repeat_1', kind: 'repeat', bodyFlow: 'sub_body', maxIterations: 3 }],
+        }));
+        await act({ kind: 'refreshIndex' });
+
+        const createdIds: string[] = [];
+        try {
+            // 1. Valid overlay annotations on unit, flow, flow-scoped instance, and flow-scoped region.
+            await messages();
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'normalize',
+                body: 'Guard division by zero',
+                tag: 'fix',
+                requestId: 'pin-1',
+            });
+            let out = await messages();
+            // The result echoes the webview's request id so it can tell its own pin's result from other commands'.
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true && m.requestId === 'pin-1'), JSON.stringify(out));
+
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'flow:pipe',
+                body: 'Document pipe contract',
+                tag: 'change',
+            });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'flow:pipe:norm_step',
+                body: 'Verify instance wiring',
+                tag: 'question',
+            });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'flow:pipe:repeat_1',
+                body: 'Check loop iteration bound',
+                tag: 'split',
+            });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+
+            const afterCreates = await read('slate', 'layout.json');
+            assert.equal(afterCreates.notes.length, 4);
+            const unitNote = afterCreates.notes.find((n: any) => n.attachedTo === 'normalize');
+            const flowNote = afterCreates.notes.find((n: any) => n.attachedTo === 'flow:pipe');
+            const instNote = afterCreates.notes.find((n: any) => n.attachedTo === 'flow:pipe:norm_step');
+            const regionNote = afterCreates.notes.find((n: any) => n.attachedTo === 'flow:pipe:repeat_1');
+            assert.ok(unitNote && flowNote && instNote && regionNote);
+            for (const [note, expectedTag] of [
+                [unitNote, 'fix'],
+                [flowNote, 'change'],
+                [instNote, 'question'],
+                [regionNote, 'split'],
+            ] as const) {
+                assert.equal(note.mode, 'overlay');
+                assert.equal(note.author, 'human');
+                assert.equal(note.status, 'open');
+                assert.equal(note.tag, expectedTag);
+                createdIds.push(note.id);
+            }
+
+            // 2. Cover remaining validAnnotationTarget branches: flow-item:, plain flow ID,
+            // unambiguous subflow item, document path, placeholder, ref, and malformed encoding.
+            const extraLayout = await read('slate', 'layout.json');
+            extraLayout.placeholders = [{ id: 'ph-valid', name: 'future_fn' }];
+            extraLayout.refs = [{ id: 'ref-valid', target: 'normalize' }];
+            await vscode.workspace.fs.writeFile(uri('slate', 'layout.json'), encode(extraLayout));
+            await act({ kind: 'refreshIndex' });
+            await messages();
+            for (const extraTarget of [
+                'flow-item:pipe:norm_step',
+                'flow-item:pipe:repeat_1',
+                'flow-card:pipe',
+                'placeholder:ph-valid',
+                'lib:vendor/ann_lib.py:helper',
+                'main_inst_target',
+                'pipe',
+                'norm_step',
+                'slate/nodes/normalize.json',
+                'ph-valid',
+                'ref-valid',
+            ]) {
+                await post({ type: 'noteCreate', mode: 'overlay', attachedTo: extraTarget, body: `Extra ${extraTarget}` });
+                out = await messages();
+                assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), `expected noteCreate success for ${extraTarget}: ${JSON.stringify(out)}`);
+                const foundExtra = (await read('slate', 'layout.json')).notes.find((n: any) => n.attachedTo === extraTarget && n.body === `Extra ${extraTarget}`);
+                assert.ok(foundExtra, `persisted overlay note for ${extraTarget}`);
+                createdIds.push(foundExtra.id);
+            }
+            const countBeforeInvalid = (await read('slate', 'layout.json')).notes.length;
+
+            // Reject invalid attachedTo, malformed flow-item percent-encoding, and whitespace-only body.
+            await messages();
+            for (const badTarget of ['nonexistent_target', 'dup_step', 'flow-item:%ZZ:bad', 'flow-item:pipe:missing', 'flow-card:', 'flow-card:missing', 'placeholder:', 'placeholder:missing']) {
+                await post({
+                    type: 'noteCreate',
+                    mode: 'overlay',
+                    attachedTo: badTarget,
+                    body: 'Should not persist',
+                });
+                out = await messages();
+                assert.ok(
+                    out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('invalid overlay annotation target')),
+                    `expected rejection for ${badTarget}: ${JSON.stringify(out)}`,
+                );
+                assert.equal((await read('slate', 'layout.json')).notes.length, countBeforeInvalid);
+            }
+            const cleanedPlaceholders = await read('slate', 'layout.json');
+            delete cleanedPlaceholders.placeholders;
+            delete cleanedPlaceholders.refs;
+            await vscode.workspace.fs.writeFile(uri('slate', 'layout.json'), encode(cleanedPlaceholders));
+            await act({ kind: 'refreshIndex' });
+            await messages();
+
+            await post({
+                type: 'noteCreate',
+                mode: 'overlay',
+                attachedTo: 'normalize',
+                body: '   ',
+                requestId: 'pin-2',
+            });
+            out = await messages();
+            assert.ok(
+                out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('empty') && m.requestId === 'pin-2'),
+                JSON.stringify(out),
+            );
+            assert.equal((await read('slate', 'layout.json')).notes.length, countBeforeInvalid);
+
+            // 3. noteStatus: resolved -> invalid rejected -> open -> resolved, then noteReply reopens to open.
+            await post({ type: 'noteStatus', noteId: unitNote.id, status: 'resolved' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            assert.equal(
+                (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id)?.status,
+                'resolved',
+            );
+
+            await post({ type: 'noteStatus', noteId: unitNote.id, status: 'invalid_status' });
+            out = await messages();
+            assert.ok(
+                out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('invalid note status')),
+                JSON.stringify(out),
+            );
+            assert.equal(
+                (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id)?.status,
+                'resolved',
+            );
+
+            await post({ type: 'noteStatus', noteId: unitNote.id, status: 'open' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            assert.equal(
+                (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id)?.status,
+                'open',
+            );
+
+            await post({ type: 'noteStatus', noteId: unitNote.id, status: 'resolved' });
+            await messages();
+            await post({ type: 'noteReply', noteId: unitNote.id, body: 'Also guard negative scores' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            const repliedNote = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id);
+            assert.equal(repliedNote?.status, 'open');
+            assert.equal(repliedNote?.replies?.length, 1);
+            assert.equal(repliedNote?.replies?.[0]?.author, 'human');
+            assert.equal(repliedNote?.replies?.[0]?.body, 'Also guard negative scores');
+
+            // Invalid noteReply inputs (blank body / unknown noteId) are rejected without mutating layout.json.
+            await post({ type: 'noteReply', noteId: unitNote.id, body: '   ' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('invalid note reply')), JSON.stringify(out));
+            await post({ type: 'noteReply', noteId: 'missing-note-id', body: 'Hello' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === false && m.message?.includes('invalid note reply')), JSON.stringify(out));
+
+            // noteUpdate updates tag/status, clears tag on null, and preserves unchanged attachedTo.
+            await post({
+                type: 'noteUpdate',
+                noteId: unitNote.id,
+                title: 'Updated title',
+                body: 'Updated overlay body',
+                attachedTo: unitNote.attachedTo,
+                tag: 'change',
+                status: 'addressed',
+            });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            let updatedNote = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id);
+            assert.equal(updatedNote?.title, 'Updated title');
+            assert.equal(updatedNote?.tag, 'change');
+            assert.equal(updatedNote?.status, 'addressed');
+            assert.equal(updatedNote?.attachedTo, unitNote.attachedTo);
+
+            await post({
+                type: 'noteUpdate',
+                noteId: unitNote.id,
+                title: 'Cleared tag title',
+                body: 'Cleared tag body',
+                attachedTo: unitNote.attachedTo,
+                tag: null,
+            });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            updatedNote = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id);
+            assert.equal(updatedNote?.tag, undefined);
+            assert.equal(updatedNote?.attachedTo, unitNote.attachedTo);
+
+            // noteUpdate attachment changes: omitted keeps, a different valid target re-attaches,
+            // and null, unknown, or non-string targets detach. Each write stamps updatedAt on overlays.
+            const attachedAfter = async (attachedTo: unknown, omit = false) => {
+                const startedAt = Date.now();
+                await post({
+                    type: 'noteUpdate',
+                    noteId: unitNote.id,
+                    title: 'Attachment title',
+                    body: 'Attachment body',
+                    ...(omit ? {} : { attachedTo }),
+                });
+                const result = await messages();
+                assert.ok(result.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(result));
+                assert.ok(!result.some(m => m.type === 'selectUnit'), 'overlay edits never move the canvas selection');
+                const note = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id);
+                // A fresh stamp from this edit, not the creation/earlier-edit stamp carried over by `...prev`.
+                assert.ok(Date.parse(note?.updatedAt) >= startedAt, `stale updatedAt ${note?.updatedAt} < ${new Date(startedAt).toISOString()}`);
+                return note?.attachedTo;
+            };
+            assert.equal(await attachedAfter(undefined, true), 'normalize');
+            assert.equal(await attachedAfter('flow:pipe'), 'flow:pipe');
+            assert.equal(await attachedAfter(undefined, true), 'flow:pipe');
+            assert.equal(await attachedAfter('nonexistent_target'), null);
+            assert.equal(await attachedAfter('normalize'), 'normalize');
+            assert.equal(await attachedAfter(123), null);
+            assert.equal(await attachedAfter('normalize'), 'normalize');
+            assert.equal(await attachedAfter(null), null);
+
+            // A second reply appends to the existing thread instead of replacing it.
+            await post({ type: 'noteReply', noteId: unitNote.id, body: 'Second human reply' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            assert.deepEqual(
+                (await read('slate', 'layout.json')).notes.find((n: any) => n.id === unitNote.id)?.replies?.map((r: any) => r.body),
+                ['Also guard negative scores', 'Second human reply'],
+            );
+
+            // Updating a plain board note (no overlay mode, no updatedAt) re-attaches it, keeps it free of
+            // overlay timestamps, and selects it on the canvas.
+            await post({ type: 'noteCreate', x: 40, y: 50, title: 'Board note', body: 'Plain board note' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            const boardNote = (await read('slate', 'layout.json')).notes.find((n: any) => n.title === 'Board note');
+            assert.ok(boardNote && boardNote.mode === undefined && boardNote.updatedAt === undefined, JSON.stringify(boardNote));
+            createdIds.push(boardNote.id);
+            await post({ type: 'noteUpdate', noteId: boardNote.id, title: 'Board note v2', body: 'Edited', attachedTo: 'normalize' });
+            out = await messages();
+            assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            assert.ok(out.some(m => m.type === 'selectUnit' && m.unitId === boardNote.id), JSON.stringify(out.map(m => [m.type, m.unitId])));
+            const editedBoard = (await read('slate', 'layout.json')).notes.find((n: any) => n.id === boardNote.id);
+            assert.equal(editedBoard?.title, 'Board note v2');
+            assert.equal(editedBoard?.attachedTo, 'normalize');
+            assert.equal(editedBoard?.updatedAt, undefined);
+
+            // 4. noteDelete cleans up all created overlay notes cleanly.
+            for (const noteId of createdIds) {
+                await post({ type: 'noteDelete', noteId });
+                out = await messages();
+                assert.ok(out.some(m => m.type === 'commandResult' && m.ok === true), JSON.stringify(out));
+            }
+            assert.deepEqual((await read('slate', 'layout.json')).notes, []);
+
+            // 5. writeLayout three-way merges concurrent disk layout edits (notes, positions,
+            // mapPositions, flowPositions) and falls back cleanly on malformed disk JSON.
+            const folder = new SlateFolderHost(root);
+            await folder.index();
+            // Host starts from synced baseline, then modifies normalize's root/map/flow positions
+            // and adds a host overlay note while disk concurrently gets an external MCP note,
+            // position, mapPosition, and flowPosition.
+            const externalDisk = {
+                positions: { clamp: { x: 410, y: 420 } },
+                mapPositions: { clamp: { x: 510, y: 520 } },
+                flowPositions: { pipe: { ext_step: { x: 610, y: 620 } } },
+                notes: [
+                    {
+                        id: 'ext-mcp-note',
+                        title: 'External MCP note',
+                        body: 'Written concurrently on disk',
+                        attachedTo: 'clamp',
+                        mode: 'overlay',
+                        author: 'agent',
+                        status: 'open',
+                    },
+                ],
+            };
+            await vscode.workspace.fs.writeFile(uri('slate', 'layout.json'), encode(externalDisk));
+            folder.layout.positions.normalize = { x: 111, y: 222 };
+            folder.layout.mapPositions.normalize = { x: 133, y: 244 };
+            folder.layout.flowPositions.pipe = { norm_step: { x: 155, y: 266 } };
+            folder.layout.notes.push({
+                id: 'host-concurrent-note',
+                title: 'Host concurrent note',
+                body: 'Added on canvas',
+                attachedTo: 'normalize',
+                mode: 'overlay',
+                author: 'human',
+                status: 'open',
+            });
+            await folder.writeLayout();
+            const mergedDisk = await read('slate', 'layout.json');
+            assert.deepEqual(mergedDisk.positions.clamp, { x: 410, y: 420 });
+            assert.deepEqual(mergedDisk.positions.normalize, { x: 111, y: 222 });
+            assert.deepEqual(mergedDisk.mapPositions.clamp, { x: 510, y: 520 });
+            assert.deepEqual(mergedDisk.mapPositions.normalize, { x: 133, y: 244 });
+            assert.deepEqual(mergedDisk.flowPositions.pipe.ext_step, { x: 610, y: 620 });
+            assert.deepEqual(mergedDisk.flowPositions.pipe.norm_step, { x: 155, y: 266 });
+            assert.ok(mergedDisk.notes.some((n: any) => n.id === 'ext-mcp-note'), 'preserves external MCP note');
+            assert.ok(mergedDisk.notes.some((n: any) => n.id === 'host-concurrent-note'), 'preserves host note');
+
+            // Deleting a flowPosition scope on host removes only the host's deleted scope while
+            // malformed disk JSON falls back cleanly to writing host's valid layout.
+            delete folder.layout.flowPositions.pipe;
+            await vscode.workspace.fs.writeFile(uri('slate', 'layout.json'), new TextEncoder().encode('{ malformed json'));
+            await folder.writeLayout();
+            const recoveredDisk = await read('slate', 'layout.json');
+            assert.equal(recoveredDisk.flowPositions, undefined);
+            assert.deepEqual(recoveredDisk.positions.normalize, { x: 111, y: 222 });
+
+            // Clean up synthetic test notes so layout.json returns to clean state.
+            folder.layout.notes = [];
+            await folder.writeLayout();
+
+            // 6. Non-`file` scheme SlateFolderHost takes lockless write path and restores
+            // `lastLayoutText` cleanly if `writeFile` rejects.
+            const virtualRoot = vscode.Uri.from({ scheme: 'memfs', path: '/virtual-slate' });
+            const virtualFolder = new SlateFolderHost(virtualRoot);
+            const writtenVirtual: string[] = [];
+            let failVirtualWrite = false;
+            const origFs = vscode.workspace.fs;
+            replaceMethod(vscode.workspace, 'fs', new Proxy({} as vscode.FileSystem, {
+                get(_target, prop) {
+                    if (prop === 'createDirectory') {
+                        return async (targetUri: vscode.Uri) => {
+                            if (targetUri.scheme === 'memfs') return;
+                            return origFs.createDirectory(targetUri);
+                        };
+                    }
+                    if (prop === 'writeFile') {
+                        return async (targetUri: vscode.Uri, content: Uint8Array) => {
+                            if (targetUri.scheme === 'memfs') {
+                                if (failVirtualWrite) throw new Error('Simulated virtual write failure');
+                                writtenVirtual.push(new TextDecoder().decode(content));
+                                return;
+                            }
+                            return origFs.writeFile(targetUri, content);
+                        };
+                    }
+                    const value = Reflect.get(origFs, prop, origFs);
+                    return typeof value === 'function' ? value.bind(origFs) : value;
+                },
+            }));
+            try {
+                virtualFolder.layout.positions.clamp = { x: 10, y: 20 };
+                await virtualFolder.writeLayout();
+                assert.equal(writtenVirtual.length, 1);
+                const firstSavedText = (virtualFolder as unknown as { lastLayoutText?: string }).lastLayoutText;
+                assert.ok(firstSavedText && firstSavedText.includes('"clamp"'));
+
+                failVirtualWrite = true;
+                virtualFolder.layout.positions.clamp = { x: 99, y: 88 };
+                await assert.rejects(() => virtualFolder.writeLayout(), /Simulated virtual write failure/);
+                assert.equal(
+                    (virtualFolder as unknown as { lastLayoutText?: string }).lastLayoutText,
+                    firstSavedText,
+                    'lastLayoutText restored on failed non-file write',
+                );
+            } finally {
+                restores.pop()!();
+            }
+
+            // 7. HarnessPanel.reportActivity returns true while active and false after panel disposal.
+            const panelContext = {
+                extensionUri: vscode.Uri.file(path.resolve(__dirname, '../../..')),
+                extensionMode: vscode.ExtensionMode.Test,
+            } as unknown as vscode.ExtensionContext;
+            const webviewPanel = vscode.window.createWebviewPanel(
+                'slate.harness.activityTest',
+                'Slate Activity Test',
+                vscode.ViewColumn.One,
+                { enableScripts: true },
+            );
+            const configDoc = { uri: uri('slate', 'slate.json') } as unknown as vscode.TextDocument;
+            const createdPanel = HarnessPanel.attachToFolder(panelContext, new PythonAdapter(), webviewPanel, configDoc);
+            try {
+                assert.equal(await createdPanel.reportActivity({ phase: 'forging', nodeIds: ['normalize'] }), true);
+            } finally {
+                createdPanel.dispose();
+            }
+            assert.equal(await createdPanel.reportActivity({ phase: 'forging', nodeIds: ['normalize'] }), false);
+        } finally {
+            try { await vscode.workspace.fs.writeFile(uri('slate', 'slate.json'), encode(originalConfig)); } catch {}
+            try { await vscode.workspace.fs.delete(uri('vendor', 'ann_lib.py')); } catch {}
+            try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'main.json')); } catch {}
+            try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'pipe.json')); } catch {}
+            try { await vscode.workspace.fs.delete(uri('slate', 'flows', 'sub_body.json')); } catch {}
         }
     });
 });

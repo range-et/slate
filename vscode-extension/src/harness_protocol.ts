@@ -371,11 +371,58 @@ export interface LibraryDocument {
     problem?: string;
 }
 
+export type NoteMode = 'board' | 'overlay';
+export type NoteAuthor = 'human' | 'agent';
+export type NoteStatus = 'open' | 'addressed' | 'resolved';
+export type NoteTag = 'fix' | 'change' | 'question' | 'keep' | 'split';
+
+export interface NoteReply {
+    id: string;
+    author: NoteAuthor;
+    body: string;
+    createdAt: string;
+}
+
 export interface BoardNote {
     id: string;
     title: string;
     body: string;
     attachedTo: string | null;
+    /** 'overlay' pins the annotation directly on top of the attached node; omitted/'board' renders as a board card. */
+    mode?: NoteMode;
+    author?: NoteAuthor;
+    status?: NoteStatus;
+    tag?: NoteTag;
+    replies?: NoteReply[];
+    createdAt?: string;
+    updatedAt?: string;
+}
+
+export type AgentActivityPhase = 'stubbing' | 'forging' | 'wiring' | 'verifying' | 'compiling' | 'noting' | 'idle';
+
+export interface AgentActivityEvent {
+    nodeIds?: string[];
+    flowId?: string;
+    phase: AgentActivityPhase;
+    label?: string;
+    ttlMs?: number;
+    timestamp?: number;
+}
+
+export interface McpToolUsageRow {
+    tool: string;
+    calls: number;
+    requestTokensEst: number;
+    responseTokensEst: number;
+}
+
+export interface McpUsageSnapshot {
+    calls: number;
+    requestTokensEst: number;
+    responseTokensEst: number;
+    totalTokensEst: number;
+    schemaTokensEst: number;
+    byTool: McpToolUsageRow[];
 }
 
 export interface HarnessGraphEdge {
@@ -532,7 +579,7 @@ export type HostMessage =
     | { type: 'snapshot'; snapshot: HarnessSnapshot }
     | { type: 'selectUnit'; unitId: string | null }
     | { type: 'focus'; target?: string; region?: { x: number; y: number; width?: number; height?: number }; zoom?: number; duration?: number }
-    | { type: 'commandResult'; ok: boolean; message: string }
+    | { type: 'commandResult'; ok: boolean; message: string; requestId?: string }
     | { type: 'searchResults'; query: string; results: HarnessSearchResult[]; stale: boolean }
     | { type: 'packetPreview'; unitId: string; packet?: PacketPreview; error?: string }
     | { type: 'generationStarted'; unitId: string; message: string }
@@ -550,4 +597,5 @@ export type HostMessage =
     | { type: 'llamaHealth'; status: LlamaHealthStatus }
     | { type: 'batchForgeState'; state: BatchForgeStatus }
     | { type: 'usageSummary'; summary: UsageSummary }
+    | { type: 'agentActivity'; activity: AgentActivityEvent }
     | { type: 'candidateVerification'; proposalId: string; passed: boolean; details?: string; report?: NodeGuardrailsReport };

@@ -1,4 +1,15 @@
-import type { BoardNote, CanvasRef, NodeVerificationResult, Placeholder, Point } from './harness_protocol';
+import type {
+    BoardNote,
+    CanvasRef,
+    NoteAuthor,
+    NoteMode,
+    NoteReply,
+    NoteStatus,
+    NoteTag,
+    NodeVerificationResult,
+    Placeholder,
+    Point,
+} from './harness_protocol';
 import {
     FORMAT_VERSION,
     SlateFormatError,
@@ -590,15 +601,265 @@ function points(value: unknown): Record<string, Point> {
     return result;
 }
 
+const NOTE_MODES = new Set<NoteMode>(['board', 'overlay']);
+const NOTE_AUTHORS = new Set<NoteAuthor>(['human', 'agent']);
+const NOTE_STATUSES = new Set<NoteStatus>(['open', 'addressed', 'resolved']);
+const NOTE_TAGS = new Set<NoteTag>(['fix', 'change', 'question', 'keep', 'split']);
+
+function parseBoardNote(raw: unknown): BoardNote | null {
+    if (!isRecord(raw)) return null;
+    if (typeof raw.id !== 'string' || typeof raw.title !== 'string' || typeof raw.body !== 'string') return null;
+    if (raw.attachedTo !== null && typeof raw.attachedTo !== 'string') return null;
+    const note: BoardNote = {
+        id: raw.id,
+        title: raw.title,
+        body: raw.body,
+        attachedTo: raw.attachedTo,
+    };
+    if (typeof raw.mode === 'string' && NOTE_MODES.has(raw.mode as NoteMode)) note.mode = raw.mode as NoteMode;
+    if (typeof raw.author === 'string' && NOTE_AUTHORS.has(raw.author as NoteAuthor)) note.author = raw.author as NoteAuthor;
+    if (typeof raw.status === 'string' && NOTE_STATUSES.has(raw.status as NoteStatus)) note.status = raw.status as NoteStatus;
+    if (typeof raw.tag === 'string' && NOTE_TAGS.has(raw.tag as NoteTag)) note.tag = raw.tag as NoteTag;
+    if (Array.isArray(raw.replies)) {
+        const replies: NoteReply[] = [];
+        for (const item of raw.replies) {
+            if (!isRecord(item)) continue;
+            if (typeof item.id !== 'string' || typeof item.body !== 'string') continue;
+            const author: NoteAuthor = typeof item.author === 'string' && NOTE_AUTHORS.has(item.author as NoteAuthor)
+                ? (item.author as NoteAuthor)
+                : 'human';
+            const createdAt = typeof item.createdAt === 'string' ? item.createdAt : '';
+            replies.push({ id: item.id, author, body: item.body, createdAt });
+        }
+        if (replies.length > 0) note.replies = replies;
+    }
+    if (typeof raw.createdAt === 'string' && raw.createdAt) note.createdAt = raw.createdAt;
+    if (typeof raw.updatedAt === 'string' && raw.updatedAt) note.updatedAt = raw.updatedAt;
+    return note;
+}
+
+function mergeNoteReplies(
+    latestReplies: readonly NoteReply[] | undefined,
+    nextReplies: readonly NoteReply[] | undefined,
+): NoteReply[] | undefined {
+    const latestList = latestReplies ?? [];
+    const nextList = nextReplies ?? [];
+    if (latestList.length === 0 && nextList.length === 0) return undefined;
+    const seen = new Set<string>();
+    const combined: Array<{ reply: NoteReply; order: number }> = [];
+    let order = 0;
+    for (const reply of latestList) {
+        if (seen.has(reply.id)) continue;
+        seen.add(reply.id);
+        combined.push({ reply, order: order++ });
+    }
+    for (const reply of nextList) {
+        if (seen.has(reply.id)) continue;
+        seen.add(reply.id);
+        combined.push({ reply, order: order++ });
+    }
+    combined.sort((a, b) => {
+        if (a.reply.createdAt < b.reply.createdAt) return -1;
+        if (a.reply.createdAt > b.reply.createdAt) return 1;
+        return a.order - b.order;
+    });
+    return combined.map(entry => entry.reply);
+}
+
+function mergeDivergedNote(
+    latestNote: BoardNote,
+    baseNote: BoardNote | undefined,
+    nextNote: BoardNote,
+): BoardNote {
+    const latestUpdatedAt = latestNote.updatedAt ?? '';
+    const nextUpdatedAt = nextNote.updatedAt ?? '';
+    const latestIsNewer = latestUpdatedAt > nextUpdatedAt;
+
+    const mergeScalar = <K extends 'title' | 'body' | 'attachedTo' | 'mode' | 'author' | 'tag'>(
+        field: K,
+    ): BoardNote[K] => {
+        if (!baseNote) {
+            return latestNote[field] === nextNote[field]
+                ? nextNote[field]
+                : (latestIsNewer ? latestNote[field] : nextNote[field]);
+        }
+        const latestChanged = latestNote[field] !== baseNote[field];
+        const nextChanged = nextNote[field] !== baseNote[field];
+        if (nextChanged && !latestChanged) return nextNote[field];
+        if (latestChanged && !nextChanged) return latestNote[field];
+        if (!latestChanged && !nextChanged) return latestNote[field];
+        if (latestNote[field] === nextNote[field]) return nextNote[field];
+        return latestIsNewer ? latestNote[field] : nextNote[field];
+    };
+
+    const baseReplyIds = new Set((baseNote?.replies ?? []).map(reply => reply.id));
+    const latestAddedHumanReopen = latestNote.status === 'open'
+        && (latestNote.replies ?? []).some(reply => reply.author === 'human' && !baseReplyIds.has(reply.id));
+    const nextAddedHumanReopen = nextNote.status === 'open'
+        && (nextNote.replies ?? []).some(reply => reply.author === 'human' && !baseReplyIds.has(reply.id));
+
+    let status: NoteStatus | undefined;
+    if (latestAddedHumanReopen || nextAddedHumanReopen) {
+        status = 'open';
+    } else if (!baseNote) {
+        status = latestNote.status === nextNote.status
+            ? nextNote.status
+            : (latestIsNewer ? latestNote.status : nextNote.status);
+    } else {
+        const latestStatusChanged = latestNote.status !== baseNote.status;
+        const nextStatusChanged = nextNote.status !== baseNote.status;
+        if (nextStatusChanged && !latestStatusChanged) {
+            status = nextNote.status;
+        } else if (latestStatusChanged && !nextStatusChanged) {
+            status = latestNote.status;
+        } else if (!latestStatusChanged && !nextStatusChanged) {
+            status = latestNote.status;
+        } else if (latestNote.status === nextNote.status) {
+            status = nextNote.status;
+        } else {
+            status = latestIsNewer ? latestNote.status : nextNote.status;
+        }
+    }
+
+    const merged: BoardNote = {
+        id: latestNote.id,
+        title: mergeScalar('title'),
+        body: mergeScalar('body'),
+        attachedTo: mergeScalar('attachedTo'),
+    };
+    const mode = mergeScalar('mode');
+    if (mode !== undefined) merged.mode = mode;
+    const author = mergeScalar('author');
+    if (author !== undefined) merged.author = author;
+    if (status !== undefined) merged.status = status;
+    const tag = mergeScalar('tag');
+    if (tag !== undefined) merged.tag = tag;
+    const replies = mergeNoteReplies(latestNote.replies, nextNote.replies);
+    if (replies !== undefined) merged.replies = replies;
+    const createdAt = latestNote.createdAt ?? nextNote.createdAt ?? baseNote?.createdAt;
+    if (createdAt !== undefined) merged.createdAt = createdAt;
+    const updatedAt = latestNote.updatedAt && nextNote.updatedAt
+        ? (latestNote.updatedAt >= nextNote.updatedAt ? latestNote.updatedAt : nextNote.updatedAt)
+        : (latestNote.updatedAt ?? nextNote.updatedAt);
+    if (updatedAt !== undefined) merged.updatedAt = updatedAt;
+    return merged;
+}
+
+/**
+ * Three-way merge of layout notes by ID so concurrent human canvas annotations are never
+ * clobbered when an MCP tool (e.g. auto-layout or stub placement) writes layout.json.
+ */
+export function mergeBoardNotes(
+    latest: readonly BoardNote[],
+    base: readonly BoardNote[],
+    next: readonly BoardNote[],
+): BoardNote[] {
+    const baseById = new Map(base.map(n => [n.id, n]));
+    const nextById = new Map(next.map(n => [n.id, n]));
+    const result: BoardNote[] = [];
+    const emitted = new Set<string>();
+
+    for (const note of latest) {
+        const wasInBase = baseById.has(note.id);
+        const nextNote = nextById.get(note.id);
+        if (wasInBase && !nextNote) {
+            // Explicitly deleted between base -> next.
+            continue;
+        }
+        if (nextNote) {
+            const baseNote = baseById.get(note.id);
+            const nextChanged = !baseNote || JSON.stringify(baseNote) !== JSON.stringify(nextNote);
+            const latestChanged = !baseNote || JSON.stringify(baseNote) !== JSON.stringify(note);
+            if (!nextChanged) {
+                result.push(note);
+            } else if (!latestChanged) {
+                result.push(nextNote);
+            } else {
+                result.push(mergeDivergedNote(note, baseNote, nextNote));
+            }
+        } else {
+            // Added concurrently in latest after base was read: preserve it.
+            result.push(note);
+        }
+        emitted.add(note.id);
+    }
+    for (const note of next) {
+        // Delete wins over concurrent edit: if a note existed in base and is absent from
+        // latest, it was deleted concurrently on disk and must never be resurrected.
+        if (emitted.has(note.id) || baseById.has(note.id)) continue;
+        result.push(note);
+        emitted.add(note.id);
+    }
+    return result;
+}
+
+/** Three-way merge of canvas position maps with delete-wins over concurrent edits. */
+export function applyPointDelta(
+    latestMap: Record<string, Point>,
+    baseMap: Record<string, Point>,
+    nextMap: Record<string, Point>,
+): Record<string, Point> {
+    const merged: Record<string, Point> = { ...latestMap };
+    for (const key of Object.keys(baseMap)) {
+        if (!(key in nextMap)) delete merged[key];
+    }
+    for (const [key, pt] of Object.entries(nextMap)) {
+        const prev = baseMap[key];
+        // Delete wins over concurrent edit: if key existed in base and was deleted in latest,
+        // do not resurrect it even if next moved its coordinates.
+        if (prev && !(key in latestMap)) continue;
+        if (!prev || prev.x !== pt.x || prev.y !== pt.y) {
+            merged[key] = pt;
+        }
+    }
+    return merged;
+}
+
+/** Three-way merge of per-flow position scopes with per-key delete-wins over concurrent edits. */
+export function mergeFlowPositions(
+    latestFlows: SlateLayout['flowPositions'],
+    baseFlows: SlateLayout['flowPositions'],
+    nextFlows: SlateLayout['flowPositions'],
+): SlateLayout['flowPositions'] {
+    const mergedFlowPositions: SlateLayout['flowPositions'] = {};
+    const allFlowKeys = new Set([
+        ...Object.keys(latestFlows),
+        ...Object.keys(baseFlows),
+        ...Object.keys(nextFlows),
+    ]);
+    for (const flowKey of allFlowKeys) {
+        const mergedEntries = applyPointDelta(
+            latestFlows[flowKey] ?? {},
+            baseFlows[flowKey] ?? {},
+            nextFlows[flowKey] ?? {},
+        );
+        if (Object.keys(mergedEntries).length > 0) {
+            mergedFlowPositions[flowKey] = mergedEntries;
+        }
+    }
+    return mergedFlowPositions;
+}
+
+/** Three-way merge of full SlateLayout records (notes + root/map/flow positions). */
+export function mergeLayouts(latest: SlateLayout, base: SlateLayout, next: SlateLayout): SlateLayout {
+    return {
+        ...latest,
+        notes: mergeBoardNotes(latest.notes, base.notes, next.notes),
+        refs: next.refs,
+        placeholders: next.placeholders,
+        positions: applyPointDelta(latest.positions, base.positions, next.positions),
+        mapPositions: applyPointDelta(latest.mapPositions, base.mapPositions, next.mapPositions),
+        flowPositions: mergeFlowPositions(latest.flowPositions, base.flowPositions, next.flowPositions),
+    };
+}
+
 export function parseLayout(text: string | undefined): SlateLayout {
     if (text === undefined || !text.trim()) return emptyLayout();
     const value: unknown = JSON.parse(text);
     if (!isRecord(value)) throw new SlateFormatError('layout.json must be an object');
     const positions = points(value.positions);
     const notes = Array.isArray(value.notes)
-        ? value.notes.filter((note): note is BoardNote => isRecord(note)
-            && typeof note.id === 'string' && typeof note.title === 'string' && typeof note.body === 'string'
-            && (note.attachedTo === null || typeof note.attachedTo === 'string'))
+        ? value.notes.map(parseBoardNote).filter((note): note is BoardNote => note !== null)
         : [];
     const refs = Array.isArray(value.refs)
         ? value.refs.filter((ref): ref is CanvasRef => isRecord(ref) && typeof ref.id === 'string' && typeof ref.target === 'string')

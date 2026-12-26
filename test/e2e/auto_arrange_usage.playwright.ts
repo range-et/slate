@@ -101,16 +101,16 @@ test('Auto arrange from the board menu, selection-only arrange, and the flow sco
     await node(page, 'scoring/normalize_score').locator('strong').first().click({ modifiers: ['Shift'] });
     await clear(page);
     await command(page, 'Auto arrange 2 selected nodes');
+    await expect.poll(async () => (await messages(page)).filter(m => m.type === 'layout').length).toBe(1);
     const selectionWrite = (await messages(page)).filter(m => m.type === 'layout');
-    expect(selectionWrite).toHaveLength(1);
     expect(Object.keys(selectionWrite[0].positions).sort()).toEqual(['clamp', 'scoring/normalize_score']);
 
     await command(page, 'Flow: report');
     await expect(node(page, '__input')).toBeVisible();
     await clear(page);
     await command(page, 'Auto arrange canvas');
+    await expect.poll(async () => (await messages(page)).filter(m => m.type === 'layout').length).toBe(1);
     const flowWrite = (await messages(page)).filter(m => m.type === 'layout');
-    expect(flowWrite).toHaveLength(1);
     expect(flowWrite[0].scope).toBe('report');
     const p = flowWrite[0].positions;
     expect(p.__input.x).toBeLessThan(p.normalize_score.x);
