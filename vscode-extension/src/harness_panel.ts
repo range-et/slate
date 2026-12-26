@@ -2942,7 +2942,7 @@ export class HarnessPanel implements vscode.Disposable {
                 }
                 const rawTitle = typeof message.title === 'string' && message.title.trim()
                     ? message.title.trim()
-                    : (isOverlay ? (body.slice(0, 48) || 'Annotation') : 'New note');
+                    : (isOverlay ? body.slice(0, 48) : 'New note');
                 const tag = typeof message.tag === 'string' && validTags.has(message.tag as NoteTag)
                     ? (message.tag as NoteTag)
                     : undefined;

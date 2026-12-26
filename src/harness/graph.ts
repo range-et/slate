@@ -1554,9 +1554,16 @@ export function computeCanvasBoundsWithOverlays(
     return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
+/** Return whether the runtime prefers reduced motion (safely false outside browser contexts). */
+export function prefersReducedMotion(): boolean {
+    return typeof globalThis.matchMedia === 'function'
+        && globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 /**
  * Fit the canvas viewport to all nodes, extending flow-space bounds to cover
  * any visible floating `.slate-node__overlay` popovers so short panes never clip threads.
+ * Honors `prefers-reduced-motion: reduce` by zeroing JS pan/zoom transition duration.
  */
 export function fitCanvasWithOverlays(
     instance: FitCanvasInstance | null | undefined,
@@ -1564,12 +1571,15 @@ export function fitCanvasWithOverlays(
     options: { padding: number; duration?: number },
 ): void {
     if (!instance) return;
+    const effectiveOptions = options.duration && prefersReducedMotion()
+        ? { ...options, duration: 0 }
+        : options;
     const rendered = instance.getNodes();
     const overlays = visibleOverlayNodeIds(rendered, state);
     const bounds = computeCanvasBoundsWithOverlays(rendered, overlays);
     if (bounds) {
-        instance.fitBounds(bounds, options);
+        instance.fitBounds(bounds, effectiveOptions);
     } else {
-        instance.fitView(options);
+        instance.fitView(effectiveOptions);
     }
 }
