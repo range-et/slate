@@ -9,7 +9,6 @@
   "extension": ".ts",
   "modulePath": "layout_core.ts",
   "exported": true,
-  "code": [
-    "export interface LayoutBox { x: number; y: number; width: number; height: number }"
-  ]
+  "codeFile": "LayoutBox.ts",
+  "codeHash": "sha256:ba38188554cf5027bd4283ff63599ecdc64f27daada998f01c4b04089bf262ec"
 }

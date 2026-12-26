@@ -24,6 +24,7 @@ npm run test:mutation
 npm run build
 npm --prefix vscode-extension run compile
 npm run verify:contracts
+npm run verify:pii
 
 # Example round-trips: port example Python into slate/ nodes, compile them back,
 # and run their unit suites against the compiled output.

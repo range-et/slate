@@ -70,7 +70,7 @@ describe('Slate-forged usage atoms (generated/usage_core)', () => {
 describe('buildUsageRecord', () => {
     const base = {
         usage: { sink: new MemorySink(), operation: 'forge' as const, nodeId: 'math/clamp', attempt: 2 },
-        endpoint: 'https://user@openrouter.ai/api/v1?key=secret', model: 'qwen', systemText: 'sys', promptText: 'prompt text',
+        endpoint: 'https://user@openrouter.ai/api/v1?key=secret', model: 'qwen', systemText: 'sys', promptText: 'prompt text', // slate-pii-ignore
         receivedText: 'out', succeeded: true, cancelled: false, durationMs: 12.6, now: new Date('2026-12-09T00:00:00Z'),
     };
 

@@ -1,0 +1,69 @@
+{
+  "slate": 3,
+  "name": "passesLuhnCheck",
+  "language": "typescript",
+  "intent": "Validate a payment card candidate string using the Luhn checksum algorithm.",
+  "contract": "Strip spaces and hyphens. Reject if any non-digit remains, length is outside 13..19, or all digits are identical. Compute Luhn checksum right-to-left (double every second digit from right, subtract 9 if >9) and return sum % 10 === 0.",
+  "cases": [
+    {
+      "name": "valid_visa",
+      "inputs": {
+        "digits": "4111-1111-1111-1111"
+      },
+      "expected": true
+    },
+    {
+      "name": "invalid_checksum",
+      "inputs": {
+        "digits": "4111111111111112"
+      },
+      "expected": false
+    },
+    {
+      "name": "all_zeros",
+      "inputs": {
+        "digits": "0000000000000000"
+      },
+      "expected": false
+    },
+    {
+      "name": "too_short",
+      "inputs": {
+        "digits": "411111111111"
+      },
+      "expected": false
+    },
+    {
+      "name": "non_digit",
+      "inputs": {
+        "digits": "4111-1111-1111-111a"
+      },
+      "expected": false
+    }
+  ],
+  "check": [
+    "test('passesLuhnCheck', () => {",
+    "    expect(passesLuhnCheck(\"4111-1111-1111-1111\")).toBe(true);",
+    "    expect(passesLuhnCheck(\"4111111111111112\")).toBe(false);",
+    "    expect(passesLuhnCheck(\"0000000000000000\")).toBe(false);",
+    "    expect(passesLuhnCheck(\"411111111111\")).toBe(false);",
+    "    expect(passesLuhnCheck(\"4111-1111-1111-111a\")).toBe(false);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "pii/passesLuhnCheck",
+    "state": "passed",
+    "timestamp": 1798329898716,
+    "sourceHash": "sha256:bc9761a08c5b9c433a3ce56be25a47761d771b5828a34d7cb594bfcae5d3de33",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "pii_core.ts",
+  "exported": true,
+  "codeFile": "passesLuhnCheck.ts",
+  "codeHash": "sha256:bc9761a08c5b9c433a3ce56be25a47761d771b5828a34d7cb594bfcae5d3de33"
+}

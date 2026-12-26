@@ -12,7 +12,6 @@
   "extension": ".ts",
   "modulePath": "layout_core.ts",
   "exported": true,
-  "code": [
-    "export interface GridResult { positions: LayoutPoint[]; width: number; height: number }"
-  ]
+  "codeFile": "GridResult.ts",
+  "codeHash": "sha256:07478b95864375957a6db7807cd342a45592a01ada0721bd603129e02991695b"
 }

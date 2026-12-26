@@ -6,6 +6,19 @@ Chronological engineering log of Slate milestones, architecture shifts, field-ru
 
 ---
 
+## 2026-12-26 — Release v0.3.1: Self-Hosted PII & Secret Scan CI/CD Gate & Repo Audit
+
+- **Release / Tag:** `v0.3.1`
+- **What shipped:**
+  - **Self-Hosted PII & Secret Core (`slate/nodes/pii/` → `vscode-extension/src/generated/pii_core.ts`):** Stubbed and forged 8 pure JPL-60 atoms (`PiiFinding`, `passesLuhnCheck`, `redactPiiMatch`, `isAllowlistedEmail`, `isAllowlistedLocalPath`, `scanLineForContactPii`, `scanLineForFinancialPii`, `scanLineForLocalPaths`, `scanLineForSecrets`) via Tier-2 (`qwen/qwen3-coder-next` Best-of-2 + `typesafe/jev-1.14` reviewer), and migrated `slate/nodes/` to 1:1 paired `.ts` + `.json` files (updating Stage 1 self-hosting in `test/self_host_staged_gate.test.ts` to use `readNodeFromDisk`).
+  - **Workspace Scanner, CLI & GitHub CI/CD Tasks (`vscode-extension/src/pii_scanner.ts`, `vscode-extension/src/cli/slate_check_pii.ts`, `scripts/check-pii.mjs`, `.slate-pii-ignore`, `.github/workflows/test.yml`, `.github/workflows/slate-ci.yml`, `scripts/verify-baseline.sh`):** Scans tracked/workspace text files and PNG `tEXt`/`iTXt`/`zTXt`/`eXIf` metadata chunks for personal emails, US SSNs, US phones (excluding fictional `555-01xx`), Luhn-validated payment cards, machine-local Windows/Unix user paths, private key headers, API tokens, and JWTs — emitting only redacted previews. Added `npm run verify:pii` (wired into `verify-baseline.sh`), a dedicated `pii-check` (`PII & Secret Scan`) job required by `Launch gate` in `.github/workflows/test.yml`, and default-on `run_pii_check` in reusable `.github/workflows/slate-ci.yml`.
+  - **Slate Repository Audit & Sanitization:** Audited all tracked files and PNG chunks; sanitized one leaked local worktree path in `test/VERIFICATION.md` (`<worktree-root>`), annotated the synthetic URL-userinfo fixture in `test/usage_ledger.test.ts`, and confirmed 0 PII/secret findings across Slate.
+  - **Version Bump (`0.3.1`):** Bumped `slate-version.json` (GitHub Pages `dist/version.json`), `SLATE_TOOL_VERSION`, MCP `serverInfo.version`, `slate/slate.json`, and `vscode-extension/package.json` (+ `package-lock.json`) to `0.3.1`.
+- **Verification:**
+  - `npm run verify:pii` (`0` findings), `test/pii_scanner.test.ts` (unit, PNG metadata, CLI exit codes/redaction, and live Slate repo scan), `test/self_host_staged_gate.test.ts` (Stage 1 zero-drift across all 9 generated core modules), and full `npm run verify:launch` green.
+
+---
+
 ## 2026-12-26 — Release v0.3.0 (Version Manifest, Extension & MCP Alignment)
 
 - **Release / Tag:** `v0.3.0` (bundling PRs [#103](https://github.com/range-et/slate/pull/103), [#105](https://github.com/range-et/slate/pull/105), [#106](https://github.com/range-et/slate/pull/106), [#107](https://github.com/range-et/slate/pull/107), [#108](https://github.com/range-et/slate/pull/108), [#111](https://github.com/range-et/slate/pull/111), [#113](https://github.com/range-et/slate/pull/113))

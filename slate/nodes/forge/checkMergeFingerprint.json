@@ -67,15 +67,6 @@
   "extension": ".ts",
   "modulePath": "forge_pool_core.ts",
   "exported": true,
-  "code": [
-    "export function checkMergeFingerprint(expectedHash: string, currentHash: string | null): 'ok' | 'conflict' | 'missing' {",
-    "    if (currentHash === null || currentHash.trim() === '') {",
-    "        return 'missing';",
-    "    }",
-    "    if (currentHash === expectedHash) {",
-    "        return 'ok';",
-    "    }",
-    "    return 'conflict';",
-    "}"
-  ]
+  "codeFile": "checkMergeFingerprint.ts",
+  "codeHash": "sha256:28a276f4c026e574fe6652964787eecab4d662688be3a4c3551e1c59c3cffd24"
 }

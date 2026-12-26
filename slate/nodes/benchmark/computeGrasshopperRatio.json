@@ -54,13 +54,6 @@
   "extension": ".ts",
   "modulePath": "benchmark_compare_core.ts",
   "exported": true,
-  "code": [
-    "export function computeGrasshopperRatio(flowsWired: number, totalAtoms: number): number {",
-    "    if (!Number.isFinite(flowsWired) || !Number.isFinite(totalAtoms) || flowsWired < 0 || totalAtoms <= 0) {",
-    "        return 0;",
-    "    }",
-    "    const ratio = flowsWired / totalAtoms;",
-    "    return Math.round(ratio * 1000) / 1000;",
-    "}"
-  ]
+  "codeFile": "computeGrasshopperRatio.ts",
+  "codeHash": "sha256:1a7871f4390778cea79cd379686f2fae54d48afbce821058b75b3ef7147d58c5"
 }

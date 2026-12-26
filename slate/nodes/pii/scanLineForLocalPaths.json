@@ -1,0 +1,87 @@
+{
+  "slate": 3,
+  "name": "scanLineForLocalPaths",
+  "language": "typescript",
+  "intent": "Scan one line for machine-local Windows or Unix user home directory paths.",
+  "contract": "Use for (const m of line.matchAll(...)) (no while-assignment). If line includes 'slate-pii-ignore', return []. Match Windows /[A-Za-z]:[\\\\/]+Users[\\\\/]+[^/\\\\\\s\"'<>|`]+/gi and Unix /(?:^|[\\s\"'=(`])(\\/(?:Users|home)\\/[A-Za-z0-9._-]+)(?=[/\\s\"')`]|$)/g. Emit PiiFinding ('local_user_path', 1-based column of path start) unless isAllowlistedLocalPath(p).",
+  "context": [
+    "pii/PiiFinding",
+    "pii/isAllowlistedLocalPath"
+  ],
+  "cases": [
+    {
+      "name": "clean",
+      "inputs": {
+        "line": "const p = 'src/app.ts';",
+        "lineNumber": 1
+      },
+      "expected": []
+    },
+    {
+      "name": "allowlisted_win",
+      "inputs": {
+        "line": "dir C:\\Users\\dev\\repo",
+        "lineNumber": 2
+      },
+      "expected": []
+    },
+    {
+      "name": "real_win",
+      "inputs": {
+        "line": "dir C:\\Users\\jdoe\\repo",
+        "lineNumber": 3
+      },
+      "expected": [
+        {
+          "rule": "local_user_path",
+          "match": "C:\\Users\\jdoe",
+          "line": 3,
+          "column": 5
+        }
+      ]
+    },
+    {
+      "name": "real_unix",
+      "inputs": {
+        "line": "path=/home/jsmith/app",
+        "lineNumber": 4
+      },
+      "expected": [
+        {
+          "rule": "local_user_path",
+          "match": "/home/jsmith",
+          "line": 4,
+          "column": 6
+        }
+      ]
+    }
+  ],
+  "check": [
+    "test('scanLineForLocalPaths', () => {",
+    "    expect(scanLineForLocalPaths(\"const p = 'src/app.ts';\", 1)).toEqual([]);",
+    "    expect(scanLineForLocalPaths(\"dir C:\\\\Users\\\\dev\\\\repo\", 2)).toEqual([]);",
+    "    expect(scanLineForLocalPaths(\"dir C:\\\\Users\\\\jdoe\\\\repo\", 3)).toEqual([",
+    "        { rule: 'local_user_path', match: \"C:\\\\Users\\\\jdoe\", line: 3, column: 5 }",
+    "    ]);",
+    "    expect(scanLineForLocalPaths(\"path=/home/jsmith/app\", 4)).toEqual([",
+    "        { rule: 'local_user_path', match: \"/home/jsmith\", line: 4, column: 6 }",
+    "    ]);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "pii/scanLineForLocalPaths",
+    "state": "passed",
+    "timestamp": 1798330104676,
+    "sourceHash": "sha256:4a500094d5b2bf5ccf26cccca0e7f9bddfcdf52b12c6f9ef594df2fafd98e0c2",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "pii_core.ts",
+  "exported": true,
+  "codeFile": "scanLineForLocalPaths.ts",
+  "codeHash": "sha256:4a500094d5b2bf5ccf26cccca0e7f9bddfcdf52b12c6f9ef594df2fafd98e0c2"
+}

@@ -62,18 +62,6 @@
   "extension": ".ts",
   "modulePath": "usage_core.ts",
   "exported": true,
-  "code": [
-    "export function usageOutcomeFor(cancelled: boolean, finishReason: string | null, succeeded: boolean): 'ok' | 'truncated' | 'error' | 'cancelled' {",
-    "    if (cancelled) {",
-    "        return 'cancelled';",
-    "    }",
-    "    if (finishReason === 'length') {",
-    "        return 'truncated';",
-    "    }",
-    "    if (succeeded) {",
-    "        return 'ok';",
-    "    }",
-    "    return 'error';",
-    "}"
-  ]
+  "codeFile": "usageOutcomeFor.ts",
+  "codeHash": "sha256:ed2c5eaad85f43756dec1869a6bfb6cf6aeebc8f092890928908ed11af3d05cf"
 }

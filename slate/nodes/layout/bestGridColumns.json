@@ -163,30 +163,6 @@
   "extension": ".ts",
   "modulePath": "layout_core.ts",
   "exported": true,
-  "code": [
-    "export function bestGridColumns(sizes: LayoutSize[], aspect: number, gapX: number, gapY: number): number {",
-    "    if (!Number.isFinite(aspect) || aspect <= 0) {",
-    "        aspect = 16 / 9;",
-    "    }",
-    "    if (sizes.length <= 1) {",
-    "        return 1;",
-    "    }",
-    "",
-    "    let bestCols = 1;",
-    "    let bestScore = Infinity;",
-    "",
-    "    for (let cols = 1; cols <= sizes.length; cols++) {",
-    "        const grid = layoutGrid(sizes, cols, gapX, gapY);",
-    "        const ratio = grid.width / Math.max(1, grid.height);",
-    "        const score = Math.abs(Math.log(ratio / aspect));",
-    "",
-    "        if (score < bestScore - 1e-9) {",
-    "            bestScore = score;",
-    "            bestCols = cols;",
-    "        }",
-    "    }",
-    "",
-    "    return bestCols;",
-    "}"
-  ]
+  "codeFile": "bestGridColumns.ts",
+  "codeHash": "sha256:f0fbda6f0c847bbd6d11c6fa037192a74a6984a34808a5f36bf6ef5ea07b0ed8"
 }

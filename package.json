@@ -21,6 +21,7 @@
     "test:qa": "npm run test:webview && npm run test:electron && npm run test:workbench",
     "test:harness": "npm test && npm run test:qa",
     "verify:contracts": "node scripts/verify-contracts.mjs",
+    "verify:pii": "node scripts/check-pii.mjs",
     "check:boundary": "vitest run test/architecture_boundary.test.ts",
     "verify:ci": "node vscode-extension/out/cli/slate_verify_ci.js",
     "verify:baseline": "bash scripts/verify-baseline.sh",

@@ -9,7 +9,6 @@
   "extension": ".ts",
   "modulePath": "layout_core.ts",
   "exported": true,
-  "code": [
-    "export interface LayoutPoint { x: number; y: number }"
-  ]
+  "codeFile": "LayoutPoint.ts",
+  "codeHash": "sha256:35ec73b34a736734792a4cceff7804d9b505981335bc703cd676e43948e233bb"
 }

@@ -22,10 +22,11 @@ const common = {
     sourcemap: true,
 };
 
-// The extension host bundle, standalone stdio MCP server, and standalone CI verifier CLI.
+// The extension host bundle, standalone stdio MCP server, and standalone CI CLIs.
 // Bundled so installed VSIX or external CI checkouts run without node_modules.
 Promise.all([
     esbuild.build({ ...common, entryPoints: ['src/extension.ts'], outfile: 'out/extension.js' }),
     esbuild.build({ ...common, entryPoints: ['src/mcp/slate_mcp_server.ts'], outfile: 'out/mcp/slate_mcp_server.js' }),
     esbuild.build({ ...common, entryPoints: ['src/cli/slate_verify_ci.ts'], outfile: 'out/cli/slate_verify_ci.js' }),
+    esbuild.build({ ...common, entryPoints: ['src/cli/slate_check_pii.ts'], outfile: 'out/cli/slate_check_pii.js' }),
 ]).catch(error => { console.error(error); process.exitCode = 1; });

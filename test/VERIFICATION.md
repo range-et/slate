@@ -381,7 +381,7 @@ Audit of the 1 remaining uncovered line in `vscode-extension/src/harness_panel.t
 
 ### Final launch gate verification
 
-`npm run verify:launch` in `c:\Users\range\Desktop\slate-wt-issue-20`:
+`npm run verify:launch` in `<worktree-root>`:
 - `480` unit tests across `24` Vitest files (`0` failures)
 - `94.44%` Stryker palette mutation gate (`>= 85%` threshold)
 - `89` Playwright browser tests (`0` failures)

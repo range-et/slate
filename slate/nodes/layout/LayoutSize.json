@@ -9,7 +9,6 @@
   "extension": ".ts",
   "modulePath": "layout_core.ts",
   "exported": true,
-  "code": [
-    "export interface LayoutSize { width: number; height: number }"
-  ]
+  "codeFile": "LayoutSize.ts",
+  "codeHash": "sha256:b8898bb0b4ea674baa75353ca7b4b0ceac42343c25a9db0035a551dbc834ace2"
 }

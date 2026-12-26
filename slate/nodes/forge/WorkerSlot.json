@@ -9,7 +9,6 @@
   "extension": ".ts",
   "modulePath": "forge_pool_core.ts",
   "exported": true,
-  "code": [
-    "export interface WorkerSlot { id: string; concurrency: number; weight: number; inFlight: number; cooldownUntilMs: number }"
-  ]
+  "codeFile": "WorkerSlot.ts",
+  "codeHash": "sha256:785816e5702ca4daf9683d146f81b7e54f81082df6637add34f139202252928c"
 }

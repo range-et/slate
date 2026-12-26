@@ -60,22 +60,6 @@
   "extension": ".ts",
   "modulePath": "forge_policy_core.ts",
   "exported": true,
-  "code": [
-    "export function formatReviewerFeedback(likelyIssue: string, probability: number, minConfidence: number): string {",
-    "    const trimmedIssue = likelyIssue.trim();",
-    "    if (trimmedIssue === '' || trimmedIssue.toLowerCase() === 'none') {",
-    "        return '';",
-    "    }",
-    "    if (!Number.isFinite(probability) || !Number.isFinite(minConfidence)) {",
-    "        return '';",
-    "    }",
-    "    if (probability < 0 || probability > 1 || minConfidence < 0 || minConfidence > 1) {",
-    "        return '';",
-    "    }",
-    "    if (probability < minConfidence) {",
-    "        return '';",
-    "    }",
-    "    return `Reviewer hint: likely_issue=${trimmedIssue} (p=${probability.toFixed(2)}).`;",
-    "}"
-  ]
+  "codeFile": "formatReviewerFeedback.ts",
+  "codeHash": "sha256:8f9d50f85c51bdbd451e81be2b860ae362c1f8cad76d1ba42ffd22b48181f778"
 }

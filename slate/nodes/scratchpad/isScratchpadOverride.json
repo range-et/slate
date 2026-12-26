@@ -48,9 +48,6 @@
   "extension": ".ts",
   "modulePath": "scratchpad_core.ts",
   "exported": true,
-  "code": [
-    "export function isScratchpadOverride(provenanceAuthor: string): boolean {",
-    "    return provenanceAuthor === 'scratchpad-override';",
-    "}"
-  ]
+  "codeFile": "isScratchpadOverride.ts",
+  "codeHash": "sha256:be0a7a4cdd743d7e95e79617d58256455b4d4373d3f4b63d2dc27326640ed36b"
 }
