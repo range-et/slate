@@ -1584,9 +1584,9 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
         expect(thread.y - (card.y + card.height)).toBeGreaterThan(3);
         expect(thread.y - (card.y + card.height)).toBeLessThan(8);
     };
-    // Let the initial overlay-aware fit animation settle before comparing boxes: wait (in animation frames, not
-    // wall-clock time) until the viewport transform has not changed for 30 consecutive frames.
-    await page.locator('.react-flow__viewport').evaluate(el => new Promise<void>(resolve => {
+    /** Wait (in animation frames, not wall-clock time) until the viewport transform has not changed for 30
+     * consecutive frames, so an animated fit has landed before boxes are measured or clicked. */
+    const settleViewport = () => page.locator('.react-flow__viewport').evaluate(el => new Promise<void>(resolve => {
         let last = (el as HTMLElement).style.transform;
         let still = 0;
         const tick = () => {
@@ -1598,6 +1598,13 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
         };
         requestAnimationFrame(tick);
     }));
+    /** Fit View animates (300 ms); clicking a card before it lands would hit where the card used to be. */
+    const fitView = async () => {
+        await page.locator('.react-flow__controls-fitview').click();
+        await settleViewport();
+    };
+    // Let the initial overlay-aware fit animation settle before comparing boxes.
+    await settleViewport();
     await expectUnder('scoring/Grader.grade');
     await expectUnder('placeholder-letter');
     const letterCard = (await node('placeholder-letter').boundingBox())!;
@@ -1800,7 +1807,7 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await expect(node('placeholder-letter')).toHaveClass(/selected/);
     await expect(letterOverlay).toBeVisible();
     // Cmd/Ctrl+C inside a thread copies text, not the selected cards; on the canvas it copies the cards.
-    await page.locator('.react-flow__controls-fitview').click();
+    await fitView();
     await selectCard('clamp');
     await letterBadge.click();
     await letterOverlay.getByRole('button', { name: 'Reply to annotation' }).focus();
@@ -1827,7 +1834,7 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await page.keyboard.press('o');
     await page.keyboard.press('o');
     await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
-    await page.locator('.react-flow__controls-fitview').click();
+    await fitView();
     // Closing by keyboard does not leave the thread primed to grab focus: opening the editor next keeps
     // focus in its input; Esc keeps the thread open because the card has notes.
     await selectCard('placeholder-letter');
