@@ -1816,9 +1816,14 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await page.keyboard.press('o');
     await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('hidden');
     await expect(letterBadge).toHaveCount(0);
-    // ("+ Note" is hidden on an unselected card, so the card itself takes focus.)
-    await expect(node('placeholder-letter')).toBeFocused();
+    // ("+ Note" is faded out on an unselected card, but still takes focus and shows while focused.)
+    const letterAdd = page.getByTestId('node-annotate-btn-placeholder-letter');
+    await expect(letterAdd).toBeFocused();
+    await expect(letterAdd).toHaveCSS('opacity', '1');
+    // Clicking empty canvas afterwards leaves focus there: the old card's button does not take it back.
     await page.locator('.react-flow__pane').click({ position: { x: 15, y: 15 } });
+    await expect(letterAdd).not.toBeFocused();
+    await expect(letterAdd).toHaveCSS('opacity', '0');
     await page.keyboard.press('o');
     await page.keyboard.press('o');
     await expect(page.getByTestId('overlay-visibility-toggle')).toContainText('badges');
@@ -1860,9 +1865,20 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     const noteOn = (id: string, body: string, attachedTo = 'scoring/normalize_score') => ({
         id, title: body, body, attachedTo, mode: 'overlay', author: 'agent', status: 'open',
     });
-    await openNoteEditor('scoring/normalize_score');
+    await selectCard('scoring/normalize_score');
+    await page.keyboard.press('c');
+    await expect(normInput).toBeFocused();
     await normInput.press('Escape');
     await expect(normOverlay).toHaveCount(0);
+    // Focus stays on the card's "+ Note" button, an overlay control, so canvas shortcuts stay off: Delete does
+    // not offer to delete the selected card and Tab does not open Add Node.
+    await expect(page.getByTestId('node-annotate-btn-scoring/normalize_score')).toBeFocused();
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('dialog', { name: 'Add node' })).toHaveCount(0);
+    expect(await page.evaluate(() => (window as unknown as { __messages: { type: string; action?: { kind?: string } }[] }).__messages
+        .filter(m => m.type === 'action' && m.action?.kind === 'deleteItems'))).toEqual([]);
+    await selectCard('clamp');
     await pushNotes(100, [noteOn('agent-1', 'Agent follow-up')]);
     await expect(page.getByTestId('node-annotation-badge-scoring/normalize_score')).toBeVisible();
     await expect(normOverlay).toHaveCount(0);
@@ -1890,8 +1906,8 @@ test('portal-layer threads: editors beat selected cards and active threads, clas
     await normInput.fill('Pinned by keyboard');
     await normInput.press('Enter');
     await expect(normOverlay).toHaveCount(0);
-    // The editor closed with the card's only thread, so focus lands on the card.
-    await expect(node('scoring/normalize_score')).toBeFocused();
+    // The editor closed with the card's only thread, so focus lands on its "+ Note" button.
+    await expect(page.getByTestId('node-annotate-btn-scoring/normalize_score')).toBeFocused();
     // A failure answering an earlier note command (not this pin's request) does not cancel the pin.
     expect(await lastPinRequest()).not.toBe(rejectedId);
     await page.evaluate(requestId => window.postMessage({ type: 'commandResult', ok: false, message: 'NOTE: invalid note status', requestId }, '*'), rejectedId);

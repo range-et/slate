@@ -21,6 +21,7 @@ import {
     OVERLAY_MAX_EXTENT_Y,
     prefersReducedMotion,
     revealOffset,
+    revealSpans,
     resolveFocusTarget,
     ROOT_SCOPE,
     visibleOverlayNodeIds,
@@ -2729,6 +2730,42 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
                     },
                 ),
                 { seed: 20261225, numRuns: 300 },
+            );
+        });
+
+        it('revealSpans reveals spans in turn so the last one stays visible when they do not all fit', () => {
+            // Window [10, 110] (100 long). Hand-derived expectations.
+            expect(revealSpans([], 10, 110)).toBe(0);
+            expect(revealSpans([[20, 60]], 10, 110)).toBe(revealOffset(20, 60, 10, 110));
+            // Editor [80, 130] fits once moved 20; its row [110, 130] is then inside too.
+            expect(revealSpans([[80, 130], [110, 130]], 10, 110)).toBe(20);
+            // Editor [50, 250] is taller than the window: aligning its start (40) leaves the row [200, 250] at
+            // [160, 210], so the row moves another 100 to end at 110. Total 140, not 40.
+            expect(revealSpans([[50, 250], [200, 250]], 10, 110)).toBe(140);
+            // Above the window: editor [-300, -100] aligns its start (-310); the row [-150, -100] then sits at
+            // [160, 210] and moves 100 more. Total -210.
+            expect(revealSpans([[-300, -100], [-150, -100]], 10, 110)).toBe(-210);
+            fc.assert(
+                fc.property(
+                    fc.array(fc.tuple(fc.integer({ min: -500, max: 500 }), fc.integer({ min: 0, max: 400 })), { minLength: 1, maxLength: 4 }),
+                    fc.integer({ min: -500, max: 500 }), fc.integer({ min: 1, max: 400 }),
+                    (raw, min, windowLength) => {
+                        const spans = raw.map(([start, length]) => [start, start + length] as const);
+                        const max = min + windowLength;
+                        const shift = revealSpans(spans, min, max);
+                        const [start, end] = spans[spans.length - 1]!;
+                        // The last span ends up exactly where revealing it alone from the prior shift puts it.
+                        const prior = revealSpans(spans.slice(0, -1), min, max);
+                        expect(shift).toBe(prior + revealOffset(start - prior, end - prior, min, max));
+                        if (end - start <= windowLength) {
+                            expect(start - shift).toBeGreaterThanOrEqual(min);
+                            expect(end - shift).toBeLessThanOrEqual(max);
+                        } else {
+                            expect(start - shift).toBe(min);
+                        }
+                    },
+                ),
+                { seed: 20261226, numRuns: 300 },
             );
         });
 

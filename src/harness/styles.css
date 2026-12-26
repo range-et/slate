@@ -1878,13 +1878,14 @@ button, input, textarea, select { font: inherit; }
     color: var(--strata-text-secondary);
 }
 .slate-node__pin-add {
-    visibility: hidden;
+    /* Faded rather than hidden, so focus can still land on it (and show it) when a thread closes. */
+    opacity: 0;
     pointer-events: none;
 }
 .slate-node:hover .slate-node__pin-add,
 .slate-node.is-selected .slate-node__pin-add,
-.slate-node__pin-add:focus-visible {
-    visibility: visible;
+.slate-node__pin-add:focus {
+    opacity: 1;
     pointer-events: auto;
 }
 .slate-node__pin-add:hover {

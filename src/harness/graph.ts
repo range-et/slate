@@ -1570,6 +1570,14 @@ export function revealOffset(start: number, end: number, min: number, max: numbe
 }
 
 /**
+ * Total `revealOffset` that reveals each span in turn, so a later span wins: reveal a whole editor, then
+ * its input row, and the row stays visible even when the editor is taller than the window.
+ */
+export function revealSpans(spans: readonly (readonly [number, number])[], min: number, max: number): number {
+    return spans.reduce((moved, [start, end]) => moved + revealOffset(start - moved, end - moved, min, max), 0);
+}
+
+/**
  * Fit the canvas viewport to all nodes, extending flow-space bounds to cover
  * any visible floating `.slate-node__overlay` popovers so short panes never clip threads.
  * Honors `prefers-reduced-motion: reduce` by zeroing JS pan/zoom transition duration.
