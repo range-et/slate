@@ -6,6 +6,18 @@ Chronological engineering log of Slate milestones, architecture shifts, field-ru
 
 ---
 
+## 2026-12-26 — Release v0.3.0 (Version Manifest, Extension & MCP Alignment)
+
+- **Release / Tag:** `v0.3.0` (bundling PRs [#103](https://github.com/range-et/slate/pull/103), [#105](https://github.com/range-et/slate/pull/105), [#106](https://github.com/range-et/slate/pull/106), [#107](https://github.com/range-et/slate/pull/107), [#108](https://github.com/range-et/slate/pull/108), [#111](https://github.com/range-et/slate/pull/111), [#113](https://github.com/range-et/slate/pull/113))
+- **What shipped in this release bump:**
+  - Bumped `slate-version.json` (published to GitHub Pages `dist/version.json` so downstream projects running `slate_check_updates` / `slate check-updates` detect `v0.3.0`), `SLATE_TOOL_VERSION`, `slate/slate.json`, and `vscode-extension/package.json` (+ `vscode-extension/package-lock.json`) to **`0.3.0`** (`schemaVersion: 3` unchanged).
+  - Wired MCP `initialize` `serverInfo.version` to `SLATE_TOOL_VERSION` (replacing the stale `'0.1.0'` literal) and expanded `test/version_updates.test.ts` to enforce alignment across `slate-version.json`, `SLATE_TOOL_VERSION`, `slate/slate.json`, `vscode-extension/package.json`, `vscode-extension/package-lock.json`, and MCP `initialize`.
+  - Highlights rolled up since `v0.2.0`: SemVer 2.0.0 manifest validation (#103), `F-011..F-015` CLI/MCP/compile fixes & `examples/telemetry_pipeline/` showcase (#105), forced 1:1 paired atom files + `codeHash` handshake + `NamedTuple` flows + `compile --check` + `ruff` formatter + `export-tests --with-conftest` + swarm concurrency locks (#106), Linux layout watcher (#107), interactive on-node annotation overlays + `_pendingAnnotations` pickup + authenticated `/activity` agent halo + ~59% MCP schema token reduction (#108), landing/README screenshots (#111), and E2E Fit View settle hardening (#113).
+- **Verification:**
+  - `npm run verify:launch` green on `chore/release-v0.3.0` (including the expanded version-alignment assertions in `test/version_updates.test.ts` and `test/mcp_server.test.ts`).
+
+---
+
 ## 2026-12-24 — Interactive On-Node Annotation Overlays, Live Agent Activity Halo & MCP Token Efficiency Pass
 
 - **PR:** [#108](https://github.com/range-et/slate/pull/108)

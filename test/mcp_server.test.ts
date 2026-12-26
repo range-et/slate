@@ -5,7 +5,7 @@ import { PassThrough } from 'stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-    SlateMcpServer, validateStubBody, MCP_TOOLS, runSlateMcpCli
+    SLATE_TOOL_VERSION, SlateMcpServer, validateStubBody, MCP_TOOLS, runSlateMcpCli
 } from '../vscode-extension/src/mcp/slate_mcp_server';
 import { readNodeFromDisk, writePairedNodeToDisk } from '../vscode-extension/src/node_storage';
 import { credentialPairingKey } from '../vscode-extension/src/llama_transport';
@@ -89,7 +89,7 @@ describe('Frontier Architect MCP Server (S-510)', () => {
                 result: {
                     protocolVersion: '2024-11-05',
                     capabilities: { tools: {} },
-                    serverInfo: { name: 'slate-frontier-architect', version: '0.1.0' },
+                    serverInfo: { name: 'slate-frontier-architect', version: SLATE_TOOL_VERSION },
                 },
             });
         });

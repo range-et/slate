@@ -90,7 +90,7 @@ import {
     SLATE_MCP_INSTRUCTIONS,
 } from './slate_instructions';
 
-export const SLATE_TOOL_VERSION = '0.2.0';
+export const SLATE_TOOL_VERSION = '0.3.0';
 export const SLATE_MASTER_VERSION_URL = 'https://range-et.github.io/slate/version.json';
 
 export {
@@ -4902,7 +4902,7 @@ export class SlateMcpServer {
                     },
                     serverInfo: {
                         name: 'slate-frontier-architect',
-                        version: '0.1.0',
+                        version: SLATE_TOOL_VERSION,
                     },
                     instructions: SLATE_MCP_INSTRUCTIONS,
                 },

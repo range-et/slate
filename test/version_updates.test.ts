@@ -78,12 +78,42 @@ describe('Slate Master Version Manifest & slate_check_updates', () => {
         }))).toThrow(/slateToolVersion/i);
     });
 
-    it('keeps repo slate-version.json aligned with SLATE_TOOL_VERSION and mentions slate_check_updates in instructions', async () => {
-        const raw = await fs.readFile(path.resolve(__dirname, '..', 'slate-version.json'), 'utf8');
-        const manifest = JSON.parse(raw);
+    it('keeps repo version manifests, extension metadata, and MCP serverInfo aligned with SLATE_TOOL_VERSION', async () => {
+        const repoRoot = path.resolve(__dirname, '..');
+        const [manifestRaw, selfhostRaw, extPkgRaw, extLockRaw] = await Promise.all([
+            fs.readFile(path.join(repoRoot, 'slate-version.json'), 'utf8'),
+            fs.readFile(path.join(repoRoot, 'slate', 'slate.json'), 'utf8'),
+            fs.readFile(path.join(repoRoot, 'vscode-extension', 'package.json'), 'utf8'),
+            fs.readFile(path.join(repoRoot, 'vscode-extension', 'package-lock.json'), 'utf8'),
+        ]);
+        const manifest = JSON.parse(manifestRaw);
+        const selfhost = JSON.parse(selfhostRaw);
+        const extPkg = JSON.parse(extPkgRaw);
+        const extLock = JSON.parse(extLockRaw);
+
         expect(manifest.slateToolVersion).toBe(SLATE_TOOL_VERSION);
         expect(manifest.schemaVersion).toBe(3);
+        expect(selfhost.slateToolVersion).toBe(SLATE_TOOL_VERSION);
+        expect(extPkg.version).toBe(SLATE_TOOL_VERSION);
+        expect(extLock.version).toBe(SLATE_TOOL_VERSION);
+        expect(extLock.packages?.['']?.version).toBe(SLATE_TOOL_VERSION);
         expect(SLATE_MCP_INSTRUCTIONS).toContain('slate_check_updates');
+
+        const wsCurrent = await makeProject(SLATE_TOOL_VERSION);
+        const srv = new SlateMcpServer(wsCurrent, undefined, { isTrusted: false });
+        try {
+            const init = await srv.handleRequest({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'initialize',
+                params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'ver-check', version: '1.0' } },
+            });
+            expect(init).toMatchObject({
+                result: { serverInfo: { name: 'slate-frontier-architect', version: SLATE_TOOL_VERSION } },
+            });
+        } finally {
+            srv.close();
+        }
     });
 
     it('reports up_to_date, update_available, project_mismatch, offline, untrusted skip, and enforces 64KB byte cap', async () => {
