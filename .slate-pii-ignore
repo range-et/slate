@@ -1,0 +1,3 @@
+# Relative paths ignored by `npm run verify:pii` / GitHub CI PII & Secret Scan.
+# Synthetic test-case fixtures for the self-hosted PII detector atoms themselves:
+slate/nodes/pii/

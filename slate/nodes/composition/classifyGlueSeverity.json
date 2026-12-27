@@ -51,15 +51,6 @@
   "extension": ".ts",
   "modulePath": "composition_audit_core.ts",
   "exported": true,
-  "code": [
-    "export function classifyGlueSeverity(score: number, usesCount: number): 'none' | 'consider' | 'strong' {",
-    "    if (usesCount >= 3 && score >= 60) {",
-    "        return 'strong';",
-    "    }",
-    "    if (usesCount >= 2 && score >= 30) {",
-    "        return 'consider';",
-    "    }",
-    "    return 'none';",
-    "}"
-  ]
+  "codeFile": "classifyGlueSeverity.ts",
+  "codeHash": "sha256:87417c56098c66d6fca364eace3d57dff6fe37d2f62eeffe41cc6c3bce9ff815"
 }

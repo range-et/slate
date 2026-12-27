@@ -1,0 +1,96 @@
+{
+  "slate": 3,
+  "name": "scanLineForContactPii",
+  "language": "typescript",
+  "intent": "Scan one line for non-allowlisted personal email addresses and US phone numbers.",
+  "contract": "Use for (const m of line.matchAll(...)) (no while-assignment). If line includes 'slate-pii-ignore', return []. Emit PiiFinding (column=(m.index??0)+1) for: 'email' unless isAllowlistedEmail(m[0]); 'phone' ((NXX) NXX-XXXX or +1-NXX-NXX-XXXX) unless digits.slice(-7).startsWith('55501').",
+  "context": [
+    "pii/PiiFinding",
+    "pii/isAllowlistedEmail"
+  ],
+  "cases": [
+    {
+      "name": "clean",
+      "inputs": {
+        "line": "const ok = true;",
+        "lineNumber": 1
+      },
+      "expected": []
+    },
+    {
+      "name": "ignored",
+      "inputs": {
+        "line": "alice@acme.org // slate-pii-ignore",
+        "lineNumber": 2
+      },
+      "expected": []
+    },
+    {
+      "name": "email_hit",
+      "inputs": {
+        "line": "mail: alice@acme.org",
+        "lineNumber": 3
+      },
+      "expected": [
+        {
+          "rule": "email",
+          "match": "alice@acme.org",
+          "line": 3,
+          "column": 7
+        }
+      ]
+    },
+    {
+      "name": "phone_real_01xx",
+      "inputs": {
+        "line": "call +1-415-890-0123",
+        "lineNumber": 4
+      },
+      "expected": [
+        {
+          "rule": "phone",
+          "match": "+1-415-890-0123",
+          "line": 4,
+          "column": 6
+        }
+      ]
+    },
+    {
+      "name": "phone_fictional",
+      "inputs": {
+        "line": "call +1-415-555-0199",
+        "lineNumber": 5
+      },
+      "expected": []
+    }
+  ],
+  "check": [
+    "test('scanLineForContactPii', () => {",
+    "    expect(scanLineForContactPii(\"const ok = true;\", 1)).toEqual([]);",
+    "    expect(scanLineForContactPii(\"alice@acme.org // slate-pii-ignore\", 2)).toEqual([]);",
+    "    expect(scanLineForContactPii(\"mail: alice@acme.org\", 3)).toEqual([",
+    "        { rule: \"email\", match: \"alice@acme.org\", line: 3, column: 7 }",
+    "    ]);",
+    "    expect(scanLineForContactPii(\"call +1-415-890-0123\", 4)).toEqual([",
+    "        { rule: \"phone\", match: \"+1-415-890-0123\", line: 4, column: 6 }",
+    "    ]);",
+    "    expect(scanLineForContactPii(\"call +1-415-555-0199\", 5)).toEqual([]);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "pii/scanLineForContactPii",
+    "state": "passed",
+    "timestamp": 1798330104674,
+    "sourceHash": "sha256:4f160d7fb12178f950a07300112040741801b2cd89b00a1f5b483d47b8b5706a",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "pii_core.ts",
+  "exported": true,
+  "codeFile": "scanLineForContactPii.ts",
+  "codeHash": "sha256:4f160d7fb12178f950a07300112040741801b2cd89b00a1f5b483d47b8b5706a"
+}

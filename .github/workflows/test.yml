@@ -62,15 +62,31 @@ jobs:
             playwright-report
           if-no-files-found: ignore
 
+  pii-check:
+    name: PII & Secret Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci --ignore-scripts
+      - run: npm ci --prefix vscode-extension --ignore-scripts
+      - run: npm --prefix vscode-extension run compile
+      - run: npm run verify:pii
+
   launch-gate:
     name: Launch gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [vitest, harness-ui]
+    needs: [vitest, harness-ui, pii-check]
     if: always()
     steps:
-      - name: Require both baseline and UX/QA suites
+      - name: Require baseline, UX/QA, and PII scan suites
         env:
           BASELINE_RESULT: ${{ needs.vitest.result }}
           QA_RESULT: ${{ needs.harness-ui.result }}
-        run: test "$BASELINE_RESULT" = success && test "$QA_RESULT" = success
+          PII_RESULT: ${{ needs.pii-check.result }}
+        run: test "$BASELINE_RESULT" = success && test "$QA_RESULT" = success && test "$PII_RESULT" = success

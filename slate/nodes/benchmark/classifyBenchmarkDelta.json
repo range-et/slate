@@ -83,26 +83,6 @@
   "extension": ".ts",
   "modulePath": "benchmark_compare_core.ts",
   "exported": true,
-  "code": [
-    "export function classifyBenchmarkDelta(",
-    "    candidateOk: boolean,",
-    "    baselineOk: boolean,",
-    "    candidateTokens: number,",
-    "    baselineTokens: number,",
-    "    candidateFlows: number,",
-    "    baselineFlows: number",
-    "): 'pass' | 'improved' | 'regressed' {",
-    "    // Regressed conditions",
-    "    if (!candidateOk) return 'regressed';",
-    "    if (candidateFlows < baselineFlows) return 'regressed';",
-    "    if (baselineTokens > 0 && candidateTokens > baselineTokens * 1.25) return 'regressed';",
-    "",
-    "    // Improved conditions",
-    "    if (candidateOk && (!baselineOk || candidateFlows > baselineFlows || (baselineTokens > 0 && candidateTokens <= baselineTokens * 0.9))) {",
-    "        return 'improved';",
-    "    }",
-    "",
-    "    return 'pass';",
-    "}"
-  ]
+  "codeFile": "classifyBenchmarkDelta.ts",
+  "codeHash": "sha256:1395ba00e9bf4b4ad8c4dfdab87338173b0fac0d12b89834a2d470ec3ce74535"
 }

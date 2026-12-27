@@ -1,0 +1,69 @@
+{
+  "slate": 3,
+  "name": "isAllowlistedEmail",
+  "language": "typescript",
+  "intent": "Check whether an email address uses an RFC 2606 example or synthetic/noreply domain safe to commit.",
+  "contract": "Trim and lowercase email. Extract domain after last '@'. Return true if email is in ['amp@ampcode.com','noreply@anthropic.com','noreply@github.com'], or domain equals or ends with '.example.com','.example.org','.example.net','.example','.invalid','.test','.localhost' (or equals 'example.com','example.org','example.net','localhost','users.noreply.github.com' or ends with '.users.noreply.github.com'). Else false.",
+  "cases": [
+    {
+      "name": "example_com",
+      "inputs": {
+        "email": "name@example.com"
+      },
+      "expected": true
+    },
+    {
+      "name": "sub_example",
+      "inputs": {
+        "email": "pass@api.example.com"
+      },
+      "expected": true
+    },
+    {
+      "name": "github_noreply",
+      "inputs": {
+        "email": "123+dev@users.noreply.github.com"
+      },
+      "expected": true
+    },
+    {
+      "name": "amp_coauthor",
+      "inputs": {
+        "email": "amp@ampcode.com"
+      },
+      "expected": true
+    },
+    {
+      "name": "personal_domain",
+      "inputs": {
+        "email": "alice@acme-corp.org"
+      },
+      "expected": false
+    }
+  ],
+  "check": [
+    "test('isAllowlistedEmail', () => {",
+    "    expect(isAllowlistedEmail(\"name@example.com\")).toBe(true);",
+    "    expect(isAllowlistedEmail(\"pass@api.example.com\")).toBe(true);",
+    "    expect(isAllowlistedEmail(\"123+dev@users.noreply.github.com\")).toBe(true);",
+    "    expect(isAllowlistedEmail(\"amp@ampcode.com\")).toBe(true);",
+    "    expect(isAllowlistedEmail(\"alice@acme-corp.org\")).toBe(false);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "pii/isAllowlistedEmail",
+    "state": "passed",
+    "timestamp": 1798329903751,
+    "sourceHash": "sha256:a80074462041f74e583372fd65f67460a0d46f638284fa9fa30bc050344d9924",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "pii_core.ts",
+  "exported": true,
+  "codeFile": "isAllowlistedEmail.ts",
+  "codeHash": "sha256:a80074462041f74e583372fd65f67460a0d46f638284fa9fa30bc050344d9924"
+}

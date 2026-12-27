@@ -1,0 +1,14 @@
+{
+  "slate": 3,
+  "name": "PiiFinding",
+  "language": "typescript",
+  "kind": "type",
+  "intent": "A single PII or secret finding on a line of text with 1-based line and column.",
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "pii_core.ts",
+  "exported": true,
+  "codeFile": "PiiFinding.ts",
+  "codeHash": "sha256:b642ef1c879f10e859d98db5e618a10b7946b5f92a232b8b23f28432e1b9de7a"
+}

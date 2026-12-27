@@ -10,7 +10,6 @@
   "extension": ".ts",
   "modulePath": "forge_policy_core.ts",
   "exported": true,
-  "code": [
-    "export interface CandidateScore { id: string; gatesPassed: boolean; mutationScore: number; complexity: number; loc: number; tokens: number; durationMs: number; }"
-  ]
+  "codeFile": "CandidateScore.ts",
+  "codeHash": "sha256:4cc54413133e54b85133ce0770e068a3eb7c882b711285dfa882fb8928e0fbcb"
 }

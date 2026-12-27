@@ -9,7 +9,6 @@
   "extension": ".ts",
   "modulePath": "usage_core.ts",
   "exported": true,
-  "code": [
-    "export interface StreamUsageCounts { promptTokens?: number; completionTokens?: number; cachedTokens?: number; cost?: number }"
-  ]
+  "codeFile": "StreamUsageCounts.ts",
+  "codeHash": "sha256:23b6355c77dbb045dc38cb5e4a8f90da89335d2529266e2fcd4077c19c0e095b"
 }

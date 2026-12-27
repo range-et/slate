@@ -110,12 +110,6 @@
   "extension": ".ts",
   "modulePath": "layout_core.ts",
   "exported": true,
-  "code": [
-    "export function boxesOverlap(a: LayoutBox, b: LayoutBox): boolean {",
-    "    return a.x < b.x + b.width &&",
-    "           b.x < a.x + a.width &&",
-    "           a.y < b.y + b.height &&",
-    "           b.y < a.y + a.height;",
-    "}"
-  ]
+  "codeFile": "boxesOverlap.ts",
+  "codeHash": "sha256:806665bbafd9cf1a29b9744c9642a47d90d1db35f42a5d74cb43e23ddc75552d"
 }

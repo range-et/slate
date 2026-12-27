@@ -59,15 +59,6 @@
   "extension": ".ts",
   "modulePath": "usage_core.ts",
   "exported": true,
-  "code": [
-    "export function formatUsd(cost: number): string {",
-    "    if (!Number.isFinite(cost) || cost <= 0) {",
-    "        return \"$0.00\";",
-    "    }",
-    "    if (cost < 0.01) {",
-    "        return \"<$0.01\";",
-    "    }",
-    "    return \"$\" + cost.toFixed(2);",
-    "}"
-  ]
+  "codeFile": "formatUsd.ts",
+  "codeHash": "sha256:a389df25841664e4c5a1a1199dd77c5b58ce5e9ae477ce516d1613fcb19d564b"
 }

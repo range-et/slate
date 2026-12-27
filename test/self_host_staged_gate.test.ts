@@ -6,12 +6,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { compileTypeScript } from '../vscode-extension/src/compile/ts';
 import { SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
+import { readNodeFromDisk } from '../vscode-extension/src/node_storage';
 import { portTsProject } from '../vscode-extension/src/port/ts_importer';
 import {
     emptyLayout,
     nodeIdForPath,
     parseConfig,
-    parseNode,
     serializeLayout,
     serializeNode,
     type SlateNode,
@@ -71,7 +71,7 @@ function typeCheckOverlaidRepoFile(
     return diags.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
 }
 
-async function loadAllRepoSlateNodes(): Promise<Map<string, SlateNode>> {
+async function loadAllRepoSlateNodes(defaultLanguage: string): Promise<Map<string, SlateNode>> {
     const nodesRoot = path.join(REPO_ROOT, 'slate', 'nodes');
     const nodes = new Map<string, SlateNode>();
     const walk = async (dir: string): Promise<void> => {
@@ -84,7 +84,7 @@ async function loadAllRepoSlateNodes(): Promise<Map<string, SlateNode>> {
                 const rel = path.relative(REPO_ROOT, full).replace(/\\/g, '/');
                 const id = nodeIdForPath(rel);
                 if (!id) continue;
-                nodes.set(id, parseNode(await fs.readFile(full, 'utf8')));
+                nodes.set(id, (await readNodeFromDisk(REPO_ROOT, id, defaultLanguage)).node);
             }
         }
     };
@@ -108,8 +108,8 @@ describe('S-901 staged self-hosting gate (#16)', () => {
     });
 
     it('Stage 1: real repo slate/ project compiles deterministically with exact zero-drift match against vscode-extension/src/generated/', async () => {
-        const nodes = await loadAllRepoSlateNodes();
         const repoConfig = parseConfig(await fs.readFile(path.join(REPO_ROOT, 'slate', 'slate.json'), 'utf8'));
+        const nodes = await loadAllRepoSlateNodes(repoConfig.language);
         const compiled = compileTypeScript(nodes, repoConfig, new Map());
         expect(compiled.diagnostics.filter(d => d.severity === 'error')).toEqual([]);
 
@@ -120,6 +120,7 @@ describe('S-901 staged self-hosting gate (#16)', () => {
         expect(emittedFiles).toEqual(diskEntries);
         expect(emittedFiles).toEqual(expect.arrayContaining([
             'layout_core.ts',
+            'pii_core.ts',
             'usage_core.ts',
             'forge_pool_core.ts',
             'forge_policy_core.ts',

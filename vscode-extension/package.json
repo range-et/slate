@@ -2,7 +2,7 @@
   "name": "slate-code",
   "displayName": "Slate Code",
   "description": "A visual node canvas for composing typed software units and deterministic flows with local or HTTP LLMs.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "indrajeet-haldar",
   "author": "Indrajeet Haldar",
   "license": "PolyForm-Noncommercial-1.0.0",

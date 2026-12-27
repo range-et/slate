@@ -1,0 +1,69 @@
+{
+  "slate": 3,
+  "name": "isAllowlistedLocalPath",
+  "language": "typescript",
+  "intent": "Check whether a local home directory path uses a generic placeholder username rather than a real account name.",
+  "contract": "Collapse runs of '/' and '\\\\' into a single '/' (replace(/[\\\\/]+/g, '/')). Match /(?:^|\\/)(?:users|home)\\/([^/\\s]+)/i to extract lowercased username segment. Return true if username is in ['dev','user','username','you','yourname','alice','bob','runner','vscode','codespace','circleci','travis','app','node','root','admin','test','example','<user>','<username>','...'], else false.",
+  "cases": [
+    {
+      "name": "win_dev",
+      "inputs": {
+        "pathText": "C:\\Users\\dev\\my repo"
+      },
+      "expected": true
+    },
+    {
+      "name": "win_escaped_dev",
+      "inputs": {
+        "pathText": "C:\\\\Users\\\\dev\\\\my repo"
+      },
+      "expected": true
+    },
+    {
+      "name": "linux_runner",
+      "inputs": {
+        "pathText": "/home/runner/work"
+      },
+      "expected": true
+    },
+    {
+      "name": "real_win_user",
+      "inputs": {
+        "pathText": "C:\\\\Users\\\\jdoe\\\\Desktop"
+      },
+      "expected": false
+    },
+    {
+      "name": "real_linux_user",
+      "inputs": {
+        "pathText": "/home/jsmith/proj"
+      },
+      "expected": false
+    }
+  ],
+  "check": [
+    "test('isAllowlistedLocalPath', () => {",
+    "    expect(isAllowlistedLocalPath(\"C:\\\\Users\\\\dev\\\\my repo\")).toBe(true);",
+    "    expect(isAllowlistedLocalPath(\"C:\\\\\\\\Users\\\\\\\\dev\\\\\\\\my repo\")).toBe(true);",
+    "    expect(isAllowlistedLocalPath(\"/home/runner/work\")).toBe(true);",
+    "    expect(isAllowlistedLocalPath(\"C:\\\\\\\\Users\\\\\\\\jdoe\\\\\\\\Desktop\")).toBe(false);",
+    "    expect(isAllowlistedLocalPath(\"/home/jsmith/proj\")).toBe(false);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "pii/isAllowlistedLocalPath",
+    "state": "passed",
+    "timestamp": 1798330288046,
+    "sourceHash": "sha256:45b15d8f95aeb6f9a8ae39d0a707f81aeeeb84b7541bfd7169cccc66ad4e98a2",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "pii_core.ts",
+  "exported": true,
+  "codeFile": "isAllowlistedLocalPath.ts",
+  "codeHash": "sha256:45b15d8f95aeb6f9a8ae39d0a707f81aeeeb84b7541bfd7169cccc66ad4e98a2"
+}

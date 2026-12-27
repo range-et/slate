@@ -1,0 +1,87 @@
+{
+  "slate": 3,
+  "name": "scanLineForFinancialPii",
+  "language": "typescript",
+  "intent": "Scan one line for standalone US SSNs and Luhn-validated payment card numbers.",
+  "contract": "Use for (const m of line.matchAll(...)) (no while-assignment). If line includes 'slate-pii-ignore', return []. Emit PiiFinding (column=(m.index??0)+1) for: 'ssn' using /(?<![A-Za-z0-9-])(?!000|666|9\\d{2})\\d{3}-(?!00)\\d{2}-(?!0000)\\d{4}(?![A-Za-z0-9-])/g; 'credit_card' matching /(?<![\\d-])(?:\\d[- ]?){12,18}\\d(?![\\d-])/g starting 4/51-55/22-27/34/37/6011/65 and passing passesLuhnCheck.",
+  "context": [
+    "pii/PiiFinding",
+    "pii/passesLuhnCheck"
+  ],
+  "cases": [
+    {
+      "name": "clean_hyphenated",
+      "inputs": {
+        "line": "ref-123-45-6789 and 123-45-6789-01",
+        "lineNumber": 1
+      },
+      "expected": []
+    },
+    {
+      "name": "ssn_hit",
+      "inputs": {
+        "line": "id=123-45-6789",
+        "lineNumber": 2
+      },
+      "expected": [
+        {
+          "rule": "ssn",
+          "match": "123-45-6789",
+          "line": 2,
+          "column": 4
+        }
+      ]
+    },
+    {
+      "name": "card_hit",
+      "inputs": {
+        "line": "cc 4111-1111-1111-1111",
+        "lineNumber": 3
+      },
+      "expected": [
+        {
+          "rule": "credit_card",
+          "match": "4111-1111-1111-1111",
+          "line": 3,
+          "column": 4
+        }
+      ]
+    },
+    {
+      "name": "card_bad_luhn",
+      "inputs": {
+        "line": "cc 4111-1111-1111-1112",
+        "lineNumber": 4
+      },
+      "expected": []
+    }
+  ],
+  "check": [
+    "test('scanLineForFinancialPii', () => {",
+    "    expect(scanLineForFinancialPii(\"ref-123-45-6789 and 123-45-6789-01\", 1)).toEqual([]);",
+    "    expect(scanLineForFinancialPii(\"id=123-45-6789\", 2)).toEqual([",
+    "        { rule: \"ssn\", match: \"123-45-6789\", line: 2, column: 4 }",
+    "    ]);",
+    "    expect(scanLineForFinancialPii(\"cc 4111-1111-1111-1111\", 3)).toEqual([",
+    "        { rule: \"credit_card\", match: \"4111-1111-1111-1111\", line: 3, column: 4 }",
+    "    ]);",
+    "    expect(scanLineForFinancialPii(\"cc 4111-1111-1111-1112\", 4)).toEqual([]);",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "pii/scanLineForFinancialPii",
+    "state": "passed",
+    "timestamp": 1798330150222,
+    "sourceHash": "sha256:ea2457b6a8ff2d4feaff9ecdcc1823f43c94bff4e546f1169a00508b0310a827",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "pii_core.ts",
+  "exported": true,
+  "codeFile": "scanLineForFinancialPii.ts",
+  "codeHash": "sha256:ea2457b6a8ff2d4feaff9ecdcc1823f43c94bff4e546f1169a00508b0310a827"
+}
