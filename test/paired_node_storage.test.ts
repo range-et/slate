@@ -499,7 +499,7 @@ describe('Paired Atom Storage, codeHash Handshake & All-Language Support', () =>
                 contract: 'none',
                 locked: false,
                 codeFile: 'sym_code.py',
-                codeHash: 'sha256:0000',
+                codeHash: computeCodeHash('def orphan() -> int:\n    return 1\n'),
             }, null, 2), 'utf8');
             await expect(readNodeFromDisk(wsDir, 'ok/sym_code', 'python')).rejects.toThrow(/symlinked node file/i);
             expect(() => readNodeFromDiskSync(wsDir, 'ok/sym_code', 'python')).toThrow(/symlinked node file/i);
