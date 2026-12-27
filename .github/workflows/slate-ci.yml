@@ -10,12 +10,8 @@
 #       with:
 #         project_dir: '.'
 #         require_tests: 'true'
-#         run_pii_check:
-        description: 'Whether to run Slate PII & Secret Scan across the target repository (default: true)'
-        required: false
-        type: boolean
-        default: true
-      run_pytest: true
+#         run_pii_check: true
+#         run_pytest: true
 
 name: Slate 4-Pillar CI
 
@@ -104,6 +100,11 @@ on:
         required: false
         type: string
         default: ''
+      run_pii_check:
+        description: 'Whether to run Slate PII & Secret Scan across the target repository (default: true)'
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   slate-4-pillar:
@@ -173,7 +174,7 @@ jobs:
           node .slate-ci-tool/vscode-extension/out/cli/slate_verify_ci.js "${ARGS[@]}"
 
       - name: Run PII & Secret Scan
-        if: inputs.run_pii_check != false
+        if: ${{ inputs.run_pii_check == true || inputs.run_pii_check == '' || inputs.run_pii_check == null }}
         env:
           PROJECT_DIR: ${{ inputs.project_dir || '.' }}
         run: node .slate-ci-tool/vscode-extension/out/cli/slate_check_pii.js --workspace "$PROJECT_DIR"
@@ -187,4 +188,8 @@ jobs:
       - name: Run pytest (optional)
         if: inputs.run_pytest == true
         working-directory: ${{ inputs.project_dir || '.' }}
-        run: python -m pytest ${{ inputs.pytest_args || '-q' }}
+        env:
+          PYTEST_ARGS: ${{ inputs.pytest_args || '-q' }}
+        run: |
+          read -r -a PYTEST_ARGS_ARR <<< "$PYTEST_ARGS"
+          python -m pytest "${PYTEST_ARGS_ARR[@]}"

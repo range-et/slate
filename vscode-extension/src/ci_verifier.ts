@@ -309,26 +309,42 @@ export function readProjectLibrary(projectDir: string, config: SlateConfig): Lib
     const libraryFiles = new Set<string>();
     const libraryUnits = new Set<string>();
     const adapter = resolveAdapterOrDefault(config.language);
+    const realRoot = fs.existsSync(projectDir) ? fs.realpathSync(path.resolve(projectDir)) : path.resolve(projectDir);
 
     function visit(relativePath: string): void {
-        const fullPath = path.join(projectDir, relativePath);
+        const cleaned = relativePath.replace(/\\/g, '/').trim();
+        if (!cleaned || path.isAbsolute(cleaned) || /^[A-Za-z]:/.test(cleaned) || cleaned.split('/').includes('..')) {
+            return;
+        }
+        const fullPath = path.resolve(realRoot, cleaned);
+        const lexRel = path.relative(realRoot, fullPath);
+        if (lexRel.startsWith('..') || path.isAbsolute(lexRel)) return;
         if (!fs.existsSync(fullPath)) return;
-        const stat = fs.statSync(fullPath);
-        if (stat.isDirectory()) {
-            for (const entry of fs.readdirSync(fullPath, { withFileTypes: true })) {
-                if (entry.name.startsWith('.') || entry.name === '__pycache__' || entry.name === 'node_modules') continue;
-                const childRel = `${relativePath.replace(/\/+$/, '')}/${entry.name}`;
+        let lstat: fs.Stats;
+        try {
+            lstat = fs.lstatSync(fullPath);
+        } catch {
+            return;
+        }
+        if (lstat.isSymbolicLink()) return;
+        const realFull = fs.realpathSync(fullPath);
+        const realRel = path.relative(realRoot, realFull);
+        if (realRel.startsWith('..') || path.isAbsolute(realRel)) return;
+        if (lstat.isDirectory()) {
+            for (const entry of fs.readdirSync(realFull, { withFileTypes: true })) {
+                if (entry.isSymbolicLink() || entry.name.startsWith('.') || entry.name === '__pycache__' || entry.name === 'node_modules') continue;
+                const childRel = `${cleaned.replace(/\/+$/, '')}/${entry.name}`;
                 if (entry.isDirectory() || (entry.isFile() && adapter.isSupportedSourceFile(entry.name))) {
                     visit(childRel);
                 }
             }
             return;
         }
-        if (!adapter.isSupportedSourceFile(relativePath)) return;
-        const normalizedRel = path.normalize(relativePath).replace(/\\/g, '/');
+        if (!adapter.isSupportedSourceFile(cleaned)) return;
+        const normalizedRel = path.normalize(cleaned).replace(/\\/g, '/');
         libraryFiles.add(normalizedRel);
-        const text = fs.readFileSync(fullPath, 'utf8');
-        const parsed = adapter.parseModule(text, relativePath);
+        const text = fs.readFileSync(realFull, 'utf8');
+        const parsed = adapter.parseModule(text, cleaned);
         documents.push({
             path: normalizedRel,
             units: parsed.units,

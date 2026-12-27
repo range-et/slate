@@ -112,6 +112,9 @@ const COMMAND_SHORTHAND_SPECS = Object.freeze({
         flags: {
             '--scope': { key: 'scope', type: 'string' },
             '--signature': { key: 'signature', type: 'string' },
+            '--limit': { key: 'limit', type: 'posInt' },
+            '--compact': { key: 'compact', type: 'bool', value: true },
+            '--open-notes-only': { key: 'openNotesOnly', type: 'bool', value: true },
         },
     },
     'verify-flow': {

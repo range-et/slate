@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
     isAllowlistedEmail,
     isAllowlistedLocalPath,
+    isCardBrandPrefix,
     passesLuhnCheck,
     redactPiiMatch,
     scanLineForContactPii,
@@ -74,6 +75,7 @@ describe('Slate PII & Secret Scanner (pii_core + workspace CLI)', () => {
         expect(redactPiiMatch(privHeader, 'private_key')).toBe('[REDACTED_PRIVATE_KEY]');
         expect(redactPiiMatch('123456', 'ssn')).toBe('***');
         expect(redactPiiMatch(sampleEmail, 'email')).toBe('a***@ac***');
+        expect(redactPiiMatch(['a', 'b', 'acme.org'].join('@'), 'email')).toBe('a***@ac***');
         expect(redactPiiMatch(sampleSsn, 'ssn')).toBe('123***89');
         expect(redactPiiMatch(sampleEmail, 'email')).not.toContain('acme-corp');
     });
@@ -98,11 +100,21 @@ describe('Slate PII & Secret Scanner (pii_core + workspace CLI)', () => {
         const realPhone = ['+1', '415', '890', '0123'].join('-');
         const fictionalPhone = ['+1', '415', '555', '0199'].join('-');
         const ssn = ['123', '45', '6789'].join('-');
-        const card = ['4111', '1111', '1111', '1111'].join('-');
+        const visaCard = ['4111', '1111', '1111', '1111'].join('-');
+        const amex34 = ['3400', '000000', '00009'].join('');
+        const amex37 = ['3782', '822463', '10005'].join('');
+        const disc65 = ['6500', '0000', '0000', '0002'].join('');
+        const mc2720 = ['2720', '9999', '9999', '9996'].join('');
         const winPath = ['C:', 'Users', 'jdoe', 'repo'].join('\\');
         const unixPath = ['', 'Users', 'jdoe', 'repo'].join('/');
+        const fileUriPath = 'file://' + ['', 'home', 'jsmith', 'app'].join('/');
+        const lowerUnixPath = 'PATH=:' + ['', 'users', 'jdoe', 'bin'].join('/');
         const privKey = ['-----BEGIN', 'OPENSSH', 'PRIVATE KEY-----'].join(' ');
+        const pgpKey = ['-----BEGIN', 'PGP', 'PRIVATE KEY BLOCK-----'].join(' ');
         const ghpToken = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2';
+        const ghoToken = 'gho_' + 'a1B2c3D4e5F6g7H8i9J0k1L2';
+        const stripeToken = 'sk_live_' + 'a1B2c3D4e5F6g7H8i9J0k1L2';
+        const awsSts = 'ASIA' + 'IOSFODNN7EXAMPLE';
         const orToken = 'sk-or-v1-' + '9'.repeat(24);
         const jwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxMjM0NTY3ODkwIn0', 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'].join('.');
 
@@ -111,19 +123,31 @@ describe('Slate PII & Secret Scanner (pii_core + workspace CLI)', () => {
         expect(scanLineForContactPii(`example: name@example.com ${fictionalPhone}`, 3)).toEqual([]);
         expect(scanLineForContactPii(`contact: ${personalEmail} // slate-pii-ignore`, 4)).toEqual([]);
 
-        expect(scanLineForFinancialPii(`ssn=${ssn} cc=${card}`, 5).map(f => f.rule))
-            .toEqual(['ssn', 'credit_card']);
+        // Linear-time ReDoS regression guard (AUD-003): 50k chars must finish well under 250ms
+        const t0 = Date.now();
+        expect(scanLineForContactPii('a'.repeat(50_000) + ' ', 4)).toEqual([]);
+        expect(scanLineForContactPii('a@' + 'a.'.repeat(20_000) + '!', 4)).toEqual([]);
+        expect(Date.now() - t0).toBeLessThan(250);
+
+        // Card brand prefixes + financial PII across Visa, Amex (34/37), Discover (65), Mastercard (2720)
+        expect(isCardBrandPrefix(amex34)).toBe(true);
+        expect(isCardBrandPrefix(amex37)).toBe(true);
+        expect(isCardBrandPrefix(disc65)).toBe(true);
+        expect(isCardBrandPrefix(mc2720)).toBe(true);
+        expect(isCardBrandPrefix('9999999999999999')).toBe(false);
+        expect(scanLineForFinancialPii(`ssn=${ssn} v=${visaCard} a1=${amex34} a2=${amex37} d=${disc65} m=${mc2720}`, 5).map(f => f.rule))
+            .toEqual(['ssn', 'credit_card', 'credit_card', 'credit_card', 'credit_card', 'credit_card']);
         expect(scanLineForFinancialPii(`ref-${ssn} and ${ssn}-01`, 6)).toEqual([]);
 
-        expect(scanLineForLocalPaths(`win=${winPath} mac=${unixPath}`, 7).map(f => f.rule))
-            .toEqual(['local_user_path', 'local_user_path']);
-        expect(scanLineForLocalPaths('ok=C:\\Users\\dev\\repo /home/runner/work', 8)).toEqual([]);
+        expect(scanLineForLocalPaths(`win=${winPath} mac=${unixPath} uri=${fileUriPath} ${lowerUnixPath}`, 7).map(f => f.rule))
+            .toEqual(['local_user_path', 'local_user_path', 'local_user_path', 'local_user_path']);
+        expect(scanLineForLocalPaths('ok=C:\\Users\\dev\\repo /home/runner/work https://github.com/users/range-et/projects/6', 8)).toEqual([]);
 
-        expect(scanLineForSecrets(`${privKey}`, 9).map(f => f.rule)).toEqual(['private_key']);
-        expect(scanLineForSecrets(`t1=${ghpToken} t2=${orToken}`, 10).map(f => f.rule))
-            .toEqual(['secret_token', 'secret_token']);
+        expect(scanLineForSecrets(`${privKey} ${pgpKey}`, 9).map(f => f.rule)).toEqual(['private_key', 'private_key']);
+        expect(scanLineForSecrets(`t1=${ghpToken} t2=${orToken} t3=${ghoToken} t4=${stripeToken} t5=${awsSts}`, 10).map(f => f.rule))
+            .toEqual(['secret_token', 'secret_token', 'secret_token', 'secret_token', 'secret_token']);
         expect(scanLineForSecrets(`auth=${jwt}`, 11).map(f => f.rule)).toEqual(['jwt']);
-        expect(scanLineForSecrets('short placeholder ghp_short sk-or-v1-abc', 12)).toEqual([]);
+        expect(scanLineForSecrets('short placeholder ghp_short sk-or-v1-abc sk_live_short', 12)).toEqual([]);
 
         const combined = scanLineForAllPii(`${personalEmail} ${ssn} ${ghpToken}`, 13);
         expect(combined.map(f => f.rule)).toEqual(['email', 'ssn', 'secret_token']);
@@ -224,6 +248,29 @@ describe('Slate PII & Secret Scanner (pii_core + workspace CLI)', () => {
         expect(runSlateCheckPiiCli(['--help'], { stdout: () => {}, stderr: () => {} })).toBe(0);
         expect(runSlateCheckPiiCli(['--unknown-flag'], { stdout: () => {}, stderr: () => {} })).toBe(2);
         expect(runSlateCheckPiiCli(['--workspace'], { stdout: () => {}, stderr: () => {} })).toBe(2);
+        // Fail-closed CLI on missing target, non-directory target, empty flag value, or flag-swallowing (AUD-006)
+        expect(runSlateCheckPiiCli(['--workspace', path.join(dir, 'does-not-exist')], { stdout: () => {}, stderr: () => {} })).toBe(2);
+        expect(runSlateCheckPiiCli(['--workspace', path.join(dir, 'src', 'clean.ts')], { stdout: () => {}, stderr: () => {} })).toBe(2);
+        expect(runSlateCheckPiiCli(['--workspace', '--json'], { stdout: () => {}, stderr: () => {} })).toBe(2);
+        expect(runSlateCheckPiiCli(['--workspace='], { stdout: () => {}, stderr: () => {} })).toBe(2);
+        expect(runSlateCheckPiiCli(['--ignore', '--json'], { stdout: () => {}, stderr: () => {} })).toBe(2);
+    });
+
+    it('keeps GitHub workflow YAML headers, run_pii_check wiring, and env-safe pytest args valid (C-01 / AUD-005)', () => {
+        const slateCiPath = path.join(REPO_ROOT, '.github', 'workflows', 'slate-ci.yml');
+        const text = fs.readFileSync(slateCiPath, 'utf8');
+        const lines = text.split(/\r?\n/);
+        const nameIdx = lines.findIndex(l => l.startsWith('name:'));
+        expect(nameIdx).toBeGreaterThan(0);
+        // Every non-blank line before top-level `name:` must be a YAML comment
+        for (const pre of lines.slice(0, nameIdx)) {
+            expect(pre.trim() === '' || pre.trim().startsWith('#')).toBe(true);
+        }
+        // run_pii_check declared in both workflow_call and workflow_dispatch
+        expect(text.match(/^\s{6}run_pii_check:/gm)?.length).toBe(2);
+        // No direct ${{ inputs.pytest_args }} shell interpolation inside `run:`
+        expect(text).not.toMatch(/run:\s*.*pytest\s+\$\{\{\s*inputs\.pytest_args/);
+        expect(text).toContain('PYTEST_ARGS: ${{ inputs.pytest_args');
     });
 
     it('confirms the live Slate repository itself contains zero PII or secret findings', () => {

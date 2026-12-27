@@ -4,6 +4,7 @@
   "language": "typescript",
   "kind": "type",
   "intent": "Relative positions for each input box (same order) plus the overall width and height of the arrangement.",
+  "contract": "Type definition describing layoutGrid output positions and total bounding dimensions.",
   "context": [
     "layout/LayoutPoint"
   ],

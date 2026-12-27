@@ -3,7 +3,7 @@
   "name": "redactPiiMatch",
   "language": "typescript",
   "intent": "Mask a detected PII or secret string so CI logs never echo raw sensitive values.",
-  "contract": "Trim input. If rule==='private_key' return '[REDACTED_PRIVATE_KEY]'. If length<=6 return '***'. If rule==='email' and contains '@', split at last '@' and return local[0] + '***@' + domain.slice(0,2) + '***'. Otherwise return first 3 chars + '***' + last 2 chars.",
+  "contract": "Trim input. If rule==='private_key' return '[REDACTED_PRIVATE_KEY]'. If length<=6 return '***'. If rule==='email' and contains '@', split at lastIndexOf('@') into local and domain and return local[0] + '***@' + domain.slice(0,2) + '***'. Otherwise return first 3 chars + '***' + last 2 chars.",
   "cases": [
     {
       "name": "private_key",
@@ -22,9 +22,9 @@
       "expected": "***"
     },
     {
-      "name": "email_mask",
+      "name": "email_last_at",
       "inputs": {
-        "match": "alice@acme.org",
+        "match": "a@b@acme.org",
         "rule": "email"
       },
       "expected": "a***@ac***"
@@ -42,15 +42,15 @@
     "test('redactPiiMatch', () => {",
     "    expect(redactPiiMatch(\"-----BEGIN RSA PRIVATE KEY-----\", \"private_key\")).toBe(\"[REDACTED_PRIVATE_KEY]\");",
     "    expect(redactPiiMatch(\"123456\", \"ssn\")).toBe(\"***\");",
-    "    expect(redactPiiMatch(\"alice@acme.org\", \"email\")).toBe(\"a***@ac***\");",
+    "    expect(redactPiiMatch(\"a@b@acme.org\", \"email\")).toBe(\"a***@ac***\");",
     "    expect(redactPiiMatch(\"123-45-6789\", \"ssn\")).toBe(\"123***89\");",
     "});"
   ],
   "verification": {
     "nodeId": "pii/redactPiiMatch",
     "state": "passed",
-    "timestamp": 1798329911397,
-    "sourceHash": "sha256:625a8325c6899e9ea90fb15410345563a27fd6dde8364d0a7d55079b12074e57",
+    "timestamp": 1798339690217,
+    "sourceHash": "sha256:6b2abe4c4e1adefb937825f123c608926a2e0c735118377fdae5755d630ef02c",
     "pydanticValid": true,
     "testsPassed": 2,
     "testsTotal": 2
@@ -61,5 +61,5 @@
   "modulePath": "pii_core.ts",
   "exported": true,
   "codeFile": "redactPiiMatch.ts",
-  "codeHash": "sha256:625a8325c6899e9ea90fb15410345563a27fd6dde8364d0a7d55079b12074e57"
+  "codeHash": "sha256:6b2abe4c4e1adefb937825f123c608926a2e0c735118377fdae5755d630ef02c"
 }

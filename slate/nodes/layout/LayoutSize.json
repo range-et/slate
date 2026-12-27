@@ -4,6 +4,7 @@
   "language": "typescript",
   "kind": "type",
   "intent": "Width and height of a canvas box in flow pixels.",
+  "contract": "Type definition describing canvas node dimensions (width, height).",
   "describedBy": "human",
   "locked": false,
   "extension": ".ts",

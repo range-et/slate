@@ -4,6 +4,7 @@
   "language": "typescript",
   "kind": "type",
   "intent": "A placed canvas box: top-left position plus size.",
+  "contract": "Type definition describing a canvas box with x, y, width, and height.",
   "describedBy": "human",
   "locked": false,
   "extension": ".ts",

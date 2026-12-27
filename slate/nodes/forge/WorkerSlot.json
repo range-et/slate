@@ -4,6 +4,7 @@
   "language": "typescript",
   "kind": "type",
   "intent": "Snapshot of one forge worker's capacity, weight, active load, and cooldown deadline for deterministic least-busy scheduling.",
+  "contract": "Type definition describing a forge worker slot's scheduling fields.",
   "describedBy": "human",
   "locked": false,
   "extension": ".ts",

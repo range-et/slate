@@ -107,9 +107,12 @@ export const DEFAULT_DECISION_MODEL = 'deepseek/deepseek-v4.1-flash';
 const DEFAULT_JEV_ENDPOINT = 'https://openrouter.ai/api/alpha/decisions';
 const DEFAULT_JEV_MODEL = 'typesafe/jev-1.14';
 const DEFAULT_OPENAI_ENDPOINT = 'https://api.openai.com/v1';
+const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 const DEFAULT_OPENROUTER_ENDPOINT = 'https://openrouter.ai/api/v1';
 const DEFAULT_LLAMA_ENDPOINT = 'http://127.0.0.1:8080';
+const DEFAULT_LLAMA_MODEL = 'local';
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_REVIEWER_RESPONSE_BYTES = 262_144;
 const MAX_STATE_TEXT_CHARS = 1800;
 
 function truncate(text: string | undefined, maxChars: number): string {
@@ -242,6 +245,38 @@ function defaultEndpointFor(provider: SlateForgeReviewerProvider): string {
     return DEFAULT_LLAMA_ENDPOINT;
 }
 
+function defaultModelFor(provider: SlateForgeReviewerProvider): string {
+    if (provider === 'jev') return DEFAULT_JEV_MODEL;
+    if (provider === 'openrouter') return DEFAULT_DECISION_MODEL;
+    if (provider === 'openai') return DEFAULT_OPENAI_MODEL;
+    return DEFAULT_LLAMA_MODEL;
+}
+
+function inferReviewerProviderFromEndpoint(endpoint: string): SlateForgeReviewerProvider {
+    try {
+        const parsed = new URL(endpoint);
+        const host = parsed.hostname.toLowerCase();
+        if (host === 'openrouter.ai' || host.endsWith('.openrouter.ai')) {
+            return parsed.pathname.includes('/decisions') ? 'jev' : 'openrouter';
+        }
+        if (host === 'api.openai.com' || host.endsWith('.openai.com')) {
+            return 'openai';
+        }
+        if (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]') {
+            return 'llama.cpp';
+        }
+    } catch {
+        // Fall through to default reviewer provider
+    }
+    return DEFAULT_REVIEWER_PROVIDER;
+}
+
+function stripJsonCodeFence(text: string): string {
+    const trimmed = text.trim();
+    const match = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
+    return match ? match[1].trim() : trimmed;
+}
+
 function llmProviderFor(provider: SlateForgeReviewerProvider): SlateLlmProvider {
     if (provider === 'openrouter') return 'openrouter';
     if (provider === 'llama.cpp') return 'llama.cpp';
@@ -316,7 +351,32 @@ async function fetchJsonWithTimeout(
             redirect: 'error',
             signal: combined,
         });
-        const text = await response.text();
+        const contentLen = Number(response.headers.get('content-length') ?? '0');
+        if (Number.isFinite(contentLen) && contentLen > MAX_REVIEWER_RESPONSE_BYTES) {
+            throw new Error(`Decision reviewer response exceeds ${MAX_REVIEWER_RESPONSE_BYTES} byte cap.`);
+        }
+        const reader = response.body?.getReader();
+        let text = '';
+        if (reader) {
+            const decoder = new TextDecoder();
+            let totalBytes = 0;
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                totalBytes += value.byteLength;
+                if (totalBytes > MAX_REVIEWER_RESPONSE_BYTES) {
+                    await reader.cancel().catch(() => {});
+                    throw new Error(`Decision reviewer response exceeds ${MAX_REVIEWER_RESPONSE_BYTES} byte cap.`);
+                }
+                text += decoder.decode(value, { stream: true });
+            }
+            text += decoder.decode();
+        } else {
+            text = await response.text();
+            if (Buffer.byteLength(text, 'utf8') > MAX_REVIEWER_RESPONSE_BYTES) {
+                throw new Error(`Decision reviewer response exceeds ${MAX_REVIEWER_RESPONSE_BYTES} byte cap.`);
+            }
+        }
         return { status: response.status, text };
     } finally {
         clearTimeout(timer);
@@ -568,7 +628,7 @@ export class StructuredLlmDecisionProvider implements DecisionProvider {
                     ...(parsed.usage.cost !== undefined ? { cost: parsed.usage.cost } : {}),
                 };
             }
-            const content = parsed.choices[0].message.content.trim();
+            const content = stripJsonCodeFence(parsed.choices[0].message.content);
             if (!content) {
                 throw new Error('Decision reviewer LLM returned empty content.');
             }
@@ -602,17 +662,21 @@ export function resolveDecisionReviewer(input: ResolveDecisionProviderInput): Re
     if (!cfg || cfg.enabled !== true) return null;
     if (!input.isTrusted) return null;
 
-    const providerKind: SlateForgeReviewerProvider = cfg.provider ?? DEFAULT_REVIEWER_PROVIDER;
-    const endpoint = (cfg.endpoint?.trim() || defaultEndpointFor(providerKind));
+    const explicitEndpoint = cfg.endpoint?.trim();
+    const providerKind: SlateForgeReviewerProvider = cfg.provider
+        ?? (explicitEndpoint ? inferReviewerProviderFromEndpoint(explicitEndpoint) : DEFAULT_REVIEWER_PROVIDER);
+    const endpoint = explicitEndpoint || defaultEndpointFor(providerKind);
+    const defaultApiKeyEnv = providerKind === 'openai' ? 'OPENAI_API_KEY' : undefined;
     let resolved: ReturnType<typeof resolveLlmConfig>;
     let access: ReturnType<typeof evaluateProjectCredentialAccess>;
     try {
         validateLlmEndpointUrl(endpoint);
+        const effectiveApiKeyEnv = cfg.apiKeyEnv ?? defaultApiKeyEnv;
         const projectLlm = {
             provider: llmProviderFor(providerKind),
             endpoint,
-            model: cfg.model ?? (providerKind === 'jev' ? DEFAULT_JEV_MODEL : DEFAULT_DECISION_MODEL),
-            ...(cfg.apiKeyEnv ? { apiKeyEnv: cfg.apiKeyEnv } : {}),
+            model: cfg.model ?? defaultModelFor(providerKind),
+            ...(effectiveApiKeyEnv ? { apiKeyEnv: effectiveApiKeyEnv } : {}),
         };
         resolved = resolveLlmConfig(projectLlm, undefined, input.env ?? process.env);
         access = evaluateProjectCredentialAccess({

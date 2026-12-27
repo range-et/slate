@@ -4,7 +4,9 @@ import * as path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { withFileLock, writeFileAtomic } from '../vscode-extension/src/atomic_fs';
-import { verifyProjectCi } from '../vscode-extension/src/ci_verifier';
+import { readProjectLibrary, verifyProjectCi } from '../vscode-extension/src/ci_verifier';
+import { formatCompiledFiles } from '../vscode-extension/src/compile_formatter';
+import { createActivityExpiryController } from '../src/harness/graph';
 import { SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
 import {
     assertSafeCodeFileName,
@@ -345,6 +347,87 @@ describe('Paired Atom Storage, codeHash Handshake & All-Language Support', () =>
             expect((comp.diagnostics as Array<{ message: string }>).some(d => d.message.includes('requires a trusted workspace'))).toBe(true);
         } finally {
             untrustedServer.close();
+        }
+    });
+
+    it('adversarial audit regressions: dry-run no-migration, flow_demo library compile, fail-closed formatter, library traversal guard, strictNoOverrides MCP, activity ordering, and self-host schema pass', async () => {
+        // 1. formatCompiledFiles 3-arg default fails closed (AUD-010)
+        const fmtRes = formatCompiledFiles(new Map([['a.py', 'x=1\n']]), 'ruff', process.cwd());
+        expect(fmtRes.diagnostics.some(d => /trusted workspace/i.test(d.message))).toBe(true);
+
+        // 2. readProjectLibrary blocks ../ path traversal (AUD-014)
+        const travDir = makeTempDir('slate-lib-trav-');
+        const outsidePy = path.join(path.dirname(travDir), `outside_${Date.now()}.py`);
+        fs.writeFileSync(outsidePy, 'def secret_fn() -> int:\n    return 1\n', 'utf8');
+        try {
+            const libRes = readProjectLibrary(travDir, {
+                slate: 3,
+                name: 'trav',
+                language: 'python',
+                library: [`../${path.basename(outsidePy)}`],
+            });
+            expect(libRes.documents).toEqual([]);
+            expect(libRes.libraryUnits.size).toBe(0);
+        } finally {
+            fs.rmSync(outsidePy, { force: true });
+        }
+
+        // 3. Trusted MCP dry-run calls do NOT mutate legacy inline node files on disk (H-02)
+        const dryDir = makeTempDir('slate-dryrun-nomig-');
+        fs.mkdirSync(path.join(dryDir, 'slate', 'nodes'), { recursive: true });
+        fs.writeFileSync(
+            path.join(dryDir, 'slate', 'slate.json'),
+            serializeConfig({ slate: 3, name: 'dry', language: 'python' }),
+            'utf8',
+        );
+        fs.writeFileSync(path.join(dryDir, 'slate', 'nodes', 'add.json'), serializeNode(sampleNode()), 'utf8');
+        const drySrv = new SlateMcpServer(dryDir, undefined, { isTrusted: true });
+        try {
+            const syncDry = await drySrv.callTool('slate_sync_hashes', { dryRun: true });
+            expect(syncDry.isError).toBe(false);
+            expect(fs.existsSync(path.join(dryDir, 'slate', 'nodes', 'add.py'))).toBe(false);
+
+            const layoutDry = await drySrv.callTool('slate_auto_layout', { dryRun: true });
+            expect(layoutDry.isError).toBe(false);
+            expect(fs.existsSync(path.join(dryDir, 'slate', 'nodes', 'add.py'))).toBe(false);
+
+            // strictNoOverrides accepted and forwarded on slate_verify_ci (M-02)
+            const ciRes = await drySrv.callTool('slate_verify_ci', { strictNoOverrides: true });
+            expect(ciRes.isError).toBe(false);
+        } finally {
+            drySrv.close();
+        }
+
+        // 4. slate_compile --check loads slate.json library on examples/flow_demo (H-01)
+        const flowDemoRoot = path.resolve(__dirname, '..', 'examples', 'flow_demo');
+        const flowDemoSrv = new SlateMcpServer(flowDemoRoot, undefined, { isTrusted: false });
+        try {
+            const checkRes = await flowDemoSrv.callTool('slate_compile', { check: true });
+            expect(checkRes.isError).toBe(false);
+            const parsed = JSON.parse(checkRes.content[0].text) as { ok: boolean; upToDate: boolean };
+            expect(parsed.ok).toBe(true);
+            expect(parsed.upToDate).toBe(true);
+        } finally {
+            flowDemoSrv.close();
+        }
+
+        // 5. Self-hosted repo slate/ passes all 4 CI pillars (C-02)
+        const repoRoot = path.resolve(__dirname, '..');
+        const repoCi = verifyProjectCi(repoRoot, { isTrusted: false });
+        expect(repoCi.pillars.schema.valid, repoCi.pillars.schema.errors.join('\n')).toBe(true);
+        expect(repoCi.valid, repoCi.errors.join('\n')).toBe(true);
+
+        // 6. createActivityExpiryController ignores stale out-of-order timestamps (AUD-013)
+        let expired = 0;
+        const ctrl = createActivityExpiryController(() => { expired += 1; });
+        try {
+            const newer = ctrl.apply({ phase: 'idle', timestamp: 2000 });
+            expect(newer).toBeNull();
+            const stale = ctrl.apply({ phase: 'forging', nodeIds: ['a'], timestamp: 1000, ttlMs: 5000 });
+            expect(stale).toBeNull();
+            expect(expired).toBe(0);
+        } finally {
+            ctrl.dispose();
         }
     });
 });

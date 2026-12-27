@@ -46,7 +46,8 @@ export function runSlateCheckPiiCli(
             continue;
         }
         if (arg === '--workspace') {
-            if (!argv[i + 1]) {
+            const val = argv[i + 1];
+            if (!val || val.startsWith('-')) {
                 io.stderr('Missing value for --workspace');
                 return 2;
             }
@@ -54,11 +55,17 @@ export function runSlateCheckPiiCli(
             continue;
         }
         if (arg.startsWith('--workspace=')) {
-            workspaceDir = path.resolve(arg.slice('--workspace='.length));
+            const val = arg.slice('--workspace='.length);
+            if (!val) {
+                io.stderr('Missing value for --workspace');
+                return 2;
+            }
+            workspaceDir = path.resolve(val);
             continue;
         }
         if (arg === '--ignore') {
-            if (!argv[i + 1]) {
+            const val = argv[i + 1];
+            if (!val || val.startsWith('-')) {
                 io.stderr('Missing value for --ignore');
                 return 2;
             }
@@ -66,7 +73,12 @@ export function runSlateCheckPiiCli(
             continue;
         }
         if (arg.startsWith('--ignore=')) {
-            extraIgnoreRules.push(arg.slice('--ignore='.length));
+            const val = arg.slice('--ignore='.length);
+            if (!val) {
+                io.stderr('Missing value for --ignore');
+                return 2;
+            }
+            extraIgnoreRules.push(val);
             continue;
         }
         if (arg.startsWith('-')) {
@@ -80,7 +92,13 @@ export function runSlateCheckPiiCli(
         useGitLsFiles,
         extraIgnoreRules,
     };
-    const report = scanWorkspaceForPii(workspaceDir, options);
+    let report: ReturnType<typeof scanWorkspaceForPii>;
+    try {
+        report = scanWorkspaceForPii(workspaceDir, options);
+    } catch (err) {
+        io.stderr(err instanceof Error ? err.message : String(err));
+        return 2;
+    }
 
     if (jsonMode) {
         io.stdout(JSON.stringify(report, null, 2));

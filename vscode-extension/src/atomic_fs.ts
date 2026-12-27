@@ -83,7 +83,14 @@ export async function withFileLock<T>(
     while (!handle) {
         try {
             handle = await fsp.open(lockFilePath, 'wx');
-            await handle.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8');
+            try {
+                await handle.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8');
+            } catch (writeErr) {
+                await handle.close().catch(() => {});
+                handle = null;
+                await fsp.unlink(lockFilePath).catch(() => {});
+                throw writeErr;
+            }
         } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code;
             if (code !== 'EEXIST' && !RETRYABLE_RENAME_CODES.has(code ?? '')) throw err;

@@ -46,6 +46,30 @@ export function isAllowlistedLocalPath(pathText: string): boolean {
     return allowlisted.includes(username);
 }
 
+// slate: nodes/pii/isCardBrandPrefix
+// intent: Check whether a cleaned digit-only payment card string starts with a valid Visa, Mastercard, Amex, or Discover prefix.
+// contract: Return true iff digits.length is 13..19 and starts with '4' (Visa), '51'..'55' or '22'..'27' (Mastercard), '34' or '37' (Amex), or '6011' or '65' (Discover). Use numeric first2 = Number(digits.slice(0,2)).
+export function isCardBrandPrefix(digits: string): boolean {
+    if (digits.length < 13 || digits.length > 19) return false;
+    
+    const first2 = Number(digits.slice(0, 2));
+    const first4 = Number(digits.slice(0, 4));
+    
+    // Visa: starts with 4
+    if (digits[0] === '4') return true;
+    
+    // Amex: starts with 34 or 37
+    if (first2 === 34 || first2 === 37) return true;
+    
+    // Mastercard: starts with 22-27 or 51-55
+    if ((first2 >= 51 && first2 <= 55) || (first2 >= 22 && first2 <= 27)) return true;
+    
+    // Discover: starts with 6011 or 65
+    if (first4 === 6011 || first2 === 65) return true;
+    
+    return false;
+}
+
 // slate: nodes/pii/passesLuhnCheck
 // intent: Validate a payment card candidate string using the Luhn checksum algorithm.
 // contract: Strip spaces and hyphens. Reject if any non-digit remains, length is outside 13..19, or all digits are identical. Compute Luhn checksum right-to-left (double every second digit from right, subtract 9 if >9) and return sum % 10 === 0.
@@ -75,11 +99,12 @@ export function passesLuhnCheck(digits: string): boolean {
 
 // slate: nodes/pii/PiiFinding
 // intent: A single PII or secret finding on a line of text with 1-based line and column.
+// contract: Type definition describing a line-level PII/secret finding (rule, match, line, column).
 export interface PiiFinding { rule: string; match: string; line: number; column: number }
 
 // slate: nodes/pii/redactPiiMatch
 // intent: Mask a detected PII or secret string so CI logs never echo raw sensitive values.
-// contract: Trim input. If rule==='private_key' return '[REDACTED_PRIVATE_KEY]'. If length<=6 return '***'. If rule==='email' and contains '@', split at last '@' and return local[0] + '***@' + domain.slice(0,2) + '***'. Otherwise return first 3 chars + '***' + last 2 chars.
+// contract: Trim input. If rule==='private_key' return '[REDACTED_PRIVATE_KEY]'. If length<=6 return '***'. If rule==='email' and contains '@', split at lastIndexOf('@') into local and domain and return local[0] + '***@' + domain.slice(0,2) + '***'. Otherwise return first 3 chars + '***' + last 2 chars.
 export function redactPiiMatch(match: string, rule: string): string {
     const trimmed = match.trim();
     
@@ -92,9 +117,9 @@ export function redactPiiMatch(match: string, rule: string): string {
     }
     
     if (rule === 'email' && trimmed.includes('@')) {
-        const parts = trimmed.split('@');
-        const local = parts[0];
-        const domain = parts.slice(1).join('@');
+        const atIndex = trimmed.lastIndexOf('@');
+        const local = trimmed.slice(0, atIndex);
+        const domain = trimmed.slice(atIndex + 1);
         return local[0] + '***@' + domain.slice(0, 2) + '***';
     }
     
@@ -102,32 +127,36 @@ export function redactPiiMatch(match: string, rule: string): string {
 }
 
 // slate: nodes/pii/scanLineForContactPii
-// intent: Scan one line for non-allowlisted personal email addresses and US phone numbers.
-// contract: Use for (const m of line.matchAll(...)) (no while-assignment). If line includes 'slate-pii-ignore', return []. Emit PiiFinding (column=(m.index??0)+1) for: 'email' unless isAllowlistedEmail(m[0]); 'phone' ((NXX) NXX-XXXX or +1-NXX-NXX-XXXX) unless digits.slice(-7).startsWith('55501').
+// intent: Scan one line in linear time for emails and US phones.
+// contract: All regexes inside function body, use matchAll. If line includes 'slate-pii-ignore', return []. Emit {rule,match,line:lineNumber,column:(m.index??0)+1}: 'email' via /(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}/g unless isAllowlistedEmail(m[0]); 'phone' via /\([2-9]\d{2}\)\s*[2-9]\d{2}-\d{4}|\+1-[2-9]\d{2}-[2-9]\d{2}-\d{4}/g unless m[0].replace(/\D/g,'').slice(-7).startsWith('55501').
 export function scanLineForContactPii(line: string, lineNumber: number): PiiFinding[] {
     if (line.includes('slate-pii-ignore')) return [];
 
     const findings: PiiFinding[] = [];
-    const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-    const phoneRegex = /\(\d{3}\)\s*\d{3}-\d{4}|\+1-\d{3}-\d{3}-\d{4}/g;
 
+    // Email matches
+    const emailRegex = /(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}/g;
     for (const m of line.matchAll(emailRegex)) {
-        if (!isAllowlistedEmail(m[0])) {
+        const email = m[0];
+        if (!isAllowlistedEmail(email)) {
             findings.push({
                 rule: 'email',
-                match: m[0],
+                match: email,
                 line: lineNumber,
                 column: (m.index ?? 0) + 1
             });
         }
     }
 
+    // Phone matches
+    const phoneRegex = /\([2-9]\d{2}\)\s*[2-9]\d{2}-\d{4}|\+1-[2-9]\d{2}-[2-9]\d{2}-\d{4}/g;
     for (const m of line.matchAll(phoneRegex)) {
-        const digits = m[0].replace(/\D/g, '');
+        const phone = m[0];
+        const digits = phone.replace(/\D/g, '');
         if (!digits.slice(-7).startsWith('55501')) {
             findings.push({
                 rule: 'phone',
-                match: m[0],
+                match: phone,
                 line: lineNumber,
                 column: (m.index ?? 0) + 1
             });
@@ -138,42 +167,27 @@ export function scanLineForContactPii(line: string, lineNumber: number): PiiFind
 }
 
 // slate: nodes/pii/scanLineForFinancialPii
-// intent: Scan one line for standalone US SSNs and Luhn-validated payment card numbers.
-// contract: Use for (const m of line.matchAll(...)) (no while-assignment). If line includes 'slate-pii-ignore', return []. Emit PiiFinding (column=(m.index??0)+1) for: 'ssn' using /(?<![A-Za-z0-9-])(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![A-Za-z0-9-])/g; 'credit_card' matching /(?<![\d-])(?:\d[- ]?){12,18}\d(?![\d-])/g starting 4/51-55/22-27/34/37/6011/65 and passing passesLuhnCheck.
+// intent: Scan one line for standalone US SSNs and Luhn-validated payment cards.
+// contract: Do not redeclare PiiFinding/passesLuhnCheck/isCardBrandPrefix; use matchAll inside this single function. If line includes 'slate-pii-ignore', return []. Emit {rule,match,line:lineNumber,column:(m.index??0)+1}: 'ssn' via /(?<![A-Za-z0-9-])(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![A-Za-z0-9-])/g; 'credit_card' via /(?<![\d-])(?:\d[- ]?){12,18}\d(?![\d-])/g where raw=m[0].replace(/[- ]/g,'') and isCardBrandPrefix(raw) && passesLuhnCheck(raw).
 export function scanLineForFinancialPii(line: string, lineNumber: number): PiiFinding[] {
     if (line.includes('slate-pii-ignore')) return [];
 
     const findings: PiiFinding[] = [];
-
-    // SSN pattern
     const ssnRegex = /(?<![A-Za-z0-9-])(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![A-Za-z0-9-])/g;
+    const cardRegex = /(?<![\d-])(?:\d[- ]?){12,18}\d(?![\d-])/g;
+
     for (const m of line.matchAll(ssnRegex)) {
-        if (m[0]) {
-            findings.push({
-                rule: 'ssn',
-                match: m[0],
-                line: lineNumber,
-                column: (m.index ?? 0) + 1
-            });
-        }
+        findings.push({
+            rule: 'ssn',
+            match: m[0],
+            line: lineNumber,
+            column: (m.index ?? 0) + 1
+        });
     }
 
-    // Credit card pattern
-    const cardRegex = /(?<![\d-])(?:\d[- ]?){12,18}\d(?![\d-])/g;
     for (const m of line.matchAll(cardRegex)) {
         const raw = m[0].replace(/[- ]/g, '');
-        if (raw.length < 13 || raw.length > 19) continue;
-
-        const firstDigits = raw.slice(0, 4);
-        const validStart =
-            raw[0] === '4' ||
-            (raw[0] === '5' && firstDigits[1] >= '1' && firstDigits[1] <= '5') ||
-            (raw[0] === '2' && firstDigits.slice(1, 3) >= '2' && firstDigits.slice(1, 3) <= '7') ||
-            raw === '34' || raw === '37' ||
-            firstDigits === '6011' ||
-            firstDigits === '65';
-
-        if (validStart && passesLuhnCheck(raw)) {
+        if (isCardBrandPrefix(raw) && passesLuhnCheck(raw)) {
             findings.push({
                 rule: 'credit_card',
                 match: m[0],
@@ -188,13 +202,13 @@ export function scanLineForFinancialPii(line: string, lineNumber: number): PiiFi
 
 // slate: nodes/pii/scanLineForLocalPaths
 // intent: Scan one line for machine-local Windows or Unix user home directory paths.
-// contract: Use for (const m of line.matchAll(...)) (no while-assignment). If line includes 'slate-pii-ignore', return []. Match Windows /[A-Za-z]:[\\/]+Users[\\/]+[^/\\\s"'<>|`]+/gi and Unix /(?:^|[\s"'=(`])(\/(?:Users|home)\/[A-Za-z0-9._-]+)(?=[/\s"')`]|$)/g. Emit PiiFinding ('local_user_path', 1-based column of path start) unless isAllowlistedLocalPath(p).
+// contract: Use for (const m of line.matchAll(...)). If line includes 'slate-pii-ignore', return []. Match Windows /[A-Za-z]:[\\/]+Users[\\/]+[^/\\\s"'<>|`]+/gi and Unix /(?:^|file:\/\/|[\s"'=(`:[,;])(\/(?:Users|home)\/[A-Za-z0-9._-]+)(?=[/\s"')`,;:\]}]|$)/gi. Emit 'local_user_path' (1-based column of path start) unless isAllowlistedLocalPath(p).
 export function scanLineForLocalPaths(line: string, lineNumber: number): PiiFinding[] {
     if (line.includes('slate-pii-ignore')) return [];
 
     const findings: PiiFinding[] = [];
     const winRegex = /[A-Za-z]:[\\/]+Users[\\/]+[^/\\\s"'<>|`]+/gi;
-    const unixRegex = /(?:^|[\s"'=(`])(\/(?:Users|home)\/[A-Za-z0-9._-]+)(?=[/\s"')`]|$)/g;
+    const unixRegex = /(?:^|file:\/\/|[\s"'=(`:[,;])(\/(?:Users|home)\/[A-Za-z0-9._-]+)(?=[/\s"')`,;:\]}]|$)/gi;
 
     for (const m of line.matchAll(winRegex)) {
         const path = m[0];
@@ -210,12 +224,13 @@ export function scanLineForLocalPaths(line: string, lineNumber: number): PiiFind
 
     for (const m of line.matchAll(unixRegex)) {
         const path = m[1];
-        if (!isAllowlistedLocalPath(path)) {
+        if (path && !isAllowlistedLocalPath(path)) {
+            const col = m.index! + (m[0].indexOf(path) ?? 0) + 1;
             findings.push({
                 rule: 'local_user_path',
                 match: path,
                 line: lineNumber,
-                column: m.index! + 1 + (m[0].indexOf(path))
+                column: col
             });
         }
     }
@@ -224,22 +239,20 @@ export function scanLineForLocalPaths(line: string, lineNumber: number): PiiFind
 }
 
 // slate: nodes/pii/scanLineForSecrets
-// intent: Scan one line for private key headers, high-confidence API tokens, and JWTs.
-// contract: Use for (const m of line.matchAll(...)) (no while-assignment). If line includes 'slate-pii-ignore', return []. Emit PiiFinding (column=(m.index??0)+1): 'private_key' (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g); 'secret_token' (/\b(?:sk-(?:or-v1-|proj-|ant-)[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g); 'jwt' (/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g).
+// intent: Scan one line for private keys, cloud/API secret tokens, and JWTs.
+// contract: Use for (const m of line.matchAll(...)). If line includes 'slate-pii-ignore', return []. Emit (column=(m.index??0)+1): 'private_key' (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g); 'secret_token' (/\b(?:sk-(?:or-v1-|proj-|ant-|svcacct-|admin-)[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g); 'jwt' (/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g).
 export function scanLineForSecrets(line: string, lineNumber: number): PiiFinding[] {
-    if (line.includes('slate-pii-ignore')) {
-        return [];
-    }
+    if (line.includes('slate-pii-ignore')) return [];
 
     const findings: PiiFinding[] = [];
-    const patterns: { rule: string; regex: RegExp }[] = [
-        { rule: 'private_key', regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g },
-        { rule: 'secret_token', regex: /\b(?:sk-(?:or-v1-|proj-|ant-)[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g },
-        { rule: 'jwt', regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g }
+    const patterns = [
+        { rule: 'private_key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g },
+        { rule: 'secret_token', re: /\b(?:sk-(?:or-v1-|proj-|ant-|svcacct-|admin-)[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g },
+        { rule: 'jwt', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g }
     ];
 
-    for (const { rule, regex } of patterns) {
-        for (const m of line.matchAll(regex)) {
+    for (const { rule, re } of patterns) {
+        for (const m of line.matchAll(re)) {
             if (m[0]) {
                 findings.push({
                     rule,

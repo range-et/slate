@@ -215,7 +215,7 @@ function listFilesViaGit(workspaceRoot: string): string[] | null {
         const relFromTop = path.relative(realTop, realWorkspace);
         if (relFromTop.startsWith('..') || path.isAbsolute(relFromTop)) return null;
 
-        const out = execFileSync('git', ['ls-files', '-z'], {
+        const out = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
             cwd: workspaceRoot,
             encoding: 'buffer',
             maxBuffer: 32 * 1024 * 1024,
@@ -273,6 +273,15 @@ export function scanWorkspaceForPii(
     options: PiiScanOptions = {},
 ): PiiScanReport {
     const absRoot = path.resolve(workspaceRoot);
+    let rootStat: fs.Stats;
+    try {
+        rootStat = fs.statSync(absRoot);
+    } catch {
+        throw new Error(`PII scan target does not exist: "${absRoot}".`);
+    }
+    if (!rootStat.isDirectory()) {
+        throw new Error(`PII scan target is not a directory: "${absRoot}".`);
+    }
     const ignoreRules = [
         ...loadPiiIgnoreRules(absRoot),
         ...(options.extraIgnoreRules ?? []).map(normalizeRelPath).filter(Boolean),

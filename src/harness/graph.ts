@@ -1286,6 +1286,8 @@ export interface ActivityExpiryController {
 /** Manages live agent activity auto-expiry timers with deterministic unmount cleanup. */
 export function createActivityExpiryController(onExpire: () => void): ActivityExpiryController {
     let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+    let lastTimestamp = -Infinity;
+    let lastApplied: AgentActivityEvent | null = null;
     const clear = () => {
         if (timer !== null) {
             globalThis.clearTimeout(timer);
@@ -1294,18 +1296,32 @@ export function createActivityExpiryController(onExpire: () => void): ActivityEx
     };
     return {
         apply(activity: AgentActivityEvent): AgentActivityEvent | null {
+            if (typeof activity.timestamp === 'number' && Number.isFinite(activity.timestamp)) {
+                if (activity.timestamp < lastTimestamp) {
+                    return lastApplied;
+                }
+                lastTimestamp = activity.timestamp;
+            }
             clear();
-            if (activity.phase === 'idle') return null;
+            if (activity.phase === 'idle') {
+                lastApplied = null;
+                return null;
+            }
             const ttl = activity.ttlMs ?? 5000;
             if (ttl > 0) {
                 timer = globalThis.setTimeout(() => {
                     timer = null;
+                    lastApplied = null;
                     onExpire();
                 }, ttl);
             }
+            lastApplied = activity;
             return activity;
         },
-        dispose: clear,
+        dispose: () => {
+            clear();
+            lastApplied = null;
+        },
     };
 }
 

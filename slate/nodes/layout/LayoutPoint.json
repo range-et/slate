@@ -4,6 +4,7 @@
   "language": "typescript",
   "kind": "type",
   "intent": "Top-left position of a canvas box in flow pixels.",
+  "contract": "Type definition describing a 2D canvas coordinate (x, y).",
   "describedBy": "human",
   "locked": false,
   "extension": ".ts",

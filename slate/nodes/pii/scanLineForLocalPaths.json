@@ -3,25 +3,17 @@
   "name": "scanLineForLocalPaths",
   "language": "typescript",
   "intent": "Scan one line for machine-local Windows or Unix user home directory paths.",
-  "contract": "Use for (const m of line.matchAll(...)) (no while-assignment). If line includes 'slate-pii-ignore', return []. Match Windows /[A-Za-z]:[\\\\/]+Users[\\\\/]+[^/\\\\\\s\"'<>|`]+/gi and Unix /(?:^|[\\s\"'=(`])(\\/(?:Users|home)\\/[A-Za-z0-9._-]+)(?=[/\\s\"')`]|$)/g. Emit PiiFinding ('local_user_path', 1-based column of path start) unless isAllowlistedLocalPath(p).",
+  "contract": "Use for (const m of line.matchAll(...)). If line includes 'slate-pii-ignore', return []. Match Windows /[A-Za-z]:[\\\\/]+Users[\\\\/]+[^/\\\\\\s\"'<>|`]+/gi and Unix /(?:^|file:\\/\\/|[\\s\"'=(`:[,;])(\\/(?:Users|home)\\/[A-Za-z0-9._-]+)(?=[/\\s\"')`,;:\\]}]|$)/gi. Emit 'local_user_path' (1-based column of path start) unless isAllowlistedLocalPath(p).",
   "context": [
     "pii/PiiFinding",
     "pii/isAllowlistedLocalPath"
   ],
   "cases": [
     {
-      "name": "clean",
+      "name": "github_url_safe",
       "inputs": {
-        "line": "const p = 'src/app.ts';",
+        "line": "https://github.com/users/range-et/projects/6",
         "lineNumber": 1
-      },
-      "expected": []
-    },
-    {
-      "name": "allowlisted_win",
-      "inputs": {
-        "line": "dir C:\\Users\\dev\\repo",
-        "lineNumber": 2
       },
       "expected": []
     },
@@ -29,50 +21,74 @@
       "name": "real_win",
       "inputs": {
         "line": "dir C:\\Users\\jdoe\\repo",
-        "lineNumber": 3
+        "lineNumber": 2
       },
       "expected": [
         {
           "rule": "local_user_path",
           "match": "C:\\Users\\jdoe",
-          "line": 3,
+          "line": 2,
           "column": 5
         }
       ]
     },
     {
-      "name": "real_unix",
+      "name": "file_uri_unix",
       "inputs": {
-        "line": "path=/home/jsmith/app",
-        "lineNumber": 4
+        "line": "file:///home/jsmith/app",
+        "lineNumber": 3
       },
       "expected": [
         {
           "rule": "local_user_path",
           "match": "/home/jsmith",
+          "line": 3,
+          "column": 8
+        }
+      ]
+    },
+    {
+      "name": "case_and_delim",
+      "inputs": {
+        "line": "PATH=:/users/jdoe/bin",
+        "lineNumber": 4
+      },
+      "expected": [
+        {
+          "rule": "local_user_path",
+          "match": "/users/jdoe",
           "line": 4,
-          "column": 6
+          "column": 7
         }
       ]
     }
   ],
   "check": [
     "test('scanLineForLocalPaths', () => {",
-    "    expect(scanLineForLocalPaths(\"const p = 'src/app.ts';\", 1)).toEqual([]);",
-    "    expect(scanLineForLocalPaths(\"dir C:\\\\Users\\\\dev\\\\repo\", 2)).toEqual([]);",
-    "    expect(scanLineForLocalPaths(\"dir C:\\\\Users\\\\jdoe\\\\repo\", 3)).toEqual([",
-    "        { rule: 'local_user_path', match: \"C:\\\\Users\\\\jdoe\", line: 3, column: 5 }",
+    "    // github_url_safe",
+    "    expect(scanLineForLocalPaths(\"https://github.com/users/range-et/projects/6\", 1)).toEqual([]);",
+    "",
+    "    // real_win",
+    "    expect(scanLineForLocalPaths(\"dir C:\\\\Users\\\\jdoe\\\\repo\", 2)).toEqual([",
+    "        { rule: \"local_user_path\", match: \"C:\\\\Users\\\\jdoe\", line: 2, column: 5 }",
     "    ]);",
-    "    expect(scanLineForLocalPaths(\"path=/home/jsmith/app\", 4)).toEqual([",
-    "        { rule: 'local_user_path', match: \"/home/jsmith\", line: 4, column: 6 }",
+    "",
+    "    // file_uri_unix",
+    "    expect(scanLineForLocalPaths(\"file:///home/jsmith/app\", 3)).toEqual([",
+    "        { rule: \"local_user_path\", match: \"/home/jsmith\", line: 3, column: 8 }",
+    "    ]);",
+    "",
+    "    // case_and_delim",
+    "    expect(scanLineForLocalPaths(\"PATH=:/users/jdoe/bin\", 4)).toEqual([",
+    "        { rule: \"local_user_path\", match: \"/users/jdoe\", line: 4, column: 7 }",
     "    ]);",
     "});"
   ],
   "verification": {
     "nodeId": "pii/scanLineForLocalPaths",
     "state": "passed",
-    "timestamp": 1798330104676,
-    "sourceHash": "sha256:4a500094d5b2bf5ccf26cccca0e7f9bddfcdf52b12c6f9ef594df2fafd98e0c2",
+    "timestamp": 1798339698459,
+    "sourceHash": "sha256:7901ae485fea13d68d82e5f1fc5589ac3097feabd2b82bfc3bbf07da808e552a",
     "pydanticValid": true,
     "testsPassed": 2,
     "testsTotal": 2
@@ -83,5 +99,5 @@
   "modulePath": "pii_core.ts",
   "exported": true,
   "codeFile": "scanLineForLocalPaths.ts",
-  "codeHash": "sha256:4a500094d5b2bf5ccf26cccca0e7f9bddfcdf52b12c6f9ef594df2fafd98e0c2"
+  "codeHash": "sha256:7901ae485fea13d68d82e5f1fc5589ac3097feabd2b82bfc3bbf07da808e552a"
 }

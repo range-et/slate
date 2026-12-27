@@ -185,29 +185,49 @@ describe('Decision reviewer validation & adapters (#83)', () => {
         expect(resolvedJev!.provider).toBeInstanceOf(JevDecisionProvider);
         expect(resolvedJev!.provider.provider).toBe('jev');
 
+        // Explicit provider: 'openai' defaults apiKeyEnv to OPENAI_API_KEY and model to gpt-4o-mini
+        const openaiPairing = credentialPairingKey('https://api.openai.com/v1', 'OPENAI_API_KEY');
+        const resolvedOpenAiDefault = resolveDecisionReviewer({
+            reviewer: { enabled: true, provider: 'openai' },
+            isTrusted: true,
+            env: { OPENAI_API_KEY: 'test-openai-not-real' },
+            approvedCredentialPairings: [openaiPairing],
+        });
+        expect(resolvedOpenAiDefault).not.toBeNull();
+        expect(resolvedOpenAiDefault!.provider).toBeInstanceOf(StructuredLlmDecisionProvider);
+        expect(resolvedOpenAiDefault!.provider.provider).toBe('openai');
+
         // Verify wire payloads through resolveDecisionReviewer (no explicit model):
-        // - omitted provider -> openrouter + DEFAULT_DECISION_MODEL + max_tokens:512 + reasoning:{enabled:false}
-        // - llama.cpp / openai -> DEFAULT_DECISION_MODEL + max_tokens:512, reasoning omitted
-        // - jev -> typesafe/jev-1.14
+        // - omitted provider + loopback endpoint -> infers llama.cpp (works even with OPENROUTER_API_KEY in env!), model:'local', reasoning omitted
+        // - explicit openrouter -> DEFAULT_DECISION_MODEL + max_tokens:512 + reasoning:{enabled:false}
+        // - explicit openai -> gpt-4o-mini + max_tokens:512, reasoning omitted, markdown ```json``` fence stripped
+        // - explicit jev -> typesafe/jev-1.14
         const seenPayloads: Array<Record<string, unknown>> = [];
+        let wrapWithCodeFence = false;
+        let sendOversized = false;
         const payloadServer = http.createServer((req, res) => {
             let body = '';
             req.on('data', chunk => { body += String(chunk); });
             req.on('end', () => {
                 seenPayloads.push(JSON.parse(body) as Record<string, unknown>);
                 res.writeHead(200, { 'content-type': 'application/json' });
+                if (sendOversized) {
+                    res.end(JSON.stringify({ padding: 'x'.repeat(300_000) }));
+                    return;
+                }
                 if (req.url?.includes('/api/alpha/decisions')) {
                     res.end(JSON.stringify({
                         answers: { best_candidate: { type: 'choice', choice: 'A', confidence: 0.9 } },
                     }));
                     return;
                 }
+                const rawJson = JSON.stringify({
+                    answers: [{ questionId: 'best_candidate', answer: 'A', probability: 0.9 }],
+                });
                 res.end(JSON.stringify({
                     choices: [{
                         message: {
-                            content: JSON.stringify({
-                                answers: [{ questionId: 'best_candidate', answer: 'A', probability: 0.9 }],
-                            }),
+                            content: wrapWithCodeFence ? `\`\`\`json\n${rawJson}\n\`\`\`` : rawJson,
                         },
                     }],
                 }));
@@ -219,13 +239,14 @@ describe('Decision reviewer validation & adapters (#83)', () => {
         const state = { nodeId: 'fn', signature: 'def fn() -> int', intent: 'Return 1', contract: 'Returns 1' };
         const questions = [{ id: 'best_candidate', prompt: 'Pick', choices: ['A', 'B'] }];
 
-        const resolvedOrLocal = resolveDecisionReviewer({
+        // Omitted provider + loopback endpoint infers llama.cpp without leaking host OPENROUTER_API_KEY
+        const resolvedInferredLocal = resolveDecisionReviewer({
             reviewer: { enabled: true, endpoint: `http://127.0.0.1:${port}` },
             isTrusted: true,
-            env: {},
+            env: { OPENROUTER_API_KEY: 'host-key-must-not-break-loopback' },
         });
-        const resolvedLlama = resolveDecisionReviewer({
-            reviewer: { enabled: true, provider: 'llama.cpp', endpoint: `http://127.0.0.1:${port}` },
+        const resolvedOrLocal = resolveDecisionReviewer({
+            reviewer: { enabled: true, provider: 'openrouter', endpoint: `http://127.0.0.1:${port}` },
             isTrusted: true,
             env: {},
         });
@@ -240,27 +261,35 @@ describe('Decision reviewer validation & adapters (#83)', () => {
             env: {},
         });
 
+        expect(resolvedInferredLocal).not.toBeNull();
+        expect(resolvedInferredLocal!.provider.provider).toBe('llama.cpp');
         expect(resolvedOrLocal).not.toBeNull();
-        expect(resolvedLlama).not.toBeNull();
         expect(resolvedOpenAi).not.toBeNull();
         expect(resolvedJevLocal).not.toBeNull();
 
+        await resolvedInferredLocal!.provider.decide(state, questions);
         await resolvedOrLocal!.provider.decide(state, questions);
-        await resolvedLlama!.provider.decide(state, questions);
+        wrapWithCodeFence = true;
         await resolvedOpenAi!.provider.decide(state, questions);
+        wrapWithCodeFence = false;
         await resolvedJevLocal!.provider.decide(state, questions);
 
         expect(seenPayloads).toHaveLength(4);
-        expect(seenPayloads[0]).toMatchObject({
+        expect(seenPayloads[0]).toMatchObject({ model: 'local', max_tokens: 512 });
+        expect('reasoning' in seenPayloads[0]).toBe(false);
+        expect(seenPayloads[1]).toMatchObject({
             model: DEFAULT_DECISION_MODEL,
             max_tokens: 512,
             reasoning: { enabled: false },
         });
-        expect(seenPayloads[1]).toMatchObject({ model: DEFAULT_DECISION_MODEL, max_tokens: 512 });
-        expect('reasoning' in seenPayloads[1]).toBe(false);
-        expect(seenPayloads[2]).toMatchObject({ model: DEFAULT_DECISION_MODEL, max_tokens: 512 });
+        expect(seenPayloads[2]).toMatchObject({ model: 'gpt-4o-mini', max_tokens: 512 });
         expect('reasoning' in seenPayloads[2]).toBe(false);
         expect(seenPayloads[3]).toMatchObject({ model: 'typesafe/jev-1.14' });
+
+        // Oversized >256 KiB response is rejected cleanly by byte cap
+        sendOversized = true;
+        await expect(resolvedOrLocal!.provider.decide(state, questions)).rejects.toThrow(/byte cap/i);
+        sendOversized = false;
 
         // Self-hosting repo slate/slate.json uses the OpenRouter DeepSeek reviewer default
         const selfhostCfg = parseConfig(fs.readFileSync(path.resolve(__dirname, '..', 'slate', 'slate.json'), 'utf8'));

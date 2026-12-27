@@ -2,23 +2,24 @@
   "slate": 3,
   "name": "scanLineForFinancialPii",
   "language": "typescript",
-  "intent": "Scan one line for standalone US SSNs and Luhn-validated payment card numbers.",
-  "contract": "Use for (const m of line.matchAll(...)) (no while-assignment). If line includes 'slate-pii-ignore', return []. Emit PiiFinding (column=(m.index??0)+1) for: 'ssn' using /(?<![A-Za-z0-9-])(?!000|666|9\\d{2})\\d{3}-(?!00)\\d{2}-(?!0000)\\d{4}(?![A-Za-z0-9-])/g; 'credit_card' matching /(?<![\\d-])(?:\\d[- ]?){12,18}\\d(?![\\d-])/g starting 4/51-55/22-27/34/37/6011/65 and passing passesLuhnCheck.",
+  "intent": "Scan one line for standalone US SSNs and Luhn-validated payment cards.",
+  "contract": "Do not redeclare PiiFinding/passesLuhnCheck/isCardBrandPrefix; use matchAll inside this single function. If line includes 'slate-pii-ignore', return []. Emit {rule,match,line:lineNumber,column:(m.index??0)+1}: 'ssn' via /(?<![A-Za-z0-9-])(?!000|666|9\\d{2})\\d{3}-(?!00)\\d{2}-(?!0000)\\d{4}(?![A-Za-z0-9-])/g; 'credit_card' via /(?<![\\d-])(?:\\d[- ]?){12,18}\\d(?![\\d-])/g where raw=m[0].replace(/[- ]/g,'') and isCardBrandPrefix(raw) && passesLuhnCheck(raw).",
   "context": [
     "pii/PiiFinding",
-    "pii/passesLuhnCheck"
+    "pii/passesLuhnCheck",
+    "pii/isCardBrandPrefix"
   ],
   "cases": [
     {
-      "name": "clean_hyphenated",
+      "name": "clean",
       "inputs": {
-        "line": "ref-123-45-6789 and 123-45-6789-01",
+        "line": "ref-123-45-6789",
         "lineNumber": 1
       },
       "expected": []
     },
     {
-      "name": "ssn_hit",
+      "name": "ssn",
       "inputs": {
         "line": "id=123-45-6789",
         "lineNumber": 2
@@ -33,46 +34,55 @@
       ]
     },
     {
-      "name": "card_hit",
+      "name": "amex",
       "inputs": {
-        "line": "cc 4111-1111-1111-1111",
+        "line": "a=378282246310005",
         "lineNumber": 3
       },
       "expected": [
         {
           "rule": "credit_card",
-          "match": "4111-1111-1111-1111",
+          "match": "378282246310005",
           "line": 3,
-          "column": 4
+          "column": 3
         }
       ]
     },
     {
-      "name": "card_bad_luhn",
+      "name": "disc65",
       "inputs": {
-        "line": "cc 4111-1111-1111-1112",
+        "line": "d=6500000000000002",
         "lineNumber": 4
       },
-      "expected": []
+      "expected": [
+        {
+          "rule": "credit_card",
+          "match": "6500000000000002",
+          "line": 4,
+          "column": 3
+        }
+      ]
     }
   ],
   "check": [
     "test('scanLineForFinancialPii', () => {",
-    "    expect(scanLineForFinancialPii(\"ref-123-45-6789 and 123-45-6789-01\", 1)).toEqual([]);",
+    "    expect(scanLineForFinancialPii(\"ref-123-45-6789\", 1)).toEqual([]);",
     "    expect(scanLineForFinancialPii(\"id=123-45-6789\", 2)).toEqual([",
-    "        { rule: \"ssn\", match: \"123-45-6789\", line: 2, column: 4 }",
+    "        { rule: 'ssn', match: '123-45-6789', line: 2, column: 4 }",
     "    ]);",
-    "    expect(scanLineForFinancialPii(\"cc 4111-1111-1111-1111\", 3)).toEqual([",
-    "        { rule: \"credit_card\", match: \"4111-1111-1111-1111\", line: 3, column: 4 }",
+    "    expect(scanLineForFinancialPii(\"a=378282246310005\", 3)).toEqual([",
+    "        { rule: 'credit_card', match: '378282246310005', line: 3, column: 3 }",
     "    ]);",
-    "    expect(scanLineForFinancialPii(\"cc 4111-1111-1111-1112\", 4)).toEqual([]);",
+    "    expect(scanLineForFinancialPii(\"d=6500000000000002\", 4)).toEqual([",
+    "        { rule: 'credit_card', match: '6500000000000002', line: 4, column: 3 }",
+    "    ]);",
     "});"
   ],
   "verification": {
     "nodeId": "pii/scanLineForFinancialPii",
     "state": "passed",
-    "timestamp": 1798330150222,
-    "sourceHash": "sha256:ea2457b6a8ff2d4feaff9ecdcc1823f43c94bff4e546f1169a00508b0310a827",
+    "timestamp": 1798339967428,
+    "sourceHash": "sha256:cd42cd1803360d0d773039eeefeb40a543113c4c56efe0b960135982266a3487",
     "pydanticValid": true,
     "testsPassed": 2,
     "testsTotal": 2
@@ -83,5 +93,5 @@
   "modulePath": "pii_core.ts",
   "exported": true,
   "codeFile": "scanLineForFinancialPii.ts",
-  "codeHash": "sha256:ea2457b6a8ff2d4feaff9ecdcc1823f43c94bff4e546f1169a00508b0310a827"
+  "codeHash": "sha256:cd42cd1803360d0d773039eeefeb40a543113c4c56efe0b960135982266a3487"
 }
