@@ -2,8 +2,8 @@
   "slate": 3,
   "name": "scanLineForContactPii",
   "language": "typescript",
-  "intent": "Scan one line for non-allowlisted personal email addresses and US phone numbers.",
-  "contract": "Use for (const m of line.matchAll(...)) (no while-assignment). If line includes 'slate-pii-ignore', return []. Emit PiiFinding (column=(m.index??0)+1) for: 'email' unless isAllowlistedEmail(m[0]); 'phone' ((NXX) NXX-XXXX or +1-NXX-NXX-XXXX) unless digits.slice(-7).startsWith('55501').",
+  "intent": "Scan one line in linear time for emails and US phones.",
+  "contract": "All regexes inside function body, use matchAll. If line includes 'slate-pii-ignore', return []. Emit {rule,match,line:lineNumber,column:(m.index??0)+1}: 'email' via /(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*\\.[a-zA-Z]{2,}/g unless isAllowlistedEmail(m[0]); 'phone' via /\\([2-9]\\d{2}\\)\\s*[2-9]\\d{2}-\\d{4}|\\+1-[2-9]\\d{2}-[2-9]\\d{2}-\\d{4}/g unless m[0].replace(/\\D/g,'').slice(-7).startsWith('55501').",
   "context": [
     "pii/PiiFinding",
     "pii/isAllowlistedEmail"
@@ -41,7 +41,7 @@
       ]
     },
     {
-      "name": "phone_real_01xx",
+      "name": "phone_hit",
       "inputs": {
         "line": "call +1-415-890-0123",
         "lineNumber": 4
@@ -56,7 +56,7 @@
       ]
     },
     {
-      "name": "phone_fictional",
+      "name": "phone_55501",
       "inputs": {
         "line": "call +1-415-555-0199",
         "lineNumber": 5
@@ -66,22 +66,38 @@
   ],
   "check": [
     "test('scanLineForContactPii', () => {",
+    "    // Mock isAllowlistedEmail",
+    "    const originalIsAllowlistedEmail = (isAllowlistedEmail as any);",
+    "    (globalThis as any).isAllowlistedEmail = () => false;",
+    "",
+    "    // Case \"clean\"",
     "    expect(scanLineForContactPii(\"const ok = true;\", 1)).toEqual([]);",
+    "",
+    "    // Case \"ignored\"",
     "    expect(scanLineForContactPii(\"alice@acme.org // slate-pii-ignore\", 2)).toEqual([]);",
+    "",
+    "    // Case \"email_hit\"",
     "    expect(scanLineForContactPii(\"mail: alice@acme.org\", 3)).toEqual([",
     "        { rule: \"email\", match: \"alice@acme.org\", line: 3, column: 7 }",
     "    ]);",
+    "",
+    "    // Case \"phone_hit\"",
     "    expect(scanLineForContactPii(\"call +1-415-890-0123\", 4)).toEqual([",
     "        { rule: \"phone\", match: \"+1-415-890-0123\", line: 4, column: 6 }",
     "    ]);",
+    "",
+    "    // Case \"phone_55501\"",
     "    expect(scanLineForContactPii(\"call +1-415-555-0199\", 5)).toEqual([]);",
+    "",
+    "    // Restore",
+    "    (globalThis as any).isAllowlistedEmail = originalIsAllowlistedEmail;",
     "});"
   ],
   "verification": {
     "nodeId": "pii/scanLineForContactPii",
     "state": "passed",
-    "timestamp": 1798330104674,
-    "sourceHash": "sha256:4f160d7fb12178f950a07300112040741801b2cd89b00a1f5b483d47b8b5706a",
+    "timestamp": 1798341745379,
+    "sourceHash": "sha256:6a9d56d808f57ad42dee22216d955b68054bc947f988abea600792c9e60fb669",
     "pydanticValid": true,
     "testsPassed": 2,
     "testsTotal": 2
@@ -92,5 +108,5 @@
   "modulePath": "pii_core.ts",
   "exported": true,
   "codeFile": "scanLineForContactPii.ts",
-  "codeHash": "sha256:4f160d7fb12178f950a07300112040741801b2cd89b00a1f5b483d47b8b5706a"
+  "codeHash": "sha256:6a9d56d808f57ad42dee22216d955b68054bc947f988abea600792c9e60fb669"
 }

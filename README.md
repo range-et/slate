@@ -66,7 +66,7 @@ Set up Slate from https://github.com/range-et/slate.git for my workspace:
      `npm run package-extension -- --install`
    - Or fast build for headless MCP + extension TypeScript without running Playwright/Electron QA:
      `npm run build && npm --prefix vscode-extension run sync-dist && npm --prefix vscode-extension run compile`
-     (then optionally package VSIX with `npm --prefix vscode-extension exec vsce package -- --allow-missing-repository --skip-license --follow-symlinks` and install via `code --install-extension`).
+     (or run `npm run package-extension -- --install` to verify, package, and install the VSIX).
 4. Verify the MCP server binary responds to tool discovery:
    `node <path-to-slate>/vscode-extension/out/mcp/slate_mcp_server.js --workspace "<path-to-target-project>" --list-tools`
 5. Register `slate` in my MCP client configuration running `node` with `["<path-to-slate>/vscode-extension/out/mcp/slate_mcp_server.js", "--workspace", "<path-to-target-project>"]` (and pass `OPENROUTER_API_KEY` or `SLATE_LLM_API_KEY` in `env` if using a remote endpoint).
@@ -121,7 +121,7 @@ npm --prefix vscode-extension run sync-dist
 npm --prefix vscode-extension run compile
 ```
 
-Verify the MCP server lists all 11 tools (`slate_find`, `slate_focus`, `slate_place_notes`, `slate_references`, `slate_define_stub`, `slate_wire_flow`, `slate_compile`, `slate_verify_ci`, `slate_llm_status`, `slate_configure_llm`, `slate_forge_batch`):
+Verify the MCP server lists all 30 tools (`slate_find`, `slate_focus`, `slate_place_notes`, `slate_references`, `slate_define_stub`, `slate_define_class`, `slate_wire_flow`, `slate_run_flow`, `slate_verify_flow`, `slate_compile`, `slate_verify_ci`, `slate_llm_status`, `slate_configure_llm`, `slate_forge_batch`, `slate_check_updates`, etc.):
 
 ```bash
 node vscode-extension/out/mcp/slate_mcp_server.js --workspace /path/to/your/project --list-tools

@@ -10,9 +10,9 @@ export function redactPiiMatch(match: string, rule: string): string {
     }
     
     if (rule === 'email' && trimmed.includes('@')) {
-        const parts = trimmed.split('@');
-        const local = parts[0];
-        const domain = parts.slice(1).join('@');
+        const atIndex = trimmed.lastIndexOf('@');
+        const local = trimmed.slice(0, atIndex);
+        const domain = trimmed.slice(atIndex + 1);
         return local[0] + '***@' + domain.slice(0, 2) + '***';
     }
     

@@ -317,8 +317,25 @@ export async function runFlow(request: FlowRunRequest): Promise<FlowExecutionSna
     const timeoutMs = request.timeoutMs ?? 15000;
     const maxOutputBytes = request.maxOutputBytes ?? 1024 * 1024;
 
+    const pythonPaths: string[] = [];
+    const configuredOutDir = request.config.compile?.outDir?.trim();
+    if (configuredOutDir) {
+        const outDirAbs = path.resolve(request.workspaceRoot, configuredOutDir);
+        if (isPathInsideBase(request.workspaceRoot, outDirAbs, false) && fs.existsSync(outDirAbs)) {
+            pythonPaths.push(outDirAbs);
+        }
+    }
+    const resolvedWorkspaceRoot = path.resolve(request.workspaceRoot);
+    if (!pythonPaths.includes(resolvedWorkspaceRoot)) {
+        pythonPaths.push(resolvedWorkspaceRoot);
+    }
+    if (process.env.PYTHONPATH) {
+        pythonPaths.push(process.env.PYTHONPATH);
+    }
+
     const env: NodeJS.ProcessEnv = {
         ...process.env,
+        PYTHONPATH: pythonPaths.join(path.delimiter),
         SLATE_TARGET_MODULE: target.module,
         SLATE_TARGET_FUNCTION: target.functionName,
         SLATE_TRACE_FILE: traceFilePath,

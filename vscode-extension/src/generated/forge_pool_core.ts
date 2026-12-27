@@ -92,4 +92,5 @@ export function selectNextWorker(workers: WorkerSlot[], nowMs: number, excludeId
 
 // slate: nodes/forge/WorkerSlot
 // intent: Snapshot of one forge worker's capacity, weight, active load, and cooldown deadline for deterministic least-busy scheduling.
+// contract: Type definition describing a forge worker slot's scheduling fields.
 export interface WorkerSlot { id: string; concurrency: number; weight: number; inFlight: number; cooldownUntilMs: number }

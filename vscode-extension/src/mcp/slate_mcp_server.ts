@@ -18,10 +18,11 @@ import {
 } from '../node_storage';
 import { ForgeJobManager } from '../forge_jobs';
 import { UsageLedger } from '../usage_ledger';
-import { verifyProjectCi, validateNodeAst } from '../ci_verifier';
+import { readProjectLibrary, verifyProjectCi, validateNodeAst } from '../ci_verifier';
 import {
     addRegion, assertSafeFlowId, connect, disconnect, emptyFlow, FLOWS_DIR, flowIdForPath, flowSignature, MAIN_FLOW,
-    parseEndpoint, pathForFlowId, removeInstances, removeRegion, serializeFlow, parseFlow, unitSignature
+    parseEndpoint, pathForFlowId, removeInstances, removeRegion, serializeFlow, parseFlow, unitSignature,
+    type CallableSignature,
 } from '../flow';
 import { liftStraightLineNodeToFlow, type LiftCallTarget } from '../flow_lifter';
 import { runFlow } from '../flow_runner';
@@ -31,7 +32,7 @@ import { buildOverrideProvenance, isScratchpadOverride, sanitizeSandboxName } fr
 import { classifyGlueSeverity, scoreGlueCandidate } from '../generated/composition_audit_core';
 import { compareSemver, evaluateVersionStatus } from '../generated/version_core';
 import {
-    assertSafeNodeId, classFrameFromHeader, CONFIG_PATH, DEFAULT_NODE_LANGUAGE, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, mergeBoardNotes, NODES_DIR,
+    assertSafeNodeId, classFrameFromHeader, CONFIG_PATH, DEFAULT_NODE_LANGUAGE, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, mergeLayouts, NODES_DIR,
     nodeIdForPath, parseConfig, parseLayout, parseNode,
     pathForNodeId, serializeConfig, serializeLayout, serializeNode,
     validateNodeStub, validateStubBody,
@@ -90,7 +91,7 @@ import {
     SLATE_MCP_INSTRUCTIONS,
 } from './slate_instructions';
 
-export const SLATE_TOOL_VERSION = '0.3.1';
+export const SLATE_TOOL_VERSION = '0.3.2';
 export const SLATE_MASTER_VERSION_URL = 'https://range-et.github.io/slate/version.json';
 
 export {
@@ -529,6 +530,7 @@ const RAW_MCP_TOOLS = [
                 testRoots: { type: 'array', items: { type: 'string' } },
                 requireTests: { type: 'boolean' },
                 allowLibraryInOutDir: { type: 'boolean' },
+                strictNoOverrides: { type: 'boolean' },
                 writeBaseline: { type: 'string' },
                 baselinePath: { type: 'string' },
                 runFlows: { type: 'boolean' },
@@ -783,8 +785,23 @@ export class SlateMcpServer {
         }
     }
 
-    private async writeJsonFile(rel: string, content: string): Promise<void> {
+    private async assertSafeWorkspaceFileTarget(rel: string): Promise<string> {
         const full = this.absPath(rel);
+        const realRoot = await fs.realpath(path.resolve(this.workspaceRoot)).catch(() => path.resolve(this.workspaceRoot));
+        await assertPathInsideRealDir(realRoot, full, false);
+        try {
+            const stat = await fs.lstat(full);
+            if (stat.isSymbolicLink()) {
+                throw new Error(`Refusing to operate on symlinked workspace file "${rel}".`);
+            }
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+        }
+        return full;
+    }
+
+    private async writeJsonFile(rel: string, content: string): Promise<void> {
+        const full = await this.assertSafeWorkspaceFileTarget(rel);
         await writeFileAtomic(full, content);
     }
 
@@ -811,43 +828,7 @@ export class SlateMcpServer {
                 return;
             }
             const latest = await this.readLayout();
-            const applyPointDelta = (
-                latestMap: Record<string, { x: number; y: number }>,
-                baseMap: Record<string, { x: number; y: number }>,
-                nextMap: Record<string, { x: number; y: number }>,
-            ): Record<string, { x: number; y: number }> => {
-                const merged: Record<string, { x: number; y: number }> = { ...latestMap };
-                for (const key of Object.keys(baseMap)) {
-                    if (!(key in nextMap)) delete merged[key];
-                }
-                for (const [key, pt] of Object.entries(nextMap)) {
-                    const prev = baseMap[key];
-                    if (!prev || prev.x !== pt.x || prev.y !== pt.y) {
-                        merged[key] = pt;
-                    }
-                }
-                return merged;
-            };
-            const mergedFlowPositions: SlateLayout['flowPositions'] = { ...latest.flowPositions };
-            for (const flowKey of Object.keys(baseLayout.flowPositions)) {
-                if (!(flowKey in layout.flowPositions)) delete mergedFlowPositions[flowKey];
-            }
-            for (const [flowKey, nextEntries] of Object.entries(layout.flowPositions)) {
-                mergedFlowPositions[flowKey] = applyPointDelta(
-                    latest.flowPositions[flowKey] ?? {},
-                    baseLayout.flowPositions[flowKey] ?? {},
-                    nextEntries,
-                );
-            }
-            const merged: SlateLayout = {
-                ...latest,
-                notes: mergeBoardNotes(latest.notes, baseLayout.notes, layout.notes),
-                refs: layout.refs,
-                placeholders: layout.placeholders,
-                positions: applyPointDelta(latest.positions, baseLayout.positions, layout.positions),
-                mapPositions: applyPointDelta(latest.mapPositions, baseLayout.mapPositions, layout.mapPositions),
-                flowPositions: mergedFlowPositions,
-            };
+            const merged = mergeLayouts(latest, baseLayout, layout);
             await this.writeJsonFile(LAYOUT_PATH, serializeLayout(merged));
         });
     }
@@ -876,7 +857,8 @@ export class SlateMcpServer {
             for (const entry of entries) {
                 const full = path.join(dir, entry);
                 try {
-                    const stat = await fs.stat(full);
+                    const stat = await fs.lstat(full);
+                    if (stat.isSymbolicLink()) continue;
                     if (stat.isDirectory()) {
                         await scan(full);
                     } else if (stat.isFile() && entry.endsWith('.json')) {
@@ -906,7 +888,8 @@ export class SlateMcpServer {
             for (const entry of entries) {
                 const full = path.join(dir, entry);
                 try {
-                    const stat = await fs.stat(full);
+                    const stat = await fs.lstat(full);
+                    if (stat.isSymbolicLink()) continue;
                     if (stat.isDirectory()) {
                         await scan(full);
                     } else if (stat.isFile() && entry.endsWith('.json')) {
@@ -2112,7 +2095,8 @@ export class SlateMcpServer {
             }
 
             const intent = item.intent.trim();
-            const contract = item.contract !== undefined ? item.contract.trim() : (existingNode?.contract ?? '');
+            const rawContract = item.contract !== undefined ? item.contract.trim() : (existingNode?.contract ?? '');
+            const contract = rawContract || (isTypeDecl ? intent : '');
             const context = item.context !== undefined ? item.context : (existingNode?.context ?? []);
             const rawImports = item.imports !== undefined ? item.imports : (args.stubs?.length ? undefined : args.imports);
             const imports = rawImports !== undefined
@@ -2644,6 +2628,7 @@ export class SlateMcpServer {
         config: SlateConfig;
         documents: Map<string, SlateNode>;
         flows: Map<string, SlateFlow>;
+        library: Map<string, CallableSignature>;
     }> {
         const rawConfig = await this.readTextIfExists(CONFIG_PATH);
         if (rawConfig === null) {
@@ -2665,7 +2650,21 @@ export class SlateMcpServer {
             if (raw === null) continue;
             flows.set(id, parseFlow(raw));
         }
-        return { config, documents, flows };
+        const library = this.loadProjectLibrarySignatures(config);
+        return { config, documents, flows, library };
+    }
+
+    private loadProjectLibrarySignatures(config: SlateConfig): Map<string, CallableSignature> {
+        const library = new Map<string, CallableSignature>();
+        if (!config.library || config.library.length === 0) return library;
+        const { documents } = readProjectLibrary(this.workspaceRoot, config);
+        for (const doc of documents) {
+            for (const unit of doc.units.filter(item => item.parentId === null)) {
+                const sig = unitSignature(unit, doc.units);
+                if (sig) library.set(`lib:${doc.path}:${unit.name}`, sig);
+            }
+        }
+        return library;
     }
 
     /** Tool: slate_run_flow */
@@ -2675,7 +2674,7 @@ export class SlateMcpServer {
         timeoutMs?: number;
     }): Promise<Record<string, unknown>> {
         const flowId = assertSafeFlowId(args.flow || MAIN_FLOW);
-        const { config, documents, flows } = await this.loadFlowExecutionContext();
+        const { config, documents, flows, library } = await this.loadFlowExecutionContext();
         if (!flows.has(flowId)) {
             throw new Error(`Flow "${flowId}" does not exist under "${FLOWS_DIR}".`);
         }
@@ -2685,6 +2684,7 @@ export class SlateMcpServer {
             documents,
             flows,
             config,
+            library,
             pythonPath: config.pythonPath,
             inputs: args.inputs && typeof args.inputs === 'object' && !Array.isArray(args.inputs) ? args.inputs : undefined,
             timeoutMs: typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0 ? args.timeoutMs : undefined,
@@ -2707,7 +2707,7 @@ export class SlateMcpServer {
         flow?: string;
         timeoutMs?: number;
     }): Promise<Record<string, unknown>> {
-        const { config, documents, flows } = await this.loadFlowExecutionContext();
+        const { config, documents, flows, library } = await this.loadFlowExecutionContext();
         const targetIds: string[] = [];
         if (args.flow) {
             const flowId = assertSafeFlowId(args.flow);
@@ -2737,6 +2737,7 @@ export class SlateMcpServer {
                 documents,
                 flows,
                 config,
+                library,
                 pythonPath: config.pythonPath,
                 timeoutMs,
                 isTrusted: this.isWorkspaceTrusted(),
@@ -3435,7 +3436,8 @@ export class SlateMcpServer {
         }
 
         const existingFiles = await this.readExistingDirectoryFiles(resolvedOut);
-        const rawCompiled = compileProjectForLanguage(nodes, config, flows, new Map(), existingFiles);
+        const library = this.loadProjectLibrarySignatures(config);
+        const rawCompiled = compileProjectForLanguage(nodes, config, flows, library, existingFiles);
         const formatted = formatCompiledFiles(rawCompiled.files, config.compile?.formatter, this.workspaceRoot, {
             isTrusted: this.isWorkspaceTrusted(),
         });
@@ -3700,6 +3702,13 @@ export class SlateMcpServer {
             }
             allowLibraryInOutDir = args.allowLibraryInOutDir;
         }
+        let strictNoOverrides: boolean | undefined;
+        if (args.strictNoOverrides !== undefined) {
+            if (typeof args.strictNoOverrides !== 'boolean') {
+                throw new Error('strictNoOverrides must be a boolean.');
+            }
+            strictNoOverrides = args.strictNoOverrides;
+        }
         const resolveWorkspaceSafePath = async (raw: unknown, label: string, enforceNonReserved = false): Promise<string | undefined> => {
             if (raw === undefined) return undefined;
             if (typeof raw !== 'string' || !raw.trim()) {
@@ -3749,6 +3758,7 @@ export class SlateMcpServer {
             ...(testRoots ? { testRoots } : {}),
             ...(requireTests !== undefined ? { requireTests } : {}),
             ...(allowLibraryInOutDir !== undefined ? { allowLibraryInOutDir } : {}),
+            ...(strictNoOverrides !== undefined ? { strictNoOverrides } : {}),
         });
         let baselineDiff;
         let markdownSummary: string | undefined;
@@ -4430,13 +4440,15 @@ export class SlateMcpServer {
 
             if (args.removeNode === true) {
                 const rawRemoved = await this.readTextIfExists(nodeRelPath);
-                await fs.unlink(this.absPath(nodeRelPath));
+                const safeNodePath = await this.assertSafeWorkspaceFileTarget(nodeRelPath);
+                await fs.unlink(safeNodePath);
                 if (rawRemoved) {
                     try {
                         const rawObj = JSON.parse(rawRemoved) as { codeFile?: unknown };
                         if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
                             const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
-                            await fs.unlink(this.absPath(codeRel)).catch(() => {});
+                            const safeCodePath = await this.assertSafeWorkspaceFileTarget(codeRel);
+                            await fs.unlink(safeCodePath).catch(() => {});
                         }
                     } catch {
                         // Ignore malformed JSON during cleanup
@@ -4660,13 +4672,16 @@ export class SlateMcpServer {
             if (server !== this) {
                 return await server.callTool(name, args);
             }
+            const typedArgs = args as { dryRun?: unknown; check?: unknown; write?: unknown };
             const isReadOnlyOrExplicitMigration =
                 name === 'slate_check_updates'
                 || name === 'slate_llm_status'
                 || name === 'slate_migrate_nodes'
-                || (name === 'slate_compile' && ((args as { dryRun?: unknown; check?: unknown }).dryRun === true || (args as { check?: unknown }).check === true));
+                || typedArgs.dryRun === true
+                || typedArgs.check === true
+                || typedArgs.write === false;
             if (!isReadOnlyOrExplicitMigration) {
-                await this.ensurePairedMigration();
+                await this.runSerialized(() => this.ensurePairedMigration());
             }
             reqBytes = Buffer.byteLength(JSON.stringify(args ?? {}), 'utf8');
             startActivity = this.activityForToolStart(name, args);
@@ -5302,6 +5317,7 @@ export async function runSlateMcpCli(
     const server = new SlateMcpServer(workspaceDir, undefined, {
         isTrusted: trustWorkspace,
         approvedCredentialPairings: approvedPairings,
+        allowedWorkspaces,
     });
     server.startStdio();
     return 0;

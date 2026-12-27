@@ -54,10 +54,12 @@ export function classFrameColumns(methodCount: number): number {
 
 // slate: nodes/layout/GridResult
 // intent: Relative positions for each input box (same order) plus the overall width and height of the arrangement.
+// contract: Type definition describing layoutGrid output positions and total bounding dimensions.
 export interface GridResult { positions: LayoutPoint[]; width: number; height: number }
 
 // slate: nodes/layout/LayoutBox
 // intent: A placed canvas box: top-left position plus size.
+// contract: Type definition describing a canvas box with x, y, width, and height.
 export interface LayoutBox { x: number; y: number; width: number; height: number }
 
 // slate: nodes/layout/layoutGrid
@@ -119,10 +121,12 @@ export function layoutGrid(sizes: LayoutSize[], columns: number, gapX: number, g
 
 // slate: nodes/layout/LayoutPoint
 // intent: Top-left position of a canvas box in flow pixels.
+// contract: Type definition describing a 2D canvas coordinate (x, y).
 export interface LayoutPoint { x: number; y: number }
 
 // slate: nodes/layout/LayoutSize
 // intent: Width and height of a canvas box in flow pixels.
+// contract: Type definition describing canvas node dimensions (width, height).
 export interface LayoutSize { width: number; height: number }
 
 // slate: nodes/layout/shelfPack

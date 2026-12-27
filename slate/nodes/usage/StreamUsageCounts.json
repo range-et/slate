@@ -4,6 +4,7 @@
   "language": "typescript",
   "kind": "type",
   "intent": "Token counts reported by an LLM server for one streamed request (OpenAI-style usage or llama.cpp timings). Absent fields were not reported.",
+  "contract": "Type definition describing optional prompt, completion, cached token counts and USD cost.",
   "describedBy": "human",
   "locked": false,
   "extension": ".ts",

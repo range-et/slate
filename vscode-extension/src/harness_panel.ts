@@ -3569,21 +3569,28 @@ export class HarnessPanel implements vscode.Disposable {
                         res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
                         return;
                     }
-                    let body = '';
+                    const chunks: Buffer[] = [];
                     let bodyLength = 0;
+                    let rejected = false;
                     const MAX_BODY_BYTES = 64 * 1024; // 64KB
                     req.on('data', chunk => {
-                        bodyLength += chunk.length;
+                        if (rejected) return;
+                        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                        bodyLength += buf.byteLength;
                         if (bodyLength > MAX_BODY_BYTES) {
-                            res.writeHead(413, { 'Content-Type': 'application/json' });
-                            res.end(JSON.stringify({ ok: false, error: 'Payload Too Large' }));
+                            rejected = true;
+                            if (!res.headersSent) {
+                                res.writeHead(413, { 'Content-Type': 'application/json' });
+                                res.end(JSON.stringify({ ok: false, error: 'Payload Too Large' }));
+                            }
                             req.destroy();
                             return;
                         }
-                        body += chunk;
+                        chunks.push(buf);
                     });
                     req.on('end', async () => {
-                        if (bodyLength > MAX_BODY_BYTES) return;
+                        if (rejected || bodyLength > MAX_BODY_BYTES) return;
+                        const body = Buffer.concat(chunks).toString('utf8');
                         try {
                             const parsed = JSON.parse(body || '{}');
                             if (req.url === '/focus') {

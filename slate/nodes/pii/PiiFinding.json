@@ -4,6 +4,7 @@
   "language": "typescript",
   "kind": "type",
   "intent": "A single PII or secret finding on a line of text with 1-based line and column.",
+  "contract": "Type definition describing a line-level PII/secret finding (rule, match, line, column).",
   "describedBy": "human",
   "locked": false,
   "extension": ".ts",

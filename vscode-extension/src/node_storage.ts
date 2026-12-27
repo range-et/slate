@@ -12,6 +12,7 @@ import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 
+import { writeFileAtomic } from './atomic_fs';
 import {
     codeLines,
     codeText,
@@ -298,6 +299,30 @@ async function assertSafePairedWriteTarget(realRoot: string, targetPath: string)
     }
 }
 
+async function assertSafePairedReadTarget(realRoot: string, targetPath: string): Promise<void> {
+    const stat = await fsp.lstat(targetPath);
+    if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing to read through symlinked node file "${path.relative(realRoot, targetPath)}".`);
+    }
+    const realTarget = await fsp.realpath(targetPath);
+    const rel = path.relative(realRoot, realTarget);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        throw new Error(`Path traversal rejected: "${path.relative(realRoot, targetPath)}" escapes workspace root.`);
+    }
+}
+
+function assertSafePairedReadTargetSync(realRoot: string, targetPath: string): void {
+    const stat = fs.lstatSync(targetPath);
+    if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing to read through symlinked node file "${path.relative(realRoot, targetPath)}".`);
+    }
+    const realTarget = fs.realpathSync(targetPath);
+    const rel = path.relative(realRoot, realTarget);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        throw new Error(`Path traversal rejected: "${path.relative(realRoot, targetPath)}" escapes workspace root.`);
+    }
+}
+
 /** Write a node as canonical paired `<id>.<ext>` + `<id>.json` safely inside the real workspace root. */
 export async function writePairedNodeToDisk(
     workspaceRoot: string,
@@ -314,8 +339,8 @@ export async function writePairedNodeToDisk(
     await fsp.mkdir(path.dirname(absJson), { recursive: true });
     await assertSafePairedWriteTarget(realRoot, absCode);
     await assertSafePairedWriteTarget(realRoot, absJson);
-    await fsp.writeFile(absCode, serialized.codeText, 'utf8');
-    await fsp.writeFile(absJson, serialized.jsonText, 'utf8');
+    await writeFileAtomic(absCode, serialized.codeText);
+    await writeFileAtomic(absJson, serialized.jsonText);
     return serialized;
 }
 
@@ -325,15 +350,23 @@ export function readNodeFromDiskSync(
     nodeId: string,
     defaultLanguage: string = DEFAULT_NODE_LANGUAGE,
 ): HydratedNodeResult {
+    const realRoot = fs.realpathSync(path.resolve(workspaceRoot));
     const jsonRel = pathForNodeId(nodeId);
-    const absJson = path.join(workspaceRoot, ...jsonRel.split('/'));
+    const absJson = path.join(realRoot, ...jsonRel.split('/'));
+    assertSafePairedReadTargetSync(realRoot, absJson);
     const parsed = parseNode(fs.readFileSync(absJson, 'utf8'));
     if (!parsed.codeFile) {
         return hydratePairedNode(parsed, undefined, defaultLanguage);
     }
     const codeRel = pairedCodeRelPath(nodeId, parsed.codeFile);
-    const absCode = path.join(workspaceRoot, ...codeRel.split('/'));
-    const rawCode = fs.existsSync(absCode) ? fs.readFileSync(absCode, 'utf8') : undefined;
+    const absCode = path.join(realRoot, ...codeRel.split('/'));
+    let rawCode: string | undefined;
+    try {
+        assertSafePairedReadTargetSync(realRoot, absCode);
+        rawCode = fs.readFileSync(absCode, 'utf8');
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
     return hydratePairedNode(parsed, rawCode, defaultLanguage);
 }
 
@@ -343,16 +376,19 @@ export async function readNodeFromDisk(
     nodeId: string,
     defaultLanguage: string = DEFAULT_NODE_LANGUAGE,
 ): Promise<HydratedNodeResult> {
+    const realRoot = await fsp.realpath(path.resolve(workspaceRoot));
     const jsonRel = pathForNodeId(nodeId);
-    const absJson = path.join(workspaceRoot, ...jsonRel.split('/'));
+    const absJson = path.join(realRoot, ...jsonRel.split('/'));
+    await assertSafePairedReadTarget(realRoot, absJson);
     const parsed = parseNode(await fsp.readFile(absJson, 'utf8'));
     if (!parsed.codeFile) {
         return hydratePairedNode(parsed, undefined, defaultLanguage);
     }
     const codeRel = pairedCodeRelPath(nodeId, parsed.codeFile);
-    const absCode = path.join(workspaceRoot, ...codeRel.split('/'));
+    const absCode = path.join(realRoot, ...codeRel.split('/'));
     let rawCode: string | undefined;
     try {
+        await assertSafePairedReadTarget(realRoot, absCode);
         rawCode = await fsp.readFile(absCode, 'utf8');
     } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
@@ -364,6 +400,7 @@ function walkFilesSync(dir: string, prefix = ''): string[] {
     if (!fs.existsSync(dir)) return [];
     const out: string[] = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) continue;
         const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
         if (entry.isDirectory()) out.push(...walkFilesSync(path.join(dir, entry.name), rel));
         else if (entry.isFile()) out.push(rel);
@@ -559,14 +596,16 @@ export async function syncWorkspaceCodeHashes(
                 continue;
             }
             if (!dryRun) {
-                const absJson = path.join(nodesDir, relJson);
+                const realRoot = await fsp.realpath(path.resolve(workspaceRoot));
+                const absJson = path.join(realRoot, ...pathForNodeId(nodeId).split('/'));
+                await assertSafePairedWriteTarget(realRoot, absJson);
                 const parsed = parseNode(await fsp.readFile(absJson, 'utf8'));
                 const updated: SlateNode = {
                     ...parsed,
                     codeHash: hydrated.actualCodeHash,
                     ...(parsed.verification ? { verification: { ...parsed.verification, state: 'stale' } } : {}),
                 };
-                await fsp.writeFile(absJson, serializeNode(updated, { paired: true }), 'utf8');
+                await writeFileAtomic(absJson, serializeNode(updated, { paired: true }));
             }
             synced.push(nodeId);
         } catch (err) {

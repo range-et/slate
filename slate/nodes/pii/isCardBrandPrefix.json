@@ -1,0 +1,101 @@
+{
+  "slate": 3,
+  "name": "isCardBrandPrefix",
+  "language": "typescript",
+  "intent": "Check if digit-only card string has a Visa, Mastercard, Amex, or Discover prefix.",
+  "contract": "Return true iff digits.length is 13..19 and starts with '4' (Visa), '51'..'55' or 4-digit 2221..2720 (Mastercard), '34' or '37' (Amex), or '6011' or '65' (Discover). Use first2=Number(digits.slice(0,2)) and first4=Number(digits.slice(0,4)).",
+  "cases": [
+    {
+      "name": "visa",
+      "inputs": {
+        "digits": "4111111111111111"
+      },
+      "expected": true
+    },
+    {
+      "name": "amex34",
+      "inputs": {
+        "digits": "340000000000009"
+      },
+      "expected": true
+    },
+    {
+      "name": "amex37",
+      "inputs": {
+        "digits": "378282246310005"
+      },
+      "expected": true
+    },
+    {
+      "name": "disc65",
+      "inputs": {
+        "digits": "6500000000000002"
+      },
+      "expected": true
+    },
+    {
+      "name": "mc2220_out",
+      "inputs": {
+        "digits": "2220999999999996"
+      },
+      "expected": false
+    },
+    {
+      "name": "mc2221_in",
+      "inputs": {
+        "digits": "2221000000000009"
+      },
+      "expected": true
+    },
+    {
+      "name": "mc2720_in",
+      "inputs": {
+        "digits": "2720999999999996"
+      },
+      "expected": true
+    },
+    {
+      "name": "mc2721_out",
+      "inputs": {
+        "digits": "2721000000000004"
+      },
+      "expected": false
+    },
+    {
+      "name": "invalid",
+      "inputs": {
+        "digits": "9999999999999999"
+      },
+      "expected": false
+    }
+  ],
+  "check": [
+    "test('isCardBrandPrefix', () => {",
+    "    expect(isCardBrandPrefix(\"4111111111111111\")).toBe(true); // visa",
+    "    expect(isCardBrandPrefix(\"340000000000009\")).toBe(true);   // amex34",
+    "    expect(isCardBrandPrefix(\"378282246310005\")).toBe(true);   // amex37",
+    "    expect(isCardBrandPrefix(\"6500000000000002\")).toBe(true);  // disc65",
+    "    expect(isCardBrandPrefix(\"2220999999999996\")).toBe(false); // mc2220_out",
+    "    expect(isCardBrandPrefix(\"2221000000000009\")).toBe(true);  // mc2221_in",
+    "    expect(isCardBrandPrefix(\"2720999999999996\")).toBe(true);  // mc2720_in",
+    "    expect(isCardBrandPrefix(\"2721000000000004\")).toBe(false); // mc2721_out",
+    "    expect(isCardBrandPrefix(\"9999999999999999\")).toBe(false); // invalid",
+    "});"
+  ],
+  "verification": {
+    "nodeId": "pii/isCardBrandPrefix",
+    "state": "passed",
+    "timestamp": 1798341738318,
+    "sourceHash": "sha256:157fceab8f9fdce19f38d9839714172e77bf2f1c16533c29ac70690306ab906d",
+    "pydanticValid": true,
+    "testsPassed": 2,
+    "testsTotal": 2
+  },
+  "describedBy": "human",
+  "locked": false,
+  "extension": ".ts",
+  "modulePath": "pii_core.ts",
+  "exported": true,
+  "codeFile": "isCardBrandPrefix.ts",
+  "codeHash": "sha256:157fceab8f9fdce19f38d9839714172e77bf2f1c16533c29ac70690306ab906d"
+}

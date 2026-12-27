@@ -124,6 +124,7 @@ export function parseUsageFromChunk(payload: unknown): StreamUsageCounts | null 
 
 // slate: nodes/usage/StreamUsageCounts
 // intent: Token counts reported by an LLM server for one streamed request (OpenAI-style usage or llama.cpp timings). Absent fields were not reported.
+// contract: Type definition describing optional prompt, completion, cached token counts and USD cost.
 export interface StreamUsageCounts { promptTokens?: number; completionTokens?: number; cachedTokens?: number; cost?: number }
 
 // slate: nodes/usage/usageOutcomeFor

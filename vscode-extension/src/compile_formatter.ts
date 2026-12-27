@@ -61,7 +61,7 @@ export function formatCompiledFiles(
     files: ReadonlyMap<string, string>,
     formatter: CompileFormatter | undefined,
     cwd: string,
-    runnerOrOptions: FormatterRunner | FormatCompiledOptions = defaultRuffRunner,
+    runnerOrOptions: FormatterRunner | FormatCompiledOptions = {},
 ): FormatCompiledResult {
     const runner = typeof runnerOrOptions === 'function'
         ? runnerOrOptions
