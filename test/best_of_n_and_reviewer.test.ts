@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { batchForgeWorkspace } from '../vscode-extension/src/batch_forge';
 import {
+    DEFAULT_DECISION_MODEL,
     JevDecisionProvider,
     resolveDecisionReviewer,
     resolveJevEndpoint,
@@ -14,6 +15,7 @@ import {
     validateDecisionAnswers,
 } from '../vscode-extension/src/decision_reviewer';
 import { ForgeJobManager } from '../vscode-extension/src/forge_jobs';
+import { credentialPairingKey } from '../vscode-extension/src/llama_transport';
 import { readNodeFromDiskSync } from '../vscode-extension/src/node_storage';
 import {
     findTopTiedIds,
@@ -154,6 +156,120 @@ describe('Decision reviewer validation & adapters (#83)', () => {
         expect(() => validateDecisionAnswers(questions, [{ questionId: 'q1', answer: 'A', probability: -0.01 }]))
             .toThrow(/finite number in \[0, 1\]/);
         expect(() => validateDecisionAnswers(questions, [])).toThrow(/omitted answer/);
+    });
+
+    it('defaults enabled reviewers to OpenRouter deepseek/deepseek-v4.1-flash, disables OpenRouter reasoning, and preserves Jev opt-in', async () => {
+        expect(DEFAULT_DECISION_MODEL).toBe('deepseek/deepseek-v4.1-flash');
+
+        // Default provider resolution when provider, endpoint & model are omitted (requires approved OpenRouter pairing + key)
+        const orPairing = credentialPairingKey('https://openrouter.ai/api/v1', 'OPENROUTER_API_KEY');
+        const resolvedDefault = resolveDecisionReviewer({
+            reviewer: { enabled: true },
+            isTrusted: true,
+            env: { OPENROUTER_API_KEY: 'test-key-not-real' },
+            approvedCredentialPairings: [orPairing],
+        });
+        expect(resolvedDefault).not.toBeNull();
+        expect(resolvedDefault!.provider).toBeInstanceOf(StructuredLlmDecisionProvider);
+        expect(resolvedDefault!.provider.provider).toBe('openrouter');
+
+        // Explicit provider: 'jev' continues to resolve JevDecisionProvider
+        const jevPairing = credentialPairingKey('https://openrouter.ai/api/alpha/decisions', 'OPENROUTER_API_KEY');
+        const resolvedJev = resolveDecisionReviewer({
+            reviewer: { enabled: true, provider: 'jev', apiKeyEnv: 'OPENROUTER_API_KEY' },
+            isTrusted: true,
+            env: { OPENROUTER_API_KEY: 'test-key-not-real' },
+            approvedCredentialPairings: [jevPairing],
+        });
+        expect(resolvedJev).not.toBeNull();
+        expect(resolvedJev!.provider).toBeInstanceOf(JevDecisionProvider);
+        expect(resolvedJev!.provider.provider).toBe('jev');
+
+        // Verify wire payloads through resolveDecisionReviewer (no explicit model):
+        // - omitted provider -> openrouter + DEFAULT_DECISION_MODEL + max_tokens:512 + reasoning:{enabled:false}
+        // - llama.cpp / openai -> DEFAULT_DECISION_MODEL + max_tokens:512, reasoning omitted
+        // - jev -> typesafe/jev-1.14
+        const seenPayloads: Array<Record<string, unknown>> = [];
+        const payloadServer = http.createServer((req, res) => {
+            let body = '';
+            req.on('data', chunk => { body += String(chunk); });
+            req.on('end', () => {
+                seenPayloads.push(JSON.parse(body) as Record<string, unknown>);
+                res.writeHead(200, { 'content-type': 'application/json' });
+                if (req.url?.includes('/api/alpha/decisions')) {
+                    res.end(JSON.stringify({
+                        answers: { best_candidate: { type: 'choice', choice: 'A', confidence: 0.9 } },
+                    }));
+                    return;
+                }
+                res.end(JSON.stringify({
+                    choices: [{
+                        message: {
+                            content: JSON.stringify({
+                                answers: [{ questionId: 'best_candidate', answer: 'A', probability: 0.9 }],
+                            }),
+                        },
+                    }],
+                }));
+            });
+        });
+        await new Promise<void>(resolve => payloadServer.listen(0, '127.0.0.1', resolve));
+        servers.push(payloadServer);
+        const port = (payloadServer.address() as { port: number }).port;
+        const state = { nodeId: 'fn', signature: 'def fn() -> int', intent: 'Return 1', contract: 'Returns 1' };
+        const questions = [{ id: 'best_candidate', prompt: 'Pick', choices: ['A', 'B'] }];
+
+        const resolvedOrLocal = resolveDecisionReviewer({
+            reviewer: { enabled: true, endpoint: `http://127.0.0.1:${port}` },
+            isTrusted: true,
+            env: {},
+        });
+        const resolvedLlama = resolveDecisionReviewer({
+            reviewer: { enabled: true, provider: 'llama.cpp', endpoint: `http://127.0.0.1:${port}` },
+            isTrusted: true,
+            env: {},
+        });
+        const resolvedOpenAi = resolveDecisionReviewer({
+            reviewer: { enabled: true, provider: 'openai', endpoint: `http://127.0.0.1:${port}` },
+            isTrusted: true,
+            env: {},
+        });
+        const resolvedJevLocal = resolveDecisionReviewer({
+            reviewer: { enabled: true, provider: 'jev', endpoint: `http://127.0.0.1:${port}/api/alpha/decisions` },
+            isTrusted: true,
+            env: {},
+        });
+
+        expect(resolvedOrLocal).not.toBeNull();
+        expect(resolvedLlama).not.toBeNull();
+        expect(resolvedOpenAi).not.toBeNull();
+        expect(resolvedJevLocal).not.toBeNull();
+
+        await resolvedOrLocal!.provider.decide(state, questions);
+        await resolvedLlama!.provider.decide(state, questions);
+        await resolvedOpenAi!.provider.decide(state, questions);
+        await resolvedJevLocal!.provider.decide(state, questions);
+
+        expect(seenPayloads).toHaveLength(4);
+        expect(seenPayloads[0]).toMatchObject({
+            model: DEFAULT_DECISION_MODEL,
+            max_tokens: 512,
+            reasoning: { enabled: false },
+        });
+        expect(seenPayloads[1]).toMatchObject({ model: DEFAULT_DECISION_MODEL, max_tokens: 512 });
+        expect('reasoning' in seenPayloads[1]).toBe(false);
+        expect(seenPayloads[2]).toMatchObject({ model: DEFAULT_DECISION_MODEL, max_tokens: 512 });
+        expect('reasoning' in seenPayloads[2]).toBe(false);
+        expect(seenPayloads[3]).toMatchObject({ model: 'typesafe/jev-1.14' });
+
+        // Self-hosting repo slate/slate.json uses the OpenRouter DeepSeek reviewer default
+        const selfhostCfg = parseConfig(fs.readFileSync(path.resolve(__dirname, '..', 'slate', 'slate.json'), 'utf8'));
+        expect(selfhostCfg.forge?.policy?.reviewer).toMatchObject({
+            enabled: true,
+            provider: 'openrouter',
+            endpoint: 'https://openrouter.ai/api/v1',
+            model: DEFAULT_DECISION_MODEL,
+        });
     });
 
     it('supports both Jev native adapter and OpenAI/OpenRouter structured JSON fallback and records usage', async () => {

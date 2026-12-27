@@ -102,6 +102,8 @@ export interface ResolvedDecisionReviewer {
     minConfidence: number;
 }
 
+const DEFAULT_REVIEWER_PROVIDER: SlateForgeReviewerProvider = 'openrouter';
+export const DEFAULT_DECISION_MODEL = 'deepseek/deepseek-v4.1-flash';
 const DEFAULT_JEV_ENDPOINT = 'https://openrouter.ai/api/alpha/decisions';
 const DEFAULT_JEV_MODEL = 'typesafe/jev-1.14';
 const DEFAULT_OPENAI_ENDPOINT = 'https://api.openai.com/v1';
@@ -518,7 +520,8 @@ export class StructuredLlmDecisionProvider implements DecisionProvider {
                 { role: 'user', content: userPrompt },
             ],
             temperature: 0,
-            max_tokens: 256,
+            max_tokens: 512,
+            ...(this.provider === 'openrouter' ? { reasoning: { enabled: false } } : {}),
             response_format: {
                 type: 'json_schema',
                 json_schema: {
@@ -599,7 +602,7 @@ export function resolveDecisionReviewer(input: ResolveDecisionProviderInput): Re
     if (!cfg || cfg.enabled !== true) return null;
     if (!input.isTrusted) return null;
 
-    const providerKind: SlateForgeReviewerProvider = cfg.provider ?? 'jev';
+    const providerKind: SlateForgeReviewerProvider = cfg.provider ?? DEFAULT_REVIEWER_PROVIDER;
     const endpoint = (cfg.endpoint?.trim() || defaultEndpointFor(providerKind));
     let resolved: ReturnType<typeof resolveLlmConfig>;
     let access: ReturnType<typeof evaluateProjectCredentialAccess>;
@@ -608,7 +611,7 @@ export function resolveDecisionReviewer(input: ResolveDecisionProviderInput): Re
         const projectLlm = {
             provider: llmProviderFor(providerKind),
             endpoint,
-            model: cfg.model ?? (providerKind === 'jev' ? DEFAULT_JEV_MODEL : 'qwen/qwen3-coder-next'),
+            model: cfg.model ?? (providerKind === 'jev' ? DEFAULT_JEV_MODEL : DEFAULT_DECISION_MODEL),
             ...(cfg.apiKeyEnv ? { apiKeyEnv: cfg.apiKeyEnv } : {}),
         };
         resolved = resolveLlmConfig(projectLlm, undefined, input.env ?? process.env);

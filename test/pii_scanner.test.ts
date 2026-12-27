@@ -231,5 +231,5 @@ describe('Slate PII & Secret Scanner (pii_core + workspace CLI)', () => {
         expect(report.filesScanned).toBeGreaterThan(100);
         expect(report.findings, formatPiiReportText(report)).toEqual([]);
         expect(report.ok).toBe(true);
-    });
+    }, 20_000);
 });

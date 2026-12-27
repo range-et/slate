@@ -90,7 +90,7 @@ import {
     SLATE_MCP_INSTRUCTIONS,
 } from './slate_instructions';
 
-export const SLATE_TOOL_VERSION = '0.3.1';
+export const SLATE_TOOL_VERSION = '0.3.2';
 export const SLATE_MASTER_VERSION_URL = 'https://range-et.github.io/slate/version.json';
 
 export {

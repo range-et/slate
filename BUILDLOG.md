@@ -6,6 +6,17 @@ Chronological engineering log of Slate milestones, architecture shifts, field-ru
 
 ---
 
+## 2026-12-26 — Release v0.3.2: OpenRouter `deepseek/deepseek-v4.1-flash` Default Decision Reviewer & Branch Hygiene
+
+- **Release / Tag:** `v0.3.2`
+- **What shipped:**
+  - **Default Typed Decision Reviewer (`vscode-extension/src/decision_reviewer.ts`, `slate/slate.json`, `test/best_of_n_and_reviewer.test.ts`):** Switched the default optional reviewer provider/model from `jev` (`typesafe/jev-1.14`) to `openrouter` + `deepseek/deepseek-v4.1-flash` (`DEFAULT_DECISION_MODEL`), raised `StructuredLlmDecisionProvider` `max_tokens` to `512`, passed `reasoning: { enabled: false }` on OpenRouter requests (omitted on `llama.cpp` / `openai`), preserved explicit `provider: "jev"` opt-in, updated `slate/slate.json` self-hosting reviewer config, and added regression coverage matching `test/UNIT_TEST_MATRIX.md`.
+  - **Repository Branch Hygiene & Version Bump (`0.3.2`):** Deleted 15 already-merged stale remote branches and 22 stale local branches; aligned `slate-version.json`, `SLATE_TOOL_VERSION`, MCP `serverInfo.version`, `slate/slate.json`, and `vscode-extension/package.json` (+ `package-lock.json`) to `0.3.2`.
+- **Verification:**
+  - `test/best_of_n_and_reviewer.test.ts`, `test/version_updates.test.ts`, `test/pii_scanner.test.ts`, `npm run verify:pii`, `npm run verify:baseline`, `test:qa`, and adversarial whole-repo audit.
+
+---
+
 ## 2026-12-26 — Release v0.3.1: Self-Hosted PII & Secret Scan CI/CD Gate & Repo Audit
 
 - **Release / Tag:** `v0.3.1`
