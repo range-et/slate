@@ -377,6 +377,14 @@ describe('Slice 1 (#95): Unified slate CLI entrypoint', () => {
                 shorthandArgs: { flow: 'main', inputs: { x: 42 }, timeoutMs: 5000 },
             });
 
+        expect(translateCommandArgs('find', ['quad', '--limit', '5', '--compact', '--open-notes-only']))
+            .toEqual({
+                forwarded: [],
+                shorthandArgs: { query: 'quad', limit: 5, compact: true, openNotesOnly: true },
+            });
+        expect(() => translateCommandArgs('find', ['--limit', '0']))
+            .toThrow(/positive integer/i);
+
         // Rejects mixing shorthand with --args
         expect(() => translateCommandArgs('compile', ['--dry-run', '--args', '{}']))
             .toThrow(/Cannot combine shorthand/i);
@@ -437,6 +445,13 @@ describe('Slice 1 (#95): Unified slate CLI entrypoint', () => {
         const findCap = captureIo(ws);
         expect(await runSlateCli(['find', 'quad', '--workspace', ws], findCap.io)).toBe(0);
         expect(findCap.stdout()).toContain('ops/quad');
+
+        const findCompactCap = captureIo(ws);
+        expect(await runSlateCli(['find', 'ops', '--limit', '1', '--compact', '--workspace', ws], findCompactCap.io)).toBe(0);
+        const findCompactJson = JSON.parse(findCompactCap.stdout()) as { ok: boolean; nodes: unknown[]; truncated?: boolean };
+        expect(findCompactJson.ok).toBe(true);
+        expect(findCompactJson.nodes).toHaveLength(1);
+        expect(findCompactJson.truncated).toBe(true);
 
         const compileCap = captureIo(ws);
         expect(await runSlateCli(['compile', '--dry-run', '--verbose', '--modules', 'ops', '--workspace', ws], compileCap.io)).toBe(0);

@@ -205,11 +205,21 @@ describe('Decision reviewer validation & adapters (#83)', () => {
         const seenPayloads: Array<Record<string, unknown>> = [];
         let wrapWithCodeFence = false;
         let sendOversized = false;
+        let sendSlowOversizedHeader = false;
         const payloadServer = http.createServer((req, res) => {
             let body = '';
             req.on('data', chunk => { body += String(chunk); });
             req.on('end', () => {
                 seenPayloads.push(JSON.parse(body) as Record<string, unknown>);
+                if (sendSlowOversizedHeader) {
+                    res.writeHead(200, {
+                        'content-type': 'application/json',
+                        'content-length': String(300_000),
+                    });
+                    res.write('{');
+                    req.on('close', () => { if (!res.writableEnded) res.end(); });
+                    return;
+                }
                 res.writeHead(200, { 'content-type': 'application/json' });
                 if (sendOversized) {
                     res.end(JSON.stringify({ padding: 'x'.repeat(300_000) }));
@@ -286,10 +296,47 @@ describe('Decision reviewer validation & adapters (#83)', () => {
         expect('reasoning' in seenPayloads[2]).toBe(false);
         expect(seenPayloads[3]).toMatchObject({ model: 'typesafe/jev-1.14' });
 
-        // Oversized >256 KiB response is rejected cleanly by byte cap
+        // Oversized >256 KiB response is rejected cleanly by byte cap (both streamed & slow Content-Length header)
         sendOversized = true;
         await expect(resolvedOrLocal!.provider.decide(state, questions)).rejects.toThrow(/byte cap/i);
         sendOversized = false;
+
+        sendSlowOversizedHeader = true;
+        await expect(resolvedOrLocal!.provider.decide(state, questions)).rejects.toThrow(/byte cap/i);
+        sendSlowOversizedHeader = false;
+
+        // Non-loopback endpoint inference when provider is omitted
+        const inferredOrDecisions = resolveDecisionReviewer({
+            reviewer: { enabled: true, endpoint: 'https://openrouter.ai/api/alpha/decisions', apiKeyEnv: 'OPENROUTER_API_KEY' },
+            isTrusted: true,
+            env: { OPENROUTER_API_KEY: 'test-or-key' },
+            approvedCredentialPairings: [credentialPairingKey('https://openrouter.ai/api/alpha/decisions', 'OPENROUTER_API_KEY')],
+        });
+        expect(inferredOrDecisions?.provider.provider).toBe('jev');
+
+        const inferredOrChat = resolveDecisionReviewer({
+            reviewer: { enabled: true, endpoint: 'https://openrouter.ai/api/v1', apiKeyEnv: 'OPENROUTER_API_KEY' },
+            isTrusted: true,
+            env: { OPENROUTER_API_KEY: 'test-or-key' },
+            approvedCredentialPairings: [credentialPairingKey('https://openrouter.ai/api/v1', 'OPENROUTER_API_KEY')],
+        });
+        expect(inferredOrChat?.provider.provider).toBe('openrouter');
+
+        const inferredOpenAi = resolveDecisionReviewer({
+            reviewer: { enabled: true, endpoint: 'https://api.openai.com/v1' },
+            isTrusted: true,
+            env: { OPENAI_API_KEY: 'test-oa-key' },
+            approvedCredentialPairings: [credentialPairingKey('https://api.openai.com/v1', 'OPENAI_API_KEY')],
+        });
+        expect(inferredOpenAi?.provider.provider).toBe('openai');
+
+        const inferredCustomFallback = resolveDecisionReviewer({
+            reviewer: { enabled: true, endpoint: 'https://llm.example.com/v1', apiKeyEnv: 'CUSTOM_KEY' },
+            isTrusted: true,
+            env: { CUSTOM_KEY: 'test-custom-key' },
+            approvedCredentialPairings: [credentialPairingKey('https://llm.example.com/v1', 'CUSTOM_KEY')],
+        });
+        expect(inferredCustomFallback?.provider.provider).toBe('openrouter');
 
         // Self-hosting repo slate/slate.json uses the OpenRouter DeepSeek reviewer default
         const selfhostCfg = parseConfig(fs.readFileSync(path.resolve(__dirname, '..', 'slate', 'slate.json'), 'utf8'));

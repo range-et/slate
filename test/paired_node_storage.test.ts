@@ -17,6 +17,7 @@ import {
     hydratePairedNode,
     migrateWorkspaceNodesToPaired,
     readNodeFromDisk,
+    readNodeFromDiskSync,
     serializePairedNode,
     syncWorkspaceCodeHashes,
     writePairedNodeToDisk,
@@ -428,6 +429,88 @@ describe('Paired Atom Storage, codeHash Handshake & All-Language Support', () =>
             expect(expired).toBe(0);
         } finally {
             ctrl.dispose();
+        }
+    });
+
+    it('rejects escaping/symlinked node reads, skips symlinked dirs in walkFilesSync, and handles missing paired source in readNodeFromDiskSync', async () => {
+        const wsDir = makeTempDir('slate-symlink-ws-');
+        const outsideDir = makeTempDir('slate-symlink-outside-');
+        fs.mkdirSync(path.join(wsDir, 'slate', 'nodes', 'ok'), { recursive: true });
+        fs.writeFileSync(
+            path.join(wsDir, 'slate', 'slate.json'),
+            serializeConfig({ slate: 3, name: 'sym', language: 'python' }),
+            'utf8',
+        );
+
+        // Normal paired node + sync read happy path
+        await writePairedNodeToDisk(wsDir, 'ok/add', sampleNode(), 'python');
+        const syncOk = readNodeFromDiskSync(wsDir, 'ok/add', 'python');
+        expect(syncOk.handshakeValid).toBe(true);
+        expect(syncOk.node.name).toBe('add');
+
+        // Missing paired source file returns ENOENT-safe missing handshake error in both sync & async reads
+        fs.rmSync(path.join(wsDir, 'slate', 'nodes', 'ok', 'add.py'));
+        const syncMissing = readNodeFromDiskSync(wsDir, 'ok/add', 'python');
+        expect(syncMissing.handshakeValid).toBe(false);
+        expect(syncMissing.handshakeError).toMatch(/Missing paired source file/i);
+        const asyncMissing = await readNodeFromDisk(wsDir, 'ok/add', 'python');
+        expect(asyncMissing.handshakeValid).toBe(false);
+
+        // Restore valid file for syncWorkspaceCodeHashes check
+        await writePairedNodeToDisk(wsDir, 'ok/add', sampleNode(), 'python');
+
+        // Outside directory linked via directory junction/symlink inside slate/nodes/
+        const outsideNodeText = serializeNode(sampleNode({ name: 'escaped' }));
+        fs.writeFileSync(path.join(outsideDir, 'escaped.json'), outsideNodeText, 'utf8');
+        fs.writeFileSync(path.join(outsideDir, 'orphan.py'), 'def orphan() -> int:\n    return 1\n', 'utf8');
+        const escapeLink = path.join(wsDir, 'slate', 'nodes', 'escape_dir');
+        fs.symlinkSync(outsideDir, escapeLink, process.platform === 'win32' ? 'junction' : 'dir');
+
+        await expect(readNodeFromDisk(wsDir, 'escape_dir/escaped', 'python')).rejects.toThrow(/escapes workspace root/i);
+        expect(() => readNodeFromDiskSync(wsDir, 'escape_dir/escaped', 'python')).toThrow(/escapes workspace root/i);
+        expect(findOrphanNodeSourceFilesSync(wsDir)).toEqual([]);
+        const syncRes = await syncWorkspaceCodeHashes(wsDir);
+        expect(syncRes.ok).toBe(true);
+        expect(syncRes.upToDate).toEqual(['ok/add']);
+
+        // File-level symlinks (executed whenever OS permissions allow file symlinks, including Linux CI)
+        const outsideFile = path.join(outsideDir, 'secret.json');
+        fs.writeFileSync(outsideFile, outsideNodeText, 'utf8');
+        const symJson = path.join(wsDir, 'slate', 'nodes', 'ok', 'sym_node.json');
+        let fileSymlinkSupported = false;
+        try {
+            fs.symlinkSync(outsideFile, symJson, 'file');
+            fileSymlinkSupported = true;
+        } catch {
+            // Non-admin Windows without Developer Mode cannot create file symlinks.
+        }
+        if (fileSymlinkSupported) {
+            await expect(readNodeFromDisk(wsDir, 'ok/sym_node', 'python')).rejects.toThrow(/symlinked node file/i);
+            expect(() => readNodeFromDiskSync(wsDir, 'ok/sym_node', 'python')).toThrow(/symlinked node file/i);
+
+            // Symlinked paired source file (live & dangling) is also refused on read
+            const symCode = path.join(wsDir, 'slate', 'nodes', 'ok', 'sym_code.py');
+            const symCodeMeta = path.join(wsDir, 'slate', 'nodes', 'ok', 'sym_code.json');
+            fs.symlinkSync(path.join(outsideDir, 'orphan.py'), symCode, 'file');
+            fs.writeFileSync(symCodeMeta, JSON.stringify({
+                slate: 3,
+                name: 'sym_code',
+                intent: 'Symlinked code test',
+                contract: 'none',
+                locked: false,
+                codeFile: 'sym_code.py',
+                codeHash: 'sha256:0000',
+            }, null, 2), 'utf8');
+            await expect(readNodeFromDisk(wsDir, 'ok/sym_code', 'python')).rejects.toThrow(/symlinked node file/i);
+            expect(() => readNodeFromDiskSync(wsDir, 'ok/sym_code', 'python')).toThrow(/symlinked node file/i);
+            const syncWithBadCode = await syncWorkspaceCodeHashes(wsDir, { nodeIds: ['ok/sym_code'] });
+            expect(syncWithBadCode.ok).toBe(false);
+            expect(syncWithBadCode.errors.some(e => /symlinked node file/i.test(e))).toBe(true);
+
+            // Dangling paired source symlink is still caught via lstat (never silently treated as ENOENT)
+            fs.rmSync(path.join(outsideDir, 'orphan.py'));
+            await expect(readNodeFromDisk(wsDir, 'ok/sym_code', 'python')).rejects.toThrow(/symlinked node file/i);
+            expect(() => readNodeFromDiskSync(wsDir, 'ok/sym_code', 'python')).toThrow(/symlinked node file/i);
         }
     });
 });

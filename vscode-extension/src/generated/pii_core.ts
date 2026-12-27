@@ -47,26 +47,30 @@ export function isAllowlistedLocalPath(pathText: string): boolean {
 }
 
 // slate: nodes/pii/isCardBrandPrefix
-// intent: Check whether a cleaned digit-only payment card string starts with a valid Visa, Mastercard, Amex, or Discover prefix.
-// contract: Return true iff digits.length is 13..19 and starts with '4' (Visa), '51'..'55' or '22'..'27' (Mastercard), '34' or '37' (Amex), or '6011' or '65' (Discover). Use numeric first2 = Number(digits.slice(0,2)).
+// intent: Check if digit-only card string has a Visa, Mastercard, Amex, or Discover prefix.
+// contract: Return true iff digits.length is 13..19 and starts with '4' (Visa), '51'..'55' or 4-digit 2221..2720 (Mastercard), '34' or '37' (Amex), or '6011' or '65' (Discover). Use first2=Number(digits.slice(0,2)) and first4=Number(digits.slice(0,4)).
 export function isCardBrandPrefix(digits: string): boolean {
-    if (digits.length < 13 || digits.length > 19) return false;
-    
+    const len = digits.length;
+    if (len < 13 || len > 19) return false;
+
     const first2 = Number(digits.slice(0, 2));
     const first4 = Number(digits.slice(0, 4));
-    
+
     // Visa: starts with 4
-    if (digits[0] === '4') return true;
-    
+    if (digits.startsWith('4')) return true;
+
     // Amex: starts with 34 or 37
     if (first2 === 34 || first2 === 37) return true;
-    
-    // Mastercard: starts with 22-27 or 51-55
-    if ((first2 >= 51 && first2 <= 55) || (first2 >= 22 && first2 <= 27)) return true;
-    
+
     // Discover: starts with 6011 or 65
     if (first4 === 6011 || first2 === 65) return true;
-    
+
+    // Mastercard: 2221-2720 (4-digit range)
+    if (first4 >= 2221 && first4 <= 2720) return true;
+
+    // Mastercard: 51-55 (2-digit range)
+    if (first2 >= 51 && first2 <= 55) return true;
+
     return false;
 }
 
@@ -133,33 +137,19 @@ export function scanLineForContactPii(line: string, lineNumber: number): PiiFind
     if (line.includes('slate-pii-ignore')) return [];
 
     const findings: PiiFinding[] = [];
-
-    // Email matches
     const emailRegex = /(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}/g;
+    const phoneRegex = /\([2-9]\d{2}\)\s*[2-9]\d{2}-\d{4}|\+1-[2-9]\d{2}-[2-9]\d{2}-\d{4}/g;
+
     for (const m of line.matchAll(emailRegex)) {
-        const email = m[0];
-        if (!isAllowlistedEmail(email)) {
-            findings.push({
-                rule: 'email',
-                match: email,
-                line: lineNumber,
-                column: (m.index ?? 0) + 1
-            });
+        if (!isAllowlistedEmail(m[0])) {
+            findings.push({ rule: 'email', match: m[0], line: lineNumber, column: (m.index ?? 0) + 1 });
         }
     }
 
-    // Phone matches
-    const phoneRegex = /\([2-9]\d{2}\)\s*[2-9]\d{2}-\d{4}|\+1-[2-9]\d{2}-[2-9]\d{2}-\d{4}/g;
     for (const m of line.matchAll(phoneRegex)) {
-        const phone = m[0];
-        const digits = phone.replace(/\D/g, '');
+        const digits = m[0].replace(/\D/g, '');
         if (!digits.slice(-7).startsWith('55501')) {
-            findings.push({
-                rule: 'phone',
-                match: phone,
-                line: lineNumber,
-                column: (m.index ?? 0) + 1
-            });
+            findings.push({ rule: 'phone', match: m[0], line: lineNumber, column: (m.index ?? 0) + 1 });
         }
     }
 
@@ -177,23 +167,17 @@ export function scanLineForFinancialPii(line: string, lineNumber: number): PiiFi
     const cardRegex = /(?<![\d-])(?:\d[- ]?){12,18}\d(?![\d-])/g;
 
     for (const m of line.matchAll(ssnRegex)) {
-        findings.push({
-            rule: 'ssn',
-            match: m[0],
-            line: lineNumber,
-            column: (m.index ?? 0) + 1
-        });
+        if (m.index !== undefined) {
+            findings.push({ rule: 'ssn', match: m[0], line: lineNumber, column: m.index + 1 });
+        }
     }
 
     for (const m of line.matchAll(cardRegex)) {
         const raw = m[0].replace(/[- ]/g, '');
         if (isCardBrandPrefix(raw) && passesLuhnCheck(raw)) {
-            findings.push({
-                rule: 'credit_card',
-                match: m[0],
-                line: lineNumber,
-                column: (m.index ?? 0) + 1
-            });
+            if (m.index !== undefined) {
+                findings.push({ rule: 'credit_card', match: m[0], line: lineNumber, column: m.index + 1 });
+            }
         }
     }
 
@@ -201,38 +185,38 @@ export function scanLineForFinancialPii(line: string, lineNumber: number): PiiFi
 }
 
 // slate: nodes/pii/scanLineForLocalPaths
-// intent: Scan one line for machine-local Windows or Unix user home directory paths.
-// contract: Use for (const m of line.matchAll(...)). If line includes 'slate-pii-ignore', return []. Match Windows /[A-Za-z]:[\\/]+Users[\\/]+[^/\\\s"'<>|`]+/gi and Unix /(?:^|file:\/\/|[\s"'=(`:[,;])(\/(?:Users|home)\/[A-Za-z0-9._-]+)(?=[/\s"')`,;:\]}]|$)/gi. Emit 'local_user_path' (1-based column of path start) unless isAllowlistedLocalPath(p).
+// intent: Scan one line for Windows/Unix user home paths.
+// contract: Use matchAll; no useless regex escapes; don't redeclare deps. If line.includes('slate-pii-ignore') return []. win=/(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+Users[\\/]+[^/\\\s"'<>|`]+/gi: push [m.index!,m.index!+m[0].length] to winRanges, emit 'local_user_path' col=m.index!+1 unless isAllowlistedLocalPath(m[0]). unix=/(?:^|file:\/\/|[\s"'=(`:[,;])(\/(?:Users|home)\/[A-Za-z0-9._-]+)(?=[/\s"')`,;:\]}]|$)/gi: p=m[1], pIdx=m.index!+m[0].length-p.length; skip if in winRanges or isAllowlistedLocalPath(p); emit col=pIdx+1.
 export function scanLineForLocalPaths(line: string, lineNumber: number): PiiFinding[] {
     if (line.includes('slate-pii-ignore')) return [];
 
+    const winRanges: [number, number][] = [];
     const findings: PiiFinding[] = [];
-    const winRegex = /[A-Za-z]:[\\/]+Users[\\/]+[^/\\\s"'<>|`]+/gi;
+    const winRegex = /(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+Users[\\/]+[^/\\\s"'<>|`]+/gi;
     const unixRegex = /(?:^|file:\/\/|[\s"'=(`:[,;])(\/(?:Users|home)\/[A-Za-z0-9._-]+)(?=[/\s"')`,;:\]}]|$)/gi;
 
     for (const m of line.matchAll(winRegex)) {
-        const path = m[0];
-        if (!isAllowlistedLocalPath(path)) {
-            findings.push({
-                rule: 'local_user_path',
-                match: path,
-                line: lineNumber,
-                column: m.index! + 1
-            });
-        }
+        if (isAllowlistedLocalPath(m[0])) continue;
+        winRanges.push([m.index!, m.index! + m[0].length]);
+        findings.push({
+            rule: 'local_user_path',
+            match: m[0],
+            line: lineNumber,
+            column: m.index! + 1
+        });
     }
 
     for (const m of line.matchAll(unixRegex)) {
-        const path = m[1];
-        if (path && !isAllowlistedLocalPath(path)) {
-            const col = m.index! + (m[0].indexOf(path) ?? 0) + 1;
-            findings.push({
-                rule: 'local_user_path',
-                match: path,
-                line: lineNumber,
-                column: col
-            });
-        }
+        const p = m[1];
+        const pIdx = m.index! + m[0].length - p.length;
+        if (winRanges.some(([start, end]) => pIdx >= start && pIdx < end)) continue;
+        if (isAllowlistedLocalPath(p)) continue;
+        findings.push({
+            rule: 'local_user_path',
+            match: p,
+            line: lineNumber,
+            column: pIdx + 1
+        });
     }
 
     return findings;

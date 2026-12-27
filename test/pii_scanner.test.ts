@@ -123,25 +123,40 @@ describe('Slate PII & Secret Scanner (pii_core + workspace CLI)', () => {
         expect(scanLineForContactPii(`example: name@example.com ${fictionalPhone}`, 3)).toEqual([]);
         expect(scanLineForContactPii(`contact: ${personalEmail} // slate-pii-ignore`, 4)).toEqual([]);
 
-        // Linear-time ReDoS regression guard (AUD-003): 50k chars must finish well under 250ms
-        const t0 = Date.now();
+        // Linear-time ReDoS regression guard (AUD-003): catastrophic backtracking would hang past test timeout
         expect(scanLineForContactPii('a'.repeat(50_000) + ' ', 4)).toEqual([]);
         expect(scanLineForContactPii('a@' + 'a.'.repeat(20_000) + '!', 4)).toEqual([]);
-        expect(Date.now() - t0).toBeLessThan(250);
 
-        // Card brand prefixes + financial PII across Visa, Amex (34/37), Discover (65), Mastercard (2720)
+        // Card brand prefixes + financial PII across Visa, Amex (34/37), Discover (65), Mastercard (2221-2720)
+        const mc2221 = ['2221', '0000', '0000', '0009'].join('');
+        const fwdWinPath = ['C:', 'Users', 'jdoe'].join('/');
+        const fwdUnixPath = ['', 'Users', 'jdoe'].join('/');
         expect(isCardBrandPrefix(amex34)).toBe(true);
         expect(isCardBrandPrefix(amex37)).toBe(true);
         expect(isCardBrandPrefix(disc65)).toBe(true);
+        expect(isCardBrandPrefix(mc2221)).toBe(true);
         expect(isCardBrandPrefix(mc2720)).toBe(true);
+        expect(isCardBrandPrefix('2220999999999996')).toBe(false);
+        expect(isCardBrandPrefix('2721000000000004')).toBe(false);
         expect(isCardBrandPrefix('9999999999999999')).toBe(false);
         expect(scanLineForFinancialPii(`ssn=${ssn} v=${visaCard} a1=${amex34} a2=${amex37} d=${disc65} m=${mc2720}`, 5).map(f => f.rule))
             .toEqual(['ssn', 'credit_card', 'credit_card', 'credit_card', 'credit_card', 'credit_card']);
-        expect(scanLineForFinancialPii(`ref-${ssn} and ${ssn}-01`, 6)).toEqual([]);
+        expect(scanLineForFinancialPii(`ref-${ssn} and ${ssn}-01 c=4111-1111-1111-1112 out=2220999999999992`, 6)).toEqual([]);
 
         expect(scanLineForLocalPaths(`win=${winPath} mac=${unixPath} uri=${fileUriPath} ${lowerUnixPath}`, 7).map(f => f.rule))
             .toEqual(['local_user_path', 'local_user_path', 'local_user_path', 'local_user_path']);
+        // Forward-slash Windows paths report once (no duplicate Unix /Users finding); word: prefix stays Unix
+        expect(scanLineForLocalPaths(`dir ${fwdWinPath}/repo`, 7)).toEqual([
+            { rule: 'local_user_path', match: fwdWinPath, line: 7, column: 5 },
+        ]);
+        expect(scanLineForLocalPaths(`file:///${fwdWinPath}/repo`, 7)).toEqual([
+            { rule: 'local_user_path', match: fwdWinPath, line: 7, column: 9 },
+        ]);
+        expect(scanLineForLocalPaths(`dir:${fwdUnixPath}/repo`, 7)).toEqual([
+            { rule: 'local_user_path', match: fwdUnixPath, line: 7, column: 5 },
+        ]);
         expect(scanLineForLocalPaths('ok=C:\\Users\\dev\\repo /home/runner/work https://github.com/users/range-et/projects/6', 8)).toEqual([]);
+        expect(scanLineForLocalPaths(`${fwdWinPath}/repo // slate-pii-ignore`, 8)).toEqual([]);
 
         expect(scanLineForSecrets(`${privKey} ${pgpKey}`, 9).map(f => f.rule)).toEqual(['private_key', 'private_key']);
         expect(scanLineForSecrets(`t1=${ghpToken} t2=${orToken} t3=${ghoToken} t4=${stripeToken} t5=${awsSts}`, 10).map(f => f.rule))

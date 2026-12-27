@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { compilePython, flowTarget } from '../vscode-extension/src/compile/python';
 import { SLATE_TRACE_PY } from '../vscode-extension/src/compile/slate_trace';
 import { makeValueKey, parseTraceLog, parseValueKey, runFlow } from '../vscode-extension/src/flow_runner';
+import { SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
 import type { SlateFlow } from '../vscode-extension/src/harness_protocol';
 import type { SlateConfig, SlateNode } from '../vscode-extension/src/slate_folder';
 
@@ -384,6 +385,29 @@ describe('Trusted Flow Runner & Trace Compiler Matrix (S-600)', () => {
 
             expect(res.status).toBe('failed');
             expect(res.error).toContain('Workspace is not trusted');
+        });
+
+        it('resolves workspace Python library imports at runtime via slate_run_flow (examples/flow_demo)', async () => {
+            const srcExample = path.resolve(__dirname, '..', 'examples', 'flow_demo');
+            const demoCopy = path.join(tmpDir, 'flow_demo');
+            fs.cpSync(srcExample, demoCopy, { recursive: true });
+
+            const server = new SlateMcpServer(demoCopy, undefined, { isTrusted: true });
+            try {
+                const res = await server.callTool('slate_run_flow', { flow: 'report', inputs: { score: 42 } });
+                expect(res.isError, res.content[0]?.text).toBe(false);
+                const parsed = JSON.parse(res.content[0].text) as {
+                    ok: boolean;
+                    status: string;
+                    flowOutputs?: Record<string, { json?: unknown; repr?: string }>;
+                    error?: string;
+                };
+                expect(parsed.ok, parsed.error).toBe(true);
+                expect(parsed.status).toBe('completed');
+                expect(String(parsed.flowOutputs?.text?.json ?? '')).toMatch(/!$/);
+            } finally {
+                server.close();
+            }
         });
     });
 });

@@ -6,23 +6,17 @@ export function scanLineForFinancialPii(line: string, lineNumber: number): PiiFi
     const cardRegex = /(?<![\d-])(?:\d[- ]?){12,18}\d(?![\d-])/g;
 
     for (const m of line.matchAll(ssnRegex)) {
-        findings.push({
-            rule: 'ssn',
-            match: m[0],
-            line: lineNumber,
-            column: (m.index ?? 0) + 1
-        });
+        if (m.index !== undefined) {
+            findings.push({ rule: 'ssn', match: m[0], line: lineNumber, column: m.index + 1 });
+        }
     }
 
     for (const m of line.matchAll(cardRegex)) {
         const raw = m[0].replace(/[- ]/g, '');
         if (isCardBrandPrefix(raw) && passesLuhnCheck(raw)) {
-            findings.push({
-                rule: 'credit_card',
-                match: m[0],
-                line: lineNumber,
-                column: (m.index ?? 0) + 1
-            });
+            if (m.index !== undefined) {
+                findings.push({ rule: 'credit_card', match: m[0], line: lineNumber, column: m.index + 1 });
+            }
         }
     }
 

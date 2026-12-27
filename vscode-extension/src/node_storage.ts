@@ -361,17 +361,11 @@ export function readNodeFromDiskSync(
     const codeRel = pairedCodeRelPath(nodeId, parsed.codeFile);
     const absCode = path.join(realRoot, ...codeRel.split('/'));
     let rawCode: string | undefined;
-    if (fs.existsSync(absCode)) {
+    try {
         assertSafePairedReadTargetSync(realRoot, absCode);
         rawCode = fs.readFileSync(absCode, 'utf8');
-    } else {
-        try {
-            if (fs.lstatSync(absCode).isSymbolicLink()) {
-                throw new Error(`Refusing to read through symlinked node file "${codeRel}".`);
-            }
-        } catch (err) {
-            if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
-        }
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
     }
     return hydratePairedNode(parsed, rawCode, defaultLanguage);
 }

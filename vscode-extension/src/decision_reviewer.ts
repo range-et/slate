@@ -353,6 +353,7 @@ async function fetchJsonWithTimeout(
         });
         const contentLen = Number(response.headers.get('content-length') ?? '0');
         if (Number.isFinite(contentLen) && contentLen > MAX_REVIEWER_RESPONSE_BYTES) {
+            await response.body?.cancel().catch(() => {});
             throw new Error(`Decision reviewer response exceeds ${MAX_REVIEWER_RESPONSE_BYTES} byte cap.`);
         }
         const reader = response.body?.getReader();

@@ -2,96 +2,102 @@
   "slate": 3,
   "name": "scanLineForLocalPaths",
   "language": "typescript",
-  "intent": "Scan one line for machine-local Windows or Unix user home directory paths.",
-  "contract": "Use for (const m of line.matchAll(...)). If line includes 'slate-pii-ignore', return []. Match Windows /[A-Za-z]:[\\\\/]+Users[\\\\/]+[^/\\\\\\s\"'<>|`]+/gi and Unix /(?:^|file:\\/\\/|[\\s\"'=(`:[,;])(\\/(?:Users|home)\\/[A-Za-z0-9._-]+)(?=[/\\s\"')`,;:\\]}]|$)/gi. Emit 'local_user_path' (1-based column of path start) unless isAllowlistedLocalPath(p).",
+  "intent": "Scan one line for Windows/Unix user home paths.",
+  "contract": "Use matchAll; no useless regex escapes; don't redeclare deps. If line.includes('slate-pii-ignore') return []. win=/(?<![A-Za-z0-9_])[A-Za-z]:[\\\\/]+Users[\\\\/]+[^/\\\\\\s\"'<>|`]+/gi: push [m.index!,m.index!+m[0].length] to winRanges, emit 'local_user_path' col=m.index!+1 unless isAllowlistedLocalPath(m[0]). unix=/(?:^|file:\\/\\/|[\\s\"'=(`:[,;])(\\/(?:Users|home)\\/[A-Za-z0-9._-]+)(?=[/\\s\"')`,;:\\]}]|$)/gi: p=m[1], pIdx=m.index!+m[0].length-p.length; skip if in winRanges or isAllowlistedLocalPath(p); emit col=pIdx+1.",
   "context": [
     "pii/PiiFinding",
     "pii/isAllowlistedLocalPath"
   ],
   "cases": [
     {
-      "name": "github_url_safe",
+      "name": "allowlisted_win",
       "inputs": {
-        "line": "https://github.com/users/range-et/projects/6",
+        "line": "C:\\Users\\dev\\a https://github.com/users/me/p",
         "lineNumber": 1
       },
       "expected": []
     },
     {
-      "name": "real_win",
+      "name": "ignored",
       "inputs": {
-        "line": "dir C:\\Users\\jdoe\\repo",
+        "line": "C:/Users/j/a slate-pii-ignore",
         "lineNumber": 2
       },
-      "expected": [
-        {
-          "rule": "local_user_path",
-          "match": "C:\\Users\\jdoe",
-          "line": 2,
-          "column": 5
-        }
-      ]
+      "expected": []
     },
     {
-      "name": "file_uri_unix",
+      "name": "real_and_fwd_win",
       "inputs": {
-        "line": "file:///home/jsmith/app",
+        "line": "C:\\Users\\j\\a C:/Users/k/b",
         "lineNumber": 3
       },
       "expected": [
         {
           "rule": "local_user_path",
-          "match": "/home/jsmith",
+          "match": "C:\\Users\\j",
           "line": 3,
-          "column": 8
+          "column": 1
+        },
+        {
+          "rule": "local_user_path",
+          "match": "C:/Users/k",
+          "line": 3,
+          "column": 14
         }
       ]
     },
     {
-      "name": "case_and_delim",
+      "name": "unix_uri_delim",
       "inputs": {
-        "line": "PATH=:/users/jdoe/bin",
+        "line": "file:///home/j/a P=:/users/k/b",
         "lineNumber": 4
       },
       "expected": [
         {
           "rule": "local_user_path",
-          "match": "/users/jdoe",
+          "match": "/home/j",
           "line": 4,
-          "column": 7
+          "column": 8
+        },
+        {
+          "rule": "local_user_path",
+          "match": "/users/k",
+          "line": 4,
+          "column": 21
         }
       ]
     }
   ],
   "check": [
     "test('scanLineForLocalPaths', () => {",
-    "    // github_url_safe",
-    "    expect(scanLineForLocalPaths(\"https://github.com/users/range-et/projects/6\", 1)).toEqual([]);",
+    "    const allowlisted = scanLineForLocalPaths(\"C:\\\\Users\\\\dev\\\\a https://github.com/users/me/p\", 1);",
+    "    expect(allowlisted).toEqual([]);",
     "",
-    "    // real_win",
-    "    expect(scanLineForLocalPaths(\"dir C:\\\\Users\\\\jdoe\\\\repo\", 2)).toEqual([",
-    "        { rule: \"local_user_path\", match: \"C:\\\\Users\\\\jdoe\", line: 2, column: 5 }",
+    "    const ignored = scanLineForLocalPaths(\"C:/Users/j/a slate-pii-ignore\", 2);",
+    "    expect(ignored).toEqual([]);",
+    "",
+    "    const realAndFwdWin = scanLineForLocalPaths(\"C:\\\\Users\\\\j\\\\a C:/Users/k/b\", 3);",
+    "    expect(realAndFwdWin).toEqual([",
+    "        { rule: 'local_user_path', match: \"C:\\\\Users\\\\j\", line: 3, column: 1 },",
+    "        { rule: 'local_user_path', match: \"C:/Users/k\", line: 3, column: 14 }",
     "    ]);",
     "",
-    "    // file_uri_unix",
-    "    expect(scanLineForLocalPaths(\"file:///home/jsmith/app\", 3)).toEqual([",
-    "        { rule: \"local_user_path\", match: \"/home/jsmith\", line: 3, column: 8 }",
-    "    ]);",
-    "",
-    "    // case_and_delim",
-    "    expect(scanLineForLocalPaths(\"PATH=:/users/jdoe/bin\", 4)).toEqual([",
-    "        { rule: \"local_user_path\", match: \"/users/jdoe\", line: 4, column: 7 }",
+    "    const unixUriDelim = scanLineForLocalPaths(\"file:///home/j/a P=:/users/k/b\", 4);",
+    "    expect(unixUriDelim).toEqual([",
+    "        { rule: 'local_user_path', match: \"/home/j\", line: 4, column: 8 },",
+    "        { rule: 'local_user_path', match: \"/users/k\", line: 4, column: 21 }",
     "    ]);",
     "});"
   ],
   "verification": {
     "nodeId": "pii/scanLineForLocalPaths",
     "state": "passed",
-    "timestamp": 1798339698459,
-    "sourceHash": "sha256:7901ae485fea13d68d82e5f1fc5589ac3097feabd2b82bfc3bbf07da808e552a",
+    "timestamp": 1798342146748,
+    "sourceHash": "sha256:9ae41eb095dce63c27b39345f2a1339e12f7c537ae3015cc9c23e40f9883f862",
     "pydanticValid": true,
     "testsPassed": 2,
-    "testsTotal": 2
+    "testsTotal": 2,
+    "retryCount": 1
   },
   "describedBy": "human",
   "locked": false,
@@ -99,5 +105,5 @@
   "modulePath": "pii_core.ts",
   "exported": true,
   "codeFile": "scanLineForLocalPaths.ts",
-  "codeHash": "sha256:7901ae485fea13d68d82e5f1fc5589ac3097feabd2b82bfc3bbf07da808e552a"
+  "codeHash": "sha256:9ae41eb095dce63c27b39345f2a1339e12f7c537ae3015cc9c23e40f9883f862"
 }
