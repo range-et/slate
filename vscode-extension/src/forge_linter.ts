@@ -284,25 +284,40 @@ function lineNumberAtOffset(text: string, offset: number): number {
     return line;
 }
 
-function isPythonDocstringExpr(node: SyntaxNode): boolean {
-    if (node.name === 'String' || node.name === 'ContinuedString') return true;
+const NON_DOCSTRING_PREFIX_RE = /^(?:[bBfF]|[rR][bBfF]|[bBfF][rR])/;
+
+/** True ONLY for plain Unicode string literals (and their parenthesized/implicit concatenations), rejecting bytes/f-strings. */
+function isPythonDocstringExpr(node: SyntaxNode, src: string): boolean {
+    if (node.name === 'String') {
+        return !NON_DOCSTRING_PREFIX_RE.test(src.slice(node.from, node.to));
+    }
+    if (node.name === 'ContinuedString') {
+        let count = 0;
+        for (let c: SyntaxNode | null = node.firstChild; c; c = c.nextSibling) {
+            if (c.name === 'Comment') continue;
+            if (!isPythonDocstringExpr(c, src)) return false;
+            count += 1;
+        }
+        return count > 0;
+    }
     if (node.name === 'ParenthesizedExpression') {
         const inner: SyntaxNode[] = [];
         for (let c: SyntaxNode | null = node.firstChild; c; c = c.nextSibling) {
             if (c.name !== '(' && c.name !== ')' && c.name !== 'Comment') inner.push(c);
         }
-        return inner.length === 1 && isPythonDocstringExpr(inner[0]);
+        return inner.length === 1 && isPythonDocstringExpr(inner[0], src);
     }
     return false;
 }
 
 /**
  * Use `@lezer/python` AST to split ONLY genuine leading top-level `from __future__ import ...`
- * statements (including multiline parenthesized imports, ignoring string literal interiors and
- * stopping immediately at the first non-future code statement so misplaced `from __future__`
- * statements stay in place and are still caught by Ruff/Python).
+ * statements (including multiline parenthesized imports and optional leading plain-Unicode
+ * module docstrings BEFORE any future import, rejecting bytes/f-strings and post-future strings,
+ * ignoring string literal interiors, and stopping immediately at the first non-future statement).
  */
 export function splitLeadingFutureImportsAst(raw: string): {
+    leadingDocstring?: { lines: string[]; origLines: number[] };
     futures: HoistedFutureStmt[];
     bodyEntries: Array<{ text: string; origLine: number }>;
     remaining: string;
@@ -315,15 +330,23 @@ export function splitLeadingFutureImportsAst(raw: string): {
     const tree = pythonParser.parse(`${normalized}\n`);
     const futures: HoistedFutureStmt[] = [];
     const hoistedLineNums = new Set<number>();
-    let seenDocstring = false;
+    let candidateDocstring: { lines: string[]; origLines: number[] } | undefined;
 
     for (let child: SyntaxNode | null = tree.topNode.firstChild; child; child = child.nextSibling) {
         if (child.name === 'Comment') continue;
-        // Python PEP 236 allows an optional module docstring (plain, continued, or parenthesized) before `from __future__`
-        if (!seenDocstring && child.name === 'ExpressionStatement') {
+        // Python PEP 236 allows an optional plain-Unicode module docstring ONLY BEFORE any `from __future__` import
+        if (!candidateDocstring && futures.length === 0 && child.name === 'ExpressionStatement') {
             const exprChild = child.firstChild;
-            if (exprChild && !exprChild.nextSibling && isPythonDocstringExpr(exprChild)) {
-                seenDocstring = true;
+            if (exprChild && !exprChild.nextSibling && isPythonDocstringExpr(exprChild, normalized)) {
+                const startLine = lineNumberAtOffset(normalized, child.from);
+                const endLine = lineNumberAtOffset(normalized, Math.max(child.from, child.to - 1));
+                const docLines: string[] = [];
+                const docOrigLines: number[] = [];
+                for (let ln = startLine; ln <= endLine && ln <= allLines.length; ln++) {
+                    docLines.push(allLines[ln - 1]);
+                    docOrigLines.push(ln);
+                }
+                candidateDocstring = { lines: docLines, origLines: docOrigLines };
                 continue;
             }
         }
@@ -351,6 +374,13 @@ export function splitLeadingFutureImportsAst(raw: string): {
         break;
     }
 
+    // Hoist the leading docstring along with `from __future__` so Ruff D100 still recognizes the module docstring at line 1
+    let leadingDocstring: { lines: string[]; origLines: number[] } | undefined;
+    if (candidateDocstring && futures.length > 0) {
+        leadingDocstring = candidateDocstring;
+        for (const ln of candidateDocstring.origLines) hoistedLineNums.add(ln);
+    }
+
     const bodyEntries: Array<{ text: string; origLine: number }> = [];
     for (let i = 0; i < allLines.length; i++) {
         if (!hoistedLineNums.has(i + 1)) {
@@ -363,6 +393,7 @@ export function splitLeadingFutureImportsAst(raw: string): {
         }
     }
     return {
+        ...(leadingDocstring ? { leadingDocstring } : {}),
         futures,
         bodyEntries,
         remaining: bodyEntries.map(e => e.text).join('\n').trim(),
@@ -425,11 +456,13 @@ export function buildPythonLintHarness(
     // statements (including multiline `from __future__ import (...)`) are hoisted while string
     // interiors and misplaced `from __future__` statements remain intact for Ruff/Python to check.
     let candidateBodyEntries: Array<{ text: string; origLine: number }>;
+    let hoistedCandidateDocstring: { lines: string[]; origLines: number[] } | undefined;
     let hasHoistedCandidateFuture = false;
     if (node.kind === 'prelude') {
         const split = splitLeadingFutureImportsAst(rawCandidateText);
         if (split.futures.length > 0) {
             hasHoistedCandidateFuture = true;
+            hoistedCandidateDocstring = split.leadingDocstring;
             for (const f of split.futures) addFutureStmt(f, true);
         }
         candidateBodyEntries = split.bodyEntries;
@@ -575,6 +608,12 @@ export function buildPythonLintHarness(
         }
     };
 
+    if (hoistedCandidateDocstring) {
+        for (let i = 0; i < hoistedCandidateDocstring.lines.length; i++) {
+            preambleLines.push(hoistedCandidateDocstring.lines[i]);
+            candidateLineMap.set(preambleLines.length, hoistedCandidateDocstring.origLines[i]);
+        }
+    }
     if (futureStmtsByKey.size > 0) {
         const sortedKeys = [...futureStmtsByKey.keys()].sort();
         for (const key of sortedKeys) {

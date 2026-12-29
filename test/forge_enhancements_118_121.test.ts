@@ -1046,6 +1046,21 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
             await expect(batchForgeWorkspace({
                 workspaceRoot: ws,
                 nodeIds: ['a'],
+                mode: 'bogus' as any,
+                isTrusted: true,
+            })).rejects.toThrow(/Invalid forge mode/i);
+
+            await expect(batchForgeWorkspace({
+                workspaceRoot: ws,
+                nodeIds: ['a'],
+                overwrite: true,
+                signature: '   ',
+                isTrusted: true,
+            })).rejects.toThrow(/must be a non-empty string/i);
+
+            await expect(batchForgeWorkspace({
+                workspaceRoot: ws,
+                nodeIds: ['a'],
                 patchInstructions: 'Forgot mode: patch',
                 isTrusted: true,
             })).rejects.toThrow(/patchInstructions.*requires mode="patch"/i);
@@ -1373,6 +1388,14 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
                 order: 0,
                 code: ['@property', 'def value(self) -> int:', '    return self._val'],
             });
+            // Explicitly ordered method with higher `order` (exercises `leftHasOrder && rightHasOrder && left.order !== right.order`)
+            const pyReset = makeNode({
+                name: 'reset',
+                language: 'python',
+                classOwner: 'pkg/PyCounter',
+                order: 1,
+                code: ['def reset(self) -> None:', '    self._val = 0'],
+            });
             // Unordered `@value.setter` whose ID (`set_value`) sorts alphabetically BEFORE `value` must still emit AFTER `order: 0` getter
             const pySetter = makeNode({
                 name: 'set_value',
@@ -1392,6 +1415,7 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
                 new Map([
                     ['pkg/PyCounter', pyCls],
                     ['pkg/PyCounter/set_value', pySetter],
+                    ['pkg/PyCounter/reset', pyReset],
                     ['pkg/PyCounter/value', pyGetter],
                     ['pkg/PyCounter/ping', pyMeth],
                 ]),
@@ -1742,8 +1766,9 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
                     const helperDep = makeNode({ name: 'helper', code: ['def helper(x: int) -> int:', '    return x'] });
                     const h = buildPythonLintHarness(prelNode, 'ops/_prelude', new Map([['ops/helper', helperDep]]));
                     const hLines = h.source.split('\n');
-                    // First lines of harness must be the intact future statement (even with parenthesized/continued docstrings!)
-                    expect(hLines.slice(0, futureLines.length)).toEqual(futureLines);
+                    // Leading module docstring (when present) stays at line 1 BEFORE `from __future__` (Ruff D100 + PEP 236 compliant)
+                    const expectedHeader = [...(docstringLines ?? []), ...futureLines];
+                    expect(hLines.slice(0, expectedHeader.length)).toEqual(expectedHeader);
                     // Every body assignment line remaps via `candidateLineMap` to its exact 1-based original line
                     const lastAssign = `VAL_${bodyCount - 1} = ${bodyCount - 1}`;
                     const expectedOrigLine = fullLines.indexOf(lastAssign) + 1;
@@ -1751,9 +1776,14 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
                     expect(harnessRow).toBeGreaterThan(0);
                     expect(h.candidateLineMap?.get(harnessRow)).toBe(expectedOrigLine);
 
-                    // Misplaced `from __future__` after a real assignment must NEVER be hoisted
+                    // Misplaced `from __future__` after a real assignment, bytes literal `(b"...")`, f-string `f"..."`, or post-future string must NEVER be hoisted
                     const badRaw = ['X = 1', ...futureLines].join(eol);
                     expect(splitLeadingFutureImportsAst(badRaw).futures).toEqual([]);
+                    expect(splitLeadingFutureImportsAst(['(b"notes")', ...futureLines].join(eol)).futures).toEqual([]);
+                    expect(splitLeadingFutureImportsAst(['(f"notes")', ...futureLines].join(eol)).futures).toEqual([]);
+                    expect(splitLeadingFutureImportsAst(['"a" b"b"', ...futureLines].join(eol)).futures).toEqual([]);
+                    const postFutureDoc = ['from __future__ import annotations', '"not a docstring"', 'from __future__ import generator_stop'].join(eol);
+                    expect(splitLeadingFutureImportsAst(postFutureDoc).futures).toHaveLength(1);
                 },
             ),
             { seed: 20261229, numRuns: 50 },

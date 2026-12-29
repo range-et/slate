@@ -23,12 +23,10 @@ export function isRetryableFsError(err: unknown): boolean {
 }
 
 async function withFsRetry<T>(operation: () => Promise<T>): Promise<T> {
-    let lastErr: unknown;
-    for (let attempt = 0; attempt <= FS_RETRY_DELAYS_MS.length; attempt++) {
+    for (let attempt = 0; ; attempt++) {
         try {
             return await operation();
         } catch (err) {
-            lastErr = err;
             if (isRetryableFsError(err) && attempt < FS_RETRY_DELAYS_MS.length) {
                 await sleepMs(FS_RETRY_DELAYS_MS[attempt]);
                 continue;
@@ -36,7 +34,6 @@ async function withFsRetry<T>(operation: () => Promise<T>): Promise<T> {
             throw err;
         }
     }
-    throw lastErr;
 }
 
 /** Read a UTF-8 file with bounded backoff retries on transient Windows FS errors. */
