@@ -959,7 +959,7 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
         expect(kindBad.diagnostics.join(' ')).toMatch(/kind/i);
         expect(pyAdapter.validateForgeCandidate(kindTarget, { implementation: 'def combine(x: int, /, *items: int, **opts: int) -> int:\n    return x' }).valid).toBe(true);
 
-        // 4. Dropped or altered param.default rejected
+        // 4. Dropped or altered param.default rejected; benign whitespace reformatting accepted; string content preserved
         const defTarget = parseTarget('def calc(x: int, tax: int = 0) -> int:\n    pass');
         const defDrop = pyAdapter.validateForgeCandidate(defTarget, { implementation: 'def calc(x: int, tax: int) -> int:\n    return x + tax' });
         expect(defDrop.valid).toBe(false);
@@ -968,6 +968,12 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
         expect(defAlter.valid).toBe(false);
         expect(defAlter.diagnostics.join(' ')).toMatch(/default/i);
         expect(pyAdapter.validateForgeCandidate(defTarget, { implementation: 'def calc(x: int, tax: int = 0) -> int:\n    return x + tax' }).valid).toBe(true);
+
+        const tupleDefTarget = parseTarget('def pair(pt: tuple[int, int] = (1,2), label: str = "(1,2)") -> int:\n    pass');
+        expect(pyAdapter.validateForgeCandidate(tupleDefTarget, { implementation: 'def pair(pt: tuple[int, int] = (1, 2), label: str = "(1,2)") -> int:\n    return pt[0]' }).valid).toBe(true);
+        const strSpaceMismatch = pyAdapter.validateForgeCandidate(tupleDefTarget, { implementation: 'def pair(pt: tuple[int, int] = (1, 2), label: str = "(1, 2)") -> int:\n    return pt[0]' });
+        expect(strSpaceMismatch.valid).toBe(false);
+        expect(strSpaceMismatch.diagnostics.join(' ')).toMatch(/default/i);
 
         // 5. Prose ellipsis `def fn(...)` does not trigger false signature mismatch
         expect(detectContractSignatureMismatch(
@@ -1033,16 +1039,43 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
         }
     }, 30_000);
 
-    it('passes overridden signature (not stale disk signature) to decision reviewer on review and tie-break calls', async () => {
+    it('passes overridden signature (not stale disk signature) to decision reviewer, applies tie-break winner selection, and surfaces preForgeWarnings', async () => {
         const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-reviewer-sig-'));
         const seenSignatures: string[] = [];
-        const llm = await startFakeLlmServer(() => [
-            '### Implementation',
-            '```python',
-            'def add_bonus(x: int, bonus: int = 0) -> int:',
-            '    return x + bonus',
-            '```',
-        ].join('\n'));
+        let reqIdx = 0;
+        const llm = await startFakeLlmServer(() => {
+            reqIdx += 1;
+            if (reqIdx === 1) {
+                return [
+                    '### Implementation',
+                    '```python',
+                    'def add_bonus(x: int, bonus: int = 0) -> int:',
+                    '    return x + bonus',
+                    '```',
+                ].join('\n');
+            }
+            if (reqIdx === 2) {
+                return [
+                    '### Implementation',
+                    '```python',
+                    'def add_bonus(x: int, bonus: int = 0) -> int:',
+                    '    return bonus + x',
+                    '```',
+                ].join('\n');
+            }
+            return [
+                '### Implementation',
+                '```python',
+                'def warn_fn(x: int) -> int:',
+                '    return x + 1',
+                '```',
+                '### Unit Check',
+                '```python',
+                'def test_warn_fn():',
+                '    assert warn_fn(2) == 3',
+                '```',
+            ].join('\n');
+        });
         const mockReviewer: ResolvedDecisionReviewer = {
             when: 'always',
             minConfidence: 0.7,
@@ -1052,7 +1085,9 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
                     seenSignatures.push(state.signature);
                     return questions.map(q => ({
                         questionId: q.id,
-                        answer: q.id === 'winner' ? q.choices[0] : (q.choices.includes('yes') ? 'yes' : 'none'),
+                        answer: q.id === 'best_candidate'
+                            ? q.choices[1]
+                            : (q.choices.includes('yes') ? 'yes' : 'none'),
                         probability: 0.95,
                     }));
                 },
@@ -1077,6 +1112,12 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
                 check: ['def test_add_bonus():', '    assert add_bonus(5) == 5'],
                 code: ['def add_bonus(x: int) -> int:', '    return x'],
             }), 'python');
+            await writePairedNodeToDisk(ws, 'warn_fn', makeNode({
+                name: 'warn_fn',
+                intent: 'Increment x',
+                contract: 'Implement def warn_fn(x: int, extra_arg: int = 0) -> int returning x + 1',
+                code: ['def warn_fn(x: int) -> int:', '    pass'],
+            }), 'python');
 
             const res = await batchForgeWorkspace({
                 workspaceRoot: ws,
@@ -1089,10 +1130,24 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
                 isTrusted: true,
             });
             expect(res.forgedCount, JSON.stringify(res.results)).toBe(1);
+            expect(res.results[0].tieBreak?.applied).toBe(true);
+            expect(res.results[0].tieBreak?.winnerId).toBe('B');
             expect(seenSignatures.length).toBeGreaterThanOrEqual(2);
             for (const sig of seenSignatures) {
                 expect(sig).toContain('bonus: int = 0');
             }
+            const mergedBonus = await readNodeFromDisk(ws, 'add_bonus', 'python');
+            expect(mergedBonus.node.code.join('\n')).toContain('return bonus + x');
+
+            // Verify preForgeWarnings plumbing when contract declares an extra param not in disk stub
+            const warnRes = await batchForgeWorkspace({
+                workspaceRoot: ws,
+                nodeIds: ['warn_fn'],
+                isTrusted: true,
+            });
+            expect(warnRes.forgedCount, JSON.stringify(warnRes.results)).toBe(1);
+            expect(warnRes.results[0].warnings?.join(' ')).toContain('extra_arg');
+            expect(warnRes.advisories?.join(' ')).toContain('extra_arg');
         } finally {
             await llm.close();
             await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
@@ -1133,9 +1188,68 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
         const [targetImpRow] = [...hWithDep.targetImportLines];
         expect(depLines[targetImpRow - 1]).toBe('import os');
 
-        // Prelude candidate itself containing `from __future__` must NOT have `from typing import Any` prepended above it
-        const hPrelCand = buildPythonLintHarness(preludeDep, 'pkg/_prelude');
-        expect(hPrelCand.source.split('\n')[0]).toBe('from __future__ import annotations');
+        // Prelude candidate itself containing `from __future__` retains sibling prelude deps AND remaps lines via candidateLineMap
+        const siblingLimits = makeNode({
+            name: 'z_limits',
+            kind: 'prelude',
+            code: ['LIMIT = 10'],
+        });
+        const futurePreludeCand = makeNode({
+            name: '_prelude',
+            kind: 'prelude',
+            code: ['from __future__ import annotations', '', 'def default_limit() -> int:', '    return LIMIT * 2'],
+        });
+        const hPrelCand = buildPythonLintHarness(futurePreludeCand, 'ops/_prelude', new Map([['ops/z_limits', siblingLimits]]));
+        const hPrelLines = hPrelCand.source.split('\n');
+        expect(hPrelLines[0]).toBe('from __future__ import annotations');
+        const depLimitRow = hPrelLines.findIndex(l => l.trim() === 'LIMIT = 10') + 1;
+        const returnLimitRow = hPrelLines.findIndex(l => l.includes('return LIMIT * 2')) + 1;
+        expect(depLimitRow).toBeGreaterThan(1);
+        expect(returnLimitRow).toBeGreaterThan(depLimitRow);
+        expect(hPrelCand.candidateLineMap?.get(returnLimitRow)).toBe(4);
+        const prelRuff = parseRuffJsonOutput(JSON.stringify([
+            { code: 'F401', message: 'dep noise', location: { row: depLimitRow, column: 1 } },
+            { code: 'E999', message: 'real hit', location: { row: returnLimitRow, column: 5 } },
+        ]), hPrelCand.candidateStartLine, hPrelCand.candidateEndLine, hPrelCand.targetImportLines, hPrelCand.candidateLineMap);
+        expect(prelRuff.diagnostics).toEqual([{ tool: 'ruff', line: 4, column: 5, code: 'E999', message: 'real hit' }]);
+        const prelMypy = parseMypyOutput(
+            `prel.py:${depLimitRow}: error: dep noise [misc]\nprel.py:${returnLimitRow}: error: real hit [misc]\n`,
+            hPrelCand.candidateStartLine,
+            hPrelCand.candidateEndLine,
+            'prel.py',
+            undefined,
+            hPrelCand.targetImportLines,
+            hPrelCand.candidateLineMap,
+        );
+        expect(prelMypy).toEqual([{ tool: 'mypy', line: 4, code: 'misc', message: 'real hit' }]);
+
+        // Class frame candidate appends owned methods AFTER candidateEndLine so class imports used by owned methods do not false-fail F401
+        const clsFrame = makeNode({
+            name: 'Loader',
+            kind: 'class',
+            imports: ['from pathlib import Path', 'import os'],
+            code: ['class Loader:', '    root: str'],
+        });
+        const clsMethod = makeNode({
+            name: 'load',
+            classOwner: 'pkg/Loader',
+            code: ['def load(self, p: Path) -> str:', '    return str(p)'],
+        });
+        const { collectExpandedDependencies } = await import('../vscode-extension/src/verification_runner');
+        const expandedCls = collectExpandedDependencies('pkg/Loader', clsFrame, new Map([['pkg/Loader', clsFrame], ['pkg/Loader/load', clsMethod]]));
+        expect(expandedCls.dependencies.has('pkg/Loader/load')).toBe(true);
+        const hCls = buildPythonLintHarness(clsFrame, 'pkg/Loader', expandedCls.dependencies);
+        const hClsLines = hCls.source.split('\n');
+        const loadRow = hClsLines.findIndex(l => l.includes('def load(self, p: Path) -> str:')) + 1;
+        expect(loadRow).toBeGreaterThan(hCls.candidateEndLine);
+        // Diagnostics inside appended owned method (after candidateEndLine) are filtered out
+        expect(parseRuffJsonOutput(
+            JSON.stringify([{ code: 'E999', message: 'owned method noise', location: { row: loadRow, column: 5 } }]),
+            hCls.candidateStartLine,
+            hCls.candidateEndLine,
+            hCls.targetImportLines,
+            hCls.candidateLineMap,
+        ).diagnostics).toEqual([]);
 
         // 3. Target node.imports F401/mypy errors reported with line=0, while synthetic dep imports and module-level isort (I001/I002/E402) are excluded
         const depWithImport = makeNode({

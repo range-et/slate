@@ -964,6 +964,40 @@ export class PythonSemanticProvider implements SemanticProvider {
     }
 }
 
+/**
+ * Canonicalize a Python parameter default expression using Lezer tokens so benign spacing
+ * reformats (e.g. `(1,2)` vs `(1, 2)`) match while preserving string literal contents verbatim
+ * and distinguishing absent defaults from explicit defaults.
+ */
+function normalizePythonDefaultExpr(raw: string | null | undefined): string {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) return '';
+    const prefix = '_x = ';
+    const src = `${prefix}${trimmed}\n`;
+    const tree = pythonParser.parse(src);
+    const tokens: string[] = [];
+    const walk = (node: SyntaxNode): void => {
+        if (node.to <= prefix.length) return;
+        if (node.name === 'Comment') return;
+        if (node.name === 'String' || node.name === 'FormatString') {
+            tokens.push(src.slice(node.from, node.to));
+            return;
+        }
+        if (!node.firstChild) {
+            if (node.from >= prefix.length) {
+                const text = src.slice(node.from, node.to).trim();
+                if (text) tokens.push(text);
+            }
+            return;
+        }
+        for (let child: SyntaxNode | null = node.firstChild; child; child = child.nextSibling) {
+            walk(child);
+        }
+    };
+    walk(tree.topNode);
+    return tokens.join(' ');
+}
+
 export class PythonLanguageAdapter extends BaseLanguageAdapter {
     readonly language = 'python' as const;
     readonly displayName = 'Python';
@@ -1806,7 +1840,7 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
                         if ((gp.kind ?? 'keyword') !== (tp.kind ?? 'keyword')) {
                             diagnostics.push(`Candidate parameter "${tp.name}" kind "${gp.kind ?? 'keyword'}" does not match target "${tp.kind ?? 'keyword'}".`);
                         }
-                        if ((gp.default ?? '').trim() !== (tp.default ?? '').trim()) {
+                        if (normalizePythonDefaultExpr(gp.default) !== normalizePythonDefaultExpr(tp.default)) {
                             diagnostics.push(`Candidate parameter "${tp.name}" default value "${gp.default ?? ''}" does not match target "${tp.default ?? ''}".`);
                         }
                         if ((gp.annotation ?? '').trim() !== (tp.annotation ?? '').trim()) {

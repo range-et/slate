@@ -4328,9 +4328,10 @@ export class SlateMcpServer {
         for (const nodeId of uniqueIds) {
             const nodeRelPath = pathForNodeId(nodeId);
             this.assertSafePath(nodeRelPath, NODES_DIR);
-            const diskSnapshot = shouldWrite ? await this.snapshotNodeDiskState(nodeId) : null;
+            let diskSnapshot: Awaited<ReturnType<SlateMcpServer['snapshotNodeDiskState']>> | null = null;
             let hydrated;
             try {
+                diskSnapshot = shouldWrite ? await this.snapshotNodeDiskState(nodeId) : null;
                 hydrated = await readNodeFromDisk(this.workspaceRoot, nodeId, defaultLanguage);
             } catch (err) {
                 const code = (err as NodeJS.ErrnoException)?.code;

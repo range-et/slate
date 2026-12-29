@@ -714,4 +714,81 @@ describe('Phase 1: Direct-edit workflow, slate_verify_node, and upgraded slate_s
             await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
         }
     }, 30_000);
+
+    it('validates toolVerifyNode arguments, isolates per-node read errors in multi-node batches, rejects failing prose rubrics, and covers Python/TS decorator-argument branches', async () => {
+        const ws = await makeTempWorkspace('python');
+        try {
+            await writePairedNodeToDisk(ws, 'ops/good', makeNode({
+                name: 'good',
+                cases: [{ inputs: { x: 2 }, expected: 3 }],
+                code: ['def good(x: int) -> int:', '    return x + 1'],
+            }), 'python');
+            await writePairedNodeToDisk(ws, 'docs/bad_prose', makeNode({
+                name: 'bad_prose',
+                language: 'prose',
+                contract: 'min_words: 5; forbidden: TBD',
+                code: ['TBD short'],
+            }), 'python');
+            // Create a directory at `slate/nodes/ops/unreadable.json` so reading it fails with EISDIR (real FS read error)
+            await fs.mkdir(path.join(ws, 'slate', 'nodes', 'ops', 'unreadable.json'), { recursive: true });
+
+            const server = new SlateMcpServer(ws, undefined, { isTrusted: true });
+
+            // 1. Argument validation error branches
+            for (const badArgs of [
+                {},
+                { nodeId: '' },
+                { nodeId: 123 },
+                { nodeIds: 'ops/good' },
+                { nodeIds: [''] },
+                { nodeId: 'ops/good', write: 'yes' },
+                { nodeId: 'ops/good', lint: 'no' },
+                { nodeId: 'ops/good', timeoutMs: 0 },
+                { nodeId: 'ops/good', timeoutMs: 1.5 },
+                { nodeId: 'ops/good', validateCall: 'invalid' },
+            ]) {
+                const res = await server.callTool('slate_verify_node', badArgs as Record<string, unknown>);
+                expect(res.isError, JSON.stringify(badArgs)).toBe(true);
+            }
+
+            // 2. Missing node returns per-node failure
+            const missingRes = JSON.parse((await server.callTool('slate_verify_node', { nodeId: 'ops/missing' })).content[0].text);
+            expect(missingRes.ok).toBe(false);
+            expect(missingRes.results[0].diagnostics.join(' ')).toMatch(/does not exist/i);
+
+            // 3. Failing prose rubric returns ok:false and zero writes
+            const proseJsonPath = path.join(ws, 'slate', 'nodes', 'docs', 'bad_prose.json');
+            const proseBefore = await fs.readFile(proseJsonPath, 'utf8');
+            const badProseRes = JSON.parse((await server.callTool('slate_verify_node', { nodeId: 'docs/bad_prose' })).content[0].text);
+            expect(badProseRes.ok).toBe(false);
+            expect(badProseRes.results[0].written).toBe(false);
+            expect(await fs.readFile(proseJsonPath, 'utf8')).toBe(proseBefore);
+
+            // 4. Multi-node batch isolates unreadable node (EISDIR in snapshotNodeDiskState) without aborting subsequent nodes
+            const batchRes = JSON.parse((await server.callTool('slate_verify_node', { nodeIds: ['ops/unreadable', 'ops/good'] })).content[0].text);
+            expect(batchRes.ok).toBe(false);
+            expect(batchRes.verified).toBe(1);
+            expect(batchRes.failed).toBe(1);
+            expect(batchRes.results.find((r: any) => r.nodeId === 'ops/unreadable').ok).toBe(false);
+            expect(batchRes.results.find((r: any) => r.nodeId === 'ops/good').ok).toBe(true);
+            expect(batchRes.results.find((r: any) => r.nodeId === 'ops/good').written).toBe(true);
+
+            // 5. Python & TS validateNodeDecorators branches (lambda, dunder arg, dotted safe, bare, invalid syntax)
+            const { getLanguageAdapter } = await import('../vscode-extension/src/language_adapter');
+            const pyAdapter = getLanguageAdapter('python');
+            const tsAdapter = getLanguageAdapter('typescript');
+
+            expect(pyAdapter.validateNodeDecorators('@safe(lambda x: x)\ndef f(x: int) -> int:\n    return x').join(' ')).toMatch(/lambda/i);
+            expect(pyAdapter.validateNodeDecorators('@safe(obj.__class__)\ndef f(x: int) -> int:\n    return x').join(' ')).toMatch(/dunder/i);
+            expect(pyAdapter.validateNodeDecorators('@(1 + 2)\ndef f(x: int) -> int:\n    return x').join(' ')).toMatch(/Arbitrary expressions are refused/i);
+            expect(pyAdapter.validateNodeDecorators('@functools.lru_cache(maxsize=16)\ndef f(x: int) -> int:\n    return x')).toEqual([]);
+            expect(pyAdapter.validateNodeDecorators('@staticmethod\ndef f(x: int) -> int:\n    return x')).toEqual([]);
+
+            expect(tsAdapter.validateNodeDecorators('@log((() => 1)())\nfoo(x: number): number { return x; }', { isMethod: true }).length).toBeGreaterThan(0);
+            expect(tsAdapter.validateNodeDecorators('@obj.__proto__\nfoo(x: number): number { return x; }', { isMethod: true }).join(' ')).toMatch(/dunder/i);
+            expect(tsAdapter.validateNodeDecorators('@safe.dec(1)\nfoo(x: number): number { return x; }', { isMethod: true })).toEqual([]);
+        } finally {
+            await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
+        }
+    }, 30_000);
 });

@@ -2080,7 +2080,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                 sigOverride = resolveSignatureOverride(options.signature, node, unit, canonicalLang);
             }
             const preForgeWarnings: string[] = [];
-            if (!options.signature && options.overwrite === true) {
+            if (!options.signature) {
                 const sigWarn = detectContractSignatureMismatch(req.nodeId, node.name, node.contract, unit.params, canonicalLang);
                 if (sigWarn) preForgeWarnings.push(sigWarn);
             }

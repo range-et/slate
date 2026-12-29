@@ -82,6 +82,8 @@ export interface PythonLintHarness {
     source: string;
     candidateStartLine: number;
     candidateEndLine: number;
+    /** Optional exact map of 1-based harness line -> 1-based candidate line (used when prelude `from __future__` lines are hoisted above dependencies). */
+    candidateLineMap?: ReadonlyMap<number, number>;
     /** 1-based harness line numbers holding target `node.imports` so Ruff/mypy import errors (e.g. F401) are reported. */
     targetImportLines: ReadonlySet<number>;
     stdinFilename: string;
@@ -309,40 +311,39 @@ export function buildPythonLintHarness(
     });
 
     const rawCandidateLines = codeLines(codeText(node));
-    const candidateLineCount = Math.max(1, rawCandidateLines.length);
-
-    // If the candidate itself is a prelude containing `from __future__`, emit it at line 1
-    // without prepending synthetic `from typing import Any` above it (avoids Python SyntaxError).
-    if (node.kind === 'prelude' && rawCandidateLines.some(l => l === l.trimStart() && FUTURE_IMPORT_RE.test(l.trim()))) {
-        const targetFutureLines: string[] = [];
-        const targetNormalLines: string[] = [];
-        for (const imp of node.imports) {
-            const t = imp.trim();
-            if (!t) continue;
-            if (FUTURE_IMPORT_RE.test(t)) targetFutureLines.push(t);
-            else targetNormalLines.push(t);
-        }
-        const prefixLines = [...targetFutureLines];
-        const targetImportLines = new Set<number>();
-        const bodyStart = prefixLines.length + 1;
-        const suffixStart = bodyStart + candidateLineCount;
-        for (let i = 0; i < targetNormalLines.length; i++) {
-            targetImportLines.add(suffixStart + i);
-        }
-        const sourceLines = [...prefixLines, ...rawCandidateLines, ...targetNormalLines];
-        return {
-            source: `${sourceLines.join('\n')}\n`,
-            candidateStartLine: bodyStart,
-            candidateEndLine: bodyStart + candidateLineCount - 1,
-            targetImportLines,
-            stdinFilename,
-        };
-    }
-
     const futureImports = new Set<string>();
     const targetNormalImports: string[] = [];
     const targetNormalSet = new Set<string>();
     const depOnlyNormalImports = new Set<string>();
+
+    // For prelude candidates containing top-level `from __future__` lines, hoist those lines into
+    // `futureImports` while recording their exact original 1-based candidate line numbers so all
+    // sibling preludes, dependency stubs, and `from typing import Any` stay in scope without SyntaxError.
+    const hoistedCandidateFutures = new Map<string, number>();
+    let candidateBodyEntries: Array<{ text: string; origLine: number }>;
+    if (node.kind === 'prelude' && rawCandidateLines.some(l => l === l.trimStart() && FUTURE_IMPORT_RE.test(l.trim()))) {
+        candidateBodyEntries = [];
+        for (let i = 0; i < rawCandidateLines.length; i++) {
+            const line = rawCandidateLines[i];
+            if (line === line.trimStart() && FUTURE_IMPORT_RE.test(line.trim())) {
+                const trimmed = line.trim();
+                futureImports.add(trimmed);
+                if (!hoistedCandidateFutures.has(trimmed)) {
+                    hoistedCandidateFutures.set(trimmed, i + 1);
+                }
+            } else {
+                candidateBodyEntries.push({ text: line, origLine: i + 1 });
+            }
+        }
+        // Drop leading blank separator lines right after hoisted `from __future__` while preserving origLine numbers
+        while (candidateBodyEntries.length > 0 && candidateBodyEntries[0].text.trim() === '') {
+            candidateBodyEntries.shift();
+        }
+    } else {
+        candidateBodyEntries = rawCandidateLines.map((text, idx) => ({ text, origLine: idx + 1 }));
+    }
+    const candidateBodyLines = candidateBodyEntries.map(e => e.text);
+    const candidateBodyLineCount = Math.max(1, candidateBodyLines.length);
 
     for (const imp of node.imports) {
         const trimmed = imp.trim();
@@ -446,9 +447,10 @@ export function buildPythonLintHarness(
         depOnlyNormalImports.add('from typing import Any');
     }
 
-    // Build preamble line-by-line so `targetImportLines` records exact 1-based line numbers.
+    // Build preamble line-by-line so `targetImportLines` and `candidateLineMap` record exact 1-based line numbers.
     const preambleLines: string[] = [];
     const targetImportLines = new Set<number>();
+    const candidateLineMap = new Map<number, number>();
     const appendSection = (linesToAdd: readonly string[], trackAsTargetImport = false): void => {
         if (linesToAdd.length === 0) return;
         if (preambleLines.length > 0) preambleLines.push('');
@@ -461,7 +463,14 @@ export function buildPythonLintHarness(
     };
 
     if (futureImports.size > 0) {
-        appendSection([...futureImports].sort(), false);
+        const sortedFutures = [...futureImports].sort();
+        appendSection(sortedFutures, false);
+        for (let i = 0; i < sortedFutures.length; i++) {
+            const origLine = hoistedCandidateFutures.get(sortedFutures[i]);
+            if (origLine !== undefined) {
+                candidateLineMap.set(i + 1, origLine);
+            }
+        }
     }
     // Emit target + dependency normal imports as one contiguous block (no synthetic blank line
     // between them) while tracking only `targetNormalImports` rows in `targetImportLines`.
@@ -512,7 +521,7 @@ export function buildPythonLintHarness(
             : [ownerHeaderBlock, ...(ownerSiblingBlocks.length > 0 ? [ownerSiblingBlocks.join('\n\n')] : [])].join('\n');
         appendSection(classPrefix.split('\n'), false);
         const needsBlankLineBeforeMethod = ownerHasBodyLines || ownerSiblingBlocks.length > 0;
-        const indentedCandidate = indentBlock(rawCandidateLines.join('\n'), 4);
+        const indentedCandidate = indentBlock(candidateBodyLines.join('\n'), 4);
         if (needsBlankLineBeforeMethod) {
             candidateStartLine = preambleLines.length + 2;
             fullSource = `${preambleLines.join('\n')}\n\n${indentedCandidate}\n`;
@@ -520,20 +529,43 @@ export function buildPythonLintHarness(
             candidateStartLine = preambleLines.length + 1;
             fullSource = `${preambleLines.join('\n')}\n${indentedCandidate}\n`;
         }
+    } else if (candidateBodyEntries.length === 0) {
+        candidateStartLine = 1;
+        fullSource = preambleLines.length > 0 ? `${preambleLines.join('\n')}\n` : '\n';
     } else if (preambleLines.length > 0) {
-        // Two blank lines between preamble and top-level function (PEP 8 / Ruff E302 clean)
+        // Two blank lines between preamble and top-level function/class (PEP 8 / Ruff E302 clean)
         candidateStartLine = preambleLines.length + 3;
-        fullSource = `${preambleLines.join('\n')}\n\n\n${rawCandidateLines.join('\n')}\n`;
+        fullSource = `${preambleLines.join('\n')}\n\n\n${candidateBodyLines.join('\n')}\n`;
     } else {
         candidateStartLine = 1;
-        fullSource = `${rawCandidateLines.join('\n')}\n`;
+        fullSource = `${candidateBodyLines.join('\n')}\n`;
     }
 
-    const candidateEndLine = candidateStartLine + candidateLineCount - 1;
+    for (let i = 0; i < candidateBodyEntries.length; i++) {
+        candidateLineMap.set(candidateStartLine + i, candidateBodyEntries[i].origLine);
+    }
+    const candidateEndLine = candidateStartLine + candidateBodyLineCount - 1;
+
+    // For class frame candidates (`kind: 'class'`), append owned methods indented inside the class
+    // body AFTER `candidateEndLine` (outside candidateLineMap) so class-level imports referenced
+    // only in owned method annotations/bodies do not trigger false Ruff `F401` diagnostics.
+    if (node.kind === 'class' && !ownerId) {
+        const ownMethods = ownerMethodsByClass.get(nodeId) ?? [];
+        if (ownMethods.length > 0) {
+            const methodBlocks = ownMethods
+                .map(m => indentBlock(codeText(m).trim(), 4))
+                .filter(Boolean);
+            if (methodBlocks.length > 0) {
+                fullSource = `${fullSource.replace(/\n+$/, '')}\n\n${methodBlocks.join('\n\n')}\n`;
+            }
+        }
+    }
+
     return {
         source: fullSource,
         candidateStartLine,
         candidateEndLine,
+        ...(hoistedCandidateFutures.size > 0 ? { candidateLineMap } : {}),
         targetImportLines,
         stdinFilename,
     };
@@ -549,6 +581,7 @@ export function parseRuffJsonOutput(
     candidateStartLine: number,
     candidateEndLine: number,
     targetImportLines?: ReadonlySet<number>,
+    candidateLineMap?: ReadonlyMap<number, number>,
 ): { diagnostics: ForgeLintDiagnostic[]; parseError?: string } {
     const trimmed = stdout.trim();
     if (!trimmed) return { diagnostics: [] };
@@ -570,7 +603,10 @@ export function parseRuffJsonOutput(
         const rec = item as Record<string, unknown>;
         const loc = rec.location as { row?: unknown; column?: unknown } | undefined;
         const row = typeof loc?.row === 'number' ? loc.row : 0;
-        const inCandidate = row >= candidateStartLine && row <= candidateEndLine;
+        const mappedLine = candidateLineMap
+            ? candidateLineMap.get(row)
+            : (row >= candidateStartLine && row <= candidateEndLine ? row - candidateStartLine + 1 : undefined);
+        const inCandidate = mappedLine !== undefined;
         const inTargetImport = Boolean(targetImportLines?.has(row));
         if (!inCandidate && !inTargetImport) continue;
         const col = typeof loc?.column === 'number' ? loc.column : undefined;
@@ -581,7 +617,7 @@ export function parseRuffJsonOutput(
         const message = typeof rec.message === 'string' ? rec.message.trim() : 'Ruff violation';
         diagnostics.push({
             tool: 'ruff',
-            line: inCandidate ? row - candidateStartLine + 1 : 0,
+            line: inCandidate ? mappedLine : 0,
             ...(col !== undefined ? { column: col } : {}),
             ...(code ? { code } : {}),
             message,
@@ -623,6 +659,7 @@ export function parseMypyOutput(
     expectedFilePath?: string,
     cwd?: string,
     targetImportLines?: ReadonlySet<number>,
+    candidateLineMap?: ReadonlyMap<number, number>,
 ): ForgeLintDiagnostic[] {
     const diagnostics: ForgeLintDiagnostic[] = [];
     for (const rawLine of stdout.split(/\r?\n/)) {
@@ -639,12 +676,15 @@ export function parseMypyOutput(
             continue;
         }
         if (!Number.isFinite(row)) continue;
-        const inCandidate = row >= candidateStartLine && row <= candidateEndLine;
+        const mappedLine = candidateLineMap
+            ? candidateLineMap.get(row)
+            : (row >= candidateStartLine && row <= candidateEndLine ? row - candidateStartLine + 1 : undefined);
+        const inCandidate = mappedLine !== undefined;
         const inTargetImport = Boolean(targetImportLines?.has(row));
         if (!inCandidate && !inTargetImport) continue;
         diagnostics.push({
             tool: 'mypy',
-            line: inCandidate ? row - candidateStartLine + 1 : 0,
+            line: inCandidate ? mappedLine : 0,
             ...(col !== undefined && Number.isFinite(col) ? { column: col } : {}),
             ...(code ? { code } : {}),
             message,
@@ -743,6 +783,7 @@ export async function runForgeLinter(options: RunForgeLinterOptions): Promise<Fo
                 harness.candidateStartLine,
                 harness.candidateEndLine,
                 harness.targetImportLines,
+                harness.candidateLineMap,
             );
             if (parsed.parseError) {
                 const stderr = res.stderr.trim();
@@ -795,6 +836,7 @@ export async function runForgeLinter(options: RunForgeLinterOptions): Promise<Fo
                     tmpFile,
                     options.workspaceRoot,
                     harness.targetImportLines,
+                    harness.candidateLineMap,
                 );
                 if (res.exitCode !== 0 && res.exitCode !== 1 && parsed.length === 0) {
                     const detail = (res.stderr || res.stdout || `exit code ${res.exitCode}`).trim();

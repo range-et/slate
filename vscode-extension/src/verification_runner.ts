@@ -138,6 +138,13 @@ export function collectExpandedDependencies(
                 extraSeeds.push(mergedTypeId);
             }
         }
+    } else if (rootNode.kind === 'class') {
+        for (const methodId of methodsByOwner.get(rootId) ?? []) {
+            extraSeeds.push(methodId);
+        }
+        for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(rootId)}::${rootNode.name}`) ?? []) {
+            extraSeeds.push(mergedTypeId);
+        }
     } else if (!rootNode.kind) {
         for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(rootId)}::${rootNode.name}`) ?? []) {
             extraSeeds.push(mergedTypeId);
