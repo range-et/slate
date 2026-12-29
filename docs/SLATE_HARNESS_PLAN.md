@@ -27,10 +27,10 @@ Geometry/Shader Nodes, or Unreal Blueprints feel:
 
 ### Two-Tier AI Division of Labor
 
-Instead of a blanket "no cloud anywhere" rule, Slate enforces a strict
-**architectural boundary** between system design and implementation:
+Instead of a blanket "no cloud anywhere" rule or banning frontier/human edits,
+Slate aligns work with **token economics**:
 
-1. **Tier 1 — Frontier Architect (via the Slate MCP Server, zero function bodies):**
+1. **Tier 1 — Frontier Architect (via the Slate MCP Server):**
    Connects any frontier model (Claude, Gemini, Antigravity) to the live Slate
    workspace to co-architect with the user:
    - Search and inspect the graph (`slate_find`) and place spatial notes
@@ -38,17 +38,19 @@ Instead of a blanket "no cloud anywhere" rule, Slate enforces a strict
    - Control the live canvas camera (`slate_focus`) to pan/zoom the user's
      viewport directly to the nodes, flows, or notes under discussion.
    - Define typed atomic stubs + contracts + structured test cases
-     (`slate_define_stub`, which strictly refuses arbitrary function body code).
-   - Wire flows (`slate_wire_flow`) and split oversized (`>60`-line) nodes into
-     smaller stubs.
-2. **Tier 2 — Local LLM Component Forge (`llama.cpp`):**
-   Takes a single forge input micro-packet (`≤600` tokens total: the target
-   atomic stub's signature/intent/contract, selected cases, any bounded retry
-   feedback, and bounded neighbor signatures + intents, trimming neighbor
-   context first and refusing oversized targets whose stub + cases + retry
-   feedback alone exceed `600` tokens) and generates or debugs the `≤60`-line
-   function body and its unit check locally, verified by `Pydantic` + `pytest` +
-   `mutmut`.
+     (`slate_define_stub` stays stub-only so bulk code generation offloads cleanly
+     to Tier-2 workers).
+   - Wire flows (`slate_wire_flow`), split oversized (`>60`-line) nodes into
+     smaller stubs, and when a forged node fails tests or review, directly adjust
+     that bounded node (`slate/nodes/<id>.<ext>` or `slate_scratchpad`) and
+     re-verify/seal it (`slate_verify_node`).
+2. **Tier 2 — Cheap Worker Pool Component Forge (`llama.cpp` / OpenRouter):**
+   Fans out unformed stubs (or batch `patch` updates) across cheap parallel
+   workers using bounded micro-packets (`≤600` default stub input tokens: the
+   target atomic stub's signature/intent/contract, selected cases, bounded retry
+   feedback, and trimmed neighbor signatures + intents) and generates `≤60`-line
+   function bodies and unit checks, verified by optional repo linters +
+   `Pydantic` + `pytest` + `mutmut`.
 
 ### Reuse by identity
 
@@ -319,8 +321,10 @@ cases.
 1. **Frontier Architect via MCP (`S-510`):** Co-designs the graph structure
    with the user — placing spatial notes, panning/zooming the live canvas
    camera (`slate_focus`), defining typed stubs + contracts + cases
-   (`slate_define_stub`, zero function bodies), wiring flows
-   (`slate_wire_flow`), and decomposing nodes that exceed the JPL-60 limit.
+   (`slate_define_stub` stays stub-only for cheap Tier-2 bulk forging), wiring
+   flows (`slate_wire_flow`), decomposing nodes that exceed the JPL-60 limit,
+   and making direct surgical edits + verification (`slate_verify_node`) when
+   debugging failing nodes.
 2. **JPL-60 Node Hygiene (`S-511`):** Every atomic function node in
    `slate/nodes/**/*.json` is checked for `≤60` lines, explicit parameter and
    return type annotations, bounded control flow, and contract/check readiness

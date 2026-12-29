@@ -72,6 +72,15 @@ export class ProseLanguageAdapter extends BaseLanguageAdapter {
         return parseProseModule(code, relativePath, nodeId, node);
     }
 
+    override verifyStaticRubric(node: SlateNode, nodeId: string): { valid: boolean; diagnostics: string[]; errors: string[] } {
+        const res = verifyProseNode(node, { nodeId });
+        return {
+            valid: res.valid,
+            diagnostics: res.diagnostics.map(d => d.message),
+            errors: res.diagnostics.filter(d => d.severity === 'error').map(d => d.message),
+        };
+    }
+
     replaceUnit(params: Record<string, unknown>): SourceProposal {
         const replacement = typeof params.replacement === 'string' ? params.replacement : '';
         const rawExpected = typeof params.expectedHash === 'string' ? params.expectedHash : '';

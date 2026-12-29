@@ -66,6 +66,9 @@ export interface ForgeOptions {
     inputBudgetTokens?: number;
     boundInputs?: boolean;
     stubifyTarget?: boolean;
+    omitUnitCheck?: boolean;
+    patchInstructions?: string;
+    requiredSignature?: string;
     neighbors?: Array<{ id: string; signature: string; intent: string }>;
     occurrence?: { flowId: string; instanceId: string };
     fullContextIds?: string[];
@@ -429,6 +432,9 @@ export function buildGenerationPacket(
                 signatureOnlySection,
                 promptTargetSource,
                 targetUnit: target.unit,
+                omitUnitCheck: options.omitUnitCheck,
+                patchInstructions: options.patchInstructions,
+                requiredSignature: options.requiredSignature,
             });
         };
 
@@ -457,15 +463,34 @@ export function buildGenerationPacket(
             }
         }
         if (coreTokens > inputBudgetTokens) {
-            const breakdown = [
-                `code=${Math.ceil(promptTargetSource.length / 4)}`,
-                `intent=${Math.ceil((intent ?? '').length / 4)}`,
-                `contract=${Math.ceil((contract ?? '').length / 4)}`,
-                `cases=${Math.ceil((casesFormatted ?? '').length / 4)}`,
-                `feedback=${Math.ceil((options.retryFeedback ?? '').length / 4)}`,
-            ].join(', ');
+            const codeTokens = Math.ceil(promptTargetSource.length / 4);
+            const intentTokens = Math.ceil((intent ?? '').length / 4);
+            const contractTokens = Math.ceil((contract ?? '').length / 4);
+            const casesTokens = Math.ceil((casesFormatted ?? '').length / 4);
+            const feedbackTokens = Math.ceil((options.retryFeedback ?? '').length / 4);
+            const importsText = targetImports.length > 0 ? targetImports.join('; ') : '';
+            const importsTokens = Math.ceil(importsText.length / 4);
+            const ownerFrameTokens = Math.ceil((effectiveOwnerFrameSection ?? '').length / 4);
+            const patchTokens = Math.ceil((options.patchInstructions ?? '').length / 4);
+            const accounted = codeTokens + intentTokens + contractTokens + casesTokens + feedbackTokens + importsTokens + ownerFrameTokens + patchTokens;
+            const boilerplateTokens = Math.max(0, coreTokens - accounted);
+            const breakdownParts = [
+                `code=${codeTokens}`,
+                `intent=${intentTokens}`,
+                `contract=${contractTokens}`,
+                `cases=${casesTokens}`,
+                `feedback=${feedbackTokens}`,
+                `imports=${importsTokens}`,
+                `boilerplate=${boilerplateTokens}`,
+                ...(ownerFrameTokens > 0 ? [`ownerFrame=${ownerFrameTokens}`] : []),
+                ...(patchTokens > 0 ? [`patch=${patchTokens}`] : []),
+            ];
+            const contractRatio = inputBudgetTokens > 0 ? contractTokens / inputBudgetTokens : 0;
+            const advisory = contractRatio > 0.6
+                ? ` Contract alone uses ~${contractTokens} tokens (${Math.round(contractRatio * 100)}% of budget); consider decomposing the node into smaller atoms or editing slate/nodes/<id>.<ext> directly and running slate_verify_node for small fixes.`
+                : '';
             throw new PacketError(
-                `Target stub, cases, and feedback require about ${coreTokens} tokens, which exceeds the micro-packet budget of ${inputBudgetTokens} (breakdown: ${breakdown}). Refusing oversized target.`,
+                `Target stub, cases, and feedback require about ${coreTokens} tokens, which exceeds the micro-packet budget of ${inputBudgetTokens} (breakdown: ${breakdownParts.join(', ')}). Refusing oversized target.${advisory}`,
             );
         }
 

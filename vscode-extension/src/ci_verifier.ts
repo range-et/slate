@@ -1083,11 +1083,8 @@ export function verifyProjectCi(projectDir: string, options?: CiVerifyOptions): 
         const prov = data.provenance as { author?: unknown } | undefined;
         if (typeof prov?.author === 'string' && isScratchpadOverride(prov.author)) {
             scratchpadOverrides.push(nodeId);
-            const msg = `[SCRATCHPAD_OVERRIDE] Node "${nodeId}" contains a governed scratchpad override.`;
             if (options?.strictNoOverrides) {
-                stubErrors.push(msg);
-            } else {
-                stubWarnings.push(msg);
+                stubErrors.push(`[SCRATCHPAD_OVERRIDE] Node "${nodeId}" contains a governed scratchpad override.`);
             }
         }
         if (typeof data.classOwner === 'string' && data.classOwner.trim()) {

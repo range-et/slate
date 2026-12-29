@@ -1037,6 +1037,76 @@ export class TypeScriptLanguageAdapter extends BaseLanguageAdapter {
         return result;
     }
 
+    override validateNodeDecorators(code: string, options?: { isMethod?: boolean; extension?: string }): string[] {
+        const ext = options?.extension ?? this.defaultExtension;
+        const raw = `${codeLines(code).join('\n')}\n`;
+        const wrapped = options?.isMethod ? `class __SlateDecoratorCheck__ {\n${raw}\n}\n` : raw;
+        const scriptKind = ext.endsWith('tsx') ? ts.ScriptKind.TSX
+            : ext.endsWith('jsx') ? ts.ScriptKind.JSX
+            : this.language === 'javascript' ? ts.ScriptKind.JS : ts.ScriptKind.TS;
+        const sf = ts.createSourceFile(`<decorators>${ext}`, wrapped, ts.ScriptTarget.Latest, true, scriptKind);
+        const errors: string[] = [];
+        const checkArgNode = (argNode: ts.Node, decText: string): void => {
+            if (ts.isArrowFunction(argNode) || ts.isFunctionExpression(argNode)) {
+                errors.push(`Forbidden function expression in decorator arguments: "${decText}".`);
+                return;
+            }
+            if (argNode.kind === ts.SyntaxKind.ImportKeyword) {
+                errors.push(`Forbidden dynamic import() in decorator arguments: "${decText}".`);
+                return;
+            }
+            if (ts.isIdentifier(argNode) || ts.isPrivateIdentifier(argNode)) {
+                const forbidden = findForbiddenDecoratorSegment([argNode.text]);
+                if (forbidden) {
+                    const kind = FORBIDDEN_DECORATOR_IDENTIFIERS.has(forbidden) ? 'builtin/runtime' : 'dunder';
+                    errors.push(`Forbidden ${kind} identifier "${forbidden}" in decorator arguments: "${decText}".`);
+                }
+            }
+            ts.forEachChild(argNode, child => checkArgNode(child, decText));
+        };
+        const visit = (n: ts.Node): void => {
+            if (ts.isDecorator(n)) {
+                const decText = n.getText(sf);
+                const expr = n.expression;
+                const calleeParts = ts.isCallExpression(expr)
+                    ? tsDottedIdentifierParts(expr.expression)
+                    : tsDottedIdentifierParts(expr);
+                if (!calleeParts || calleeParts.length === 0) {
+                    errors.push(`Arbitrary expressions are refused in decorators: "${decText}".`);
+                } else {
+                    const forbidden = findForbiddenDecoratorSegment(calleeParts);
+                    if (forbidden) {
+                        const kind = FORBIDDEN_DECORATOR_IDENTIFIERS.has(forbidden) ? 'builtin/runtime' : 'dunder';
+                        errors.push(`Forbidden ${kind} identifier "${forbidden}" in decorator: "${decText}".`);
+                    }
+                    if (ts.isCallExpression(expr)) {
+                        for (const arg of expr.arguments) {
+                            checkArgNode(arg, decText);
+                        }
+                    }
+                }
+            }
+            ts.forEachChild(n, visit);
+        };
+        visit(sf);
+        return errors;
+    }
+
+    override signatureToStubSource(rawSignature: string): string {
+        let cleanHeader = rawSignature.trim().replace(/;\s*$/, '').trim();
+        if (cleanHeader.endsWith('{') && !cleanHeader.endsWith('{}')) {
+            cleanHeader = cleanHeader.slice(0, -1).trimEnd();
+        } else if (/\{\s*\}$/.test(cleanHeader) && !/:\s*\{\s*\}$/.test(cleanHeader)) {
+            cleanHeader = cleanHeader.replace(/\{\s*\}$/, '').trimEnd();
+        }
+        return `${cleanHeader} {\n    throw new Error("TODO");\n}`;
+    }
+
+    override buildContractDeclarationPattern(nodeName: string): RegExp {
+        const escaped = nodeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`\\b(?:async\\s+)?function\\s+${escaped}\\s*\\(`, 'g');
+    }
+
     override validateNodeAst(
         node: Partial<SlateNode> & { name?: string; kind?: string; code?: unknown[]; language?: string; classOwner?: string },
         relativePath: string,
@@ -1116,21 +1186,23 @@ export class TypeScriptLanguageAdapter extends BaseLanguageAdapter {
             errors.push(`${relativePath}: atomic unit "${nodeName}" must be a function, but is "${definition.kind}"`);
         }
 
-        if (definition.params) {
-            definition.params.forEach(param => {
-                if (!param.annotation || param.annotation.trim().length === 0) {
-                    errors.push(`${relativePath}: [STRICT_TYPING] Parameter "${param.name}" in function "${nodeName}" is missing a type annotation`);
-                }
-            });
-        }
+        if (this.language === 'typescript') {
+            if (definition.params) {
+                definition.params.forEach(param => {
+                    if (!param.annotation || param.annotation.trim().length === 0) {
+                        errors.push(`${relativePath}: [STRICT_TYPING] Parameter "${param.name}" in function "${nodeName}" is missing a type annotation`);
+                    }
+                });
+            }
 
-        const tsMethodMods = isOwnedMethod ? extractTsMethodModifiers(text, tsDocPath) : null;
-        const exemptReturnType = Boolean(
-            isOwnedMethod
-            && (nodeName === 'constructor' || tsMethodMods?.isConstructor || tsMethodMods?.accessor === 'set'),
-        );
-        if (!exemptReturnType && (!definition.returnAnnotation || definition.returnAnnotation.trim().length === 0)) {
-            errors.push(`${relativePath}: [STRICT_TYPING] Function "${nodeName}" is missing a return type annotation (-> ReturnType)`);
+            const tsMethodMods = isOwnedMethod ? extractTsMethodModifiers(text, tsDocPath) : null;
+            const exemptReturnType = Boolean(
+                isOwnedMethod
+                && (nodeName === 'constructor' || tsMethodMods?.isConstructor || tsMethodMods?.accessor === 'set'),
+            );
+            if (!exemptReturnType && (!definition.returnAnnotation || definition.returnAnnotation.trim().length === 0)) {
+                errors.push(`${relativePath}: [STRICT_TYPING] Function "${nodeName}" is missing a return type annotation (-> ReturnType)`);
+            }
         }
 
         if (lines.length > JPL60_MAX_LINES) {
@@ -1447,6 +1519,9 @@ export class TypeScriptLanguageAdapter extends BaseLanguageAdapter {
         signatureOnlySection: string;
         promptTargetSource: string;
         targetUnit: ParsedUnit;
+        omitUnitCheck?: boolean;
+        patchInstructions?: string;
+        requiredSignature?: string;
     }): string {
         const {
             ownerClassName,
@@ -1462,8 +1537,12 @@ export class TypeScriptLanguageAdapter extends BaseLanguageAdapter {
             signatureOnlySection,
             promptTargetSource,
             targetUnit,
+            omitUnitCheck,
+            patchInstructions,
+            requiredSignature,
         } = params;
         const isTs = this.language === 'typescript';
+        const isPatch = Boolean(patchInstructions?.trim());
         const isCtorOrSetter = this.isForgeReturnAnnotationOptional(targetUnit);
         const typeRule = isTs ? ' type annotations' : '';
         const strictRule = isTs ? ', strictly typed,' : '';
@@ -1471,52 +1550,64 @@ export class TypeScriptLanguageAdapter extends BaseLanguageAdapter {
         const implExampleLine = ownerClassName
             ? `${targetName}(...)${retExample} {`
             : `export function ${targetName}(...)${retExample} {`;
-        return [
-            `You are a constrained local component forge engine. Follow JPL-60 rules strictly.`,
-            ownerClassName
-                ? `Implement exactly the ${this.displayName} method below for class ${ownerClassName} and forge its corresponding standalone unit check.`
-                : `Implement exactly the ${this.displayName} function below and forge its corresponding standalone unit check.`,
-            `Intent: ${intent}`,
-            contract ? `Contract: ${contract}` : '',
-            targetImports.length > 0 ? `Pre-declared imports (already at module top): ${targetImports.join('; ')}` : '',
-            casesFormatted ? `Structured Cases:\n${casesFormatted}` : '',
-            feedbackFormatted,
-            [
-                `Rules:`,
-                ownerClassName
-                    ? `- Preserve method modifiers (static/async/private/protected/public), name, signature, and parameter${isCtorOrSetter ? `${typeRule} (constructors have no return annotation)` : `/return${typeRule}`}.`
-                    : `- Preserve export modifiers, function name, signature, and parameter/return${typeRule}.`,
-                ownerClassName
-                    ? `- Output ONLY the unindented method definition (do NOT wrap it inside \`class ${ownerClassName} {\` or add \`export\`).`
-                    : '',
-                `- The implementation MUST be <=60 lines${strictRule} with bounded control flow (JPL-60).`,
-                ownerClassName
-                    ? `- Class ${ownerClassName} and listed dependencies are already in scope/imported; NEVER import from slate.* or redefine listed dependencies locally.`
-                    : `- Only call dependencies provided in Reference neighbor signatures or standard ${this.displayName} built-ins; NEVER import from slate.* or redefine listed dependencies locally.`,
-                ownerClassName
-                    ? `- The unit check MUST use test('${targetName}', () => { ... }) constructing or calling ${ownerClassName} with expect(...) assertions (no imports needed).`
-                    : `- The unit check MUST use test('${targetName}', () => { ... }) with expect(...) assertions (no imports needed).`,
-            ].filter(Boolean).join('\n'),
-            ownerFrameSection,
-            siblingSection,
-            neighborSection,
-            signatureOnlySection,
-            `### Target stub: ${targetUnit.qualifiedName}\n\`\`\`${this.forgeCodeFenceTag}\n${promptTargetSource}\n\`\`\``,
-            [
-                `Output format (use these exact section headers):`,
-                `### Implementation`,
-                `\`\`\`${this.forgeCodeFenceTag}`,
-                implExampleLine,
-                `    ...`,
-                `}`,
-                `\`\`\``,
+        const unitLabel = ownerClassName ? `${this.displayName} method for class ${ownerClassName}` : `${this.displayName} function`;
+        const headerTask = isPatch
+            ? (omitUnitCheck
+                ? `Apply the surgical patch below to the existing ${unitLabel} (keep untouched logic intact).`
+                : `Apply the surgical patch below to the existing ${unitLabel} and output its standalone unit check.`)
+            : (omitUnitCheck
+                ? `Implement the ${unitLabel} below (JPL-60, <=60 lines).`
+                : `Implement the ${unitLabel} below and its standalone unit check (JPL-60, <=60 lines).`);
+        const outputLines = [
+            `Output format:`,
+            `### Implementation`,
+            `\`\`\`${this.forgeCodeFenceTag}`,
+            implExampleLine,
+            `    ...`,
+            `}`,
+            `\`\`\``,
+            ...(omitUnitCheck ? [] : [
                 `### Unit Check`,
                 `\`\`\`${this.forgeCodeFenceTag}`,
                 `test('${targetName}', () => {`,
                 `    ...`,
                 `});`,
                 `\`\`\``,
-            ].join('\n'),
+            ]),
+        ];
+        return [
+            `Constrained local forge engine (JPL-60). ${headerTask}`,
+            `Intent: ${intent}`,
+            contract ? `Contract: ${contract}` : '',
+            isPatch ? `### Patch Instructions\n${patchInstructions!.trim()}` : '',
+            requiredSignature ? `### Required Updated Signature\n\`\`\`${this.forgeCodeFenceTag}\n${requiredSignature.trim()}\n\`\`\`` : '',
+            targetImports.length > 0 ? `Pre-declared imports (already at module top): ${targetImports.join('; ')}` : '',
+            casesFormatted ? `Structured Cases:\n${casesFormatted}` : '',
+            feedbackFormatted,
+            [
+                `Rules:`,
+                ownerClassName
+                    ? `- Preserve method modifiers (static/async/private/protected/public), name, signature, and parameter${isCtorOrSetter ? `${typeRule} (constructors have no return annotation)` : `/return${typeRule}`}${requiredSignature ? ' (matching Required Updated Signature)' : ''}.`
+                    : `- Preserve export modifiers, function name, signature, and parameter/return${typeRule}${requiredSignature ? ' (matching Required Updated Signature)' : ''}.`,
+                ownerClassName
+                    ? `- Output ONLY the unindented method definition (no \`class ${ownerClassName} {\` wrapper or \`export\`).`
+                    : '',
+                `- <=60 lines${strictRule} with bounded control flow (JPL-60).`,
+                ownerClassName
+                    ? `- ${ownerClassName} and listed dependencies are in scope; NEVER import from slate.* or redefine listed dependencies.`
+                    : `- Call only listed dependencies or standard ${this.displayName} built-ins; NEVER import from slate.* or redefine listed dependencies.`,
+                !omitUnitCheck
+                    ? (ownerClassName
+                        ? `- Unit check: use test('${targetName}', () => { ... }) calling ${ownerClassName} with expect(...) assertions (no imports needed).`
+                        : `- Unit check: use test('${targetName}', () => { ... }) with expect(...) assertions (no imports needed).`)
+                    : '',
+            ].filter(Boolean).join('\n'),
+            ownerFrameSection,
+            siblingSection,
+            neighborSection,
+            signatureOnlySection,
+            `${isPatch ? '### Current Implementation' : '### Target stub'}: ${targetUnit.qualifiedName}\n\`\`\`${this.forgeCodeFenceTag}\n${promptTargetSource}\n\`\`\``,
+            outputLines.join('\n'),
         ].filter(Boolean).join('\n\n');
     }
 

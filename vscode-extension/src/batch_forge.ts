@@ -2,6 +2,9 @@ import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { readFileWithRetry, writeFileAtomic } from './atomic_fs';
+import { runForgeLinter, type ForgeLinterExec } from './forge_linter';
+
 import {
     buildForgePacket,
     FORGE_INPUT_BUDGET_TOKENS,
@@ -68,7 +71,7 @@ import {
 import { collectExpandedDependencies, runNodeVerification, type VerificationOptions } from './verification_runner';
 
 export const BATCH_FORGE_SYSTEM_PROMPT =
-    'You are a constrained local Python component forge engine. Follow JPL-60 rules strictly, provide concise implementation and pytest check (no docstrings or prose), and never import from slate.* or redefine dependencies already in scope. In pytest checks, omit match= on pytest.raises(ValueError) for type-mismatch cases on float/int params (Pydantic validate_call raises ValidationError). When a return annotation is np.ndarray, wrap 0-d NumPy scalar results with np.asarray(..., dtype=np.float64).';
+    'You are a constrained local Python component forge engine. Follow JPL-60 rules strictly, provide concise implementation and pytest check (no docstrings or prose), and never import from slate.* or redefine dependencies already in scope. In pytest checks, omit match= on pytest.raises(ValueError) for type-mismatch cases on float/int params (Pydantic validate_call raises ValidationError), and mock dependencies via monkeypatch.setattr(sys.modules[<target>.__module__], "<dep>", ...) (never patch("<targetName>.<dep>") or sys.modules[__name__]). When a return annotation is np.ndarray, wrap 0-d NumPy scalar results with np.asarray(..., dtype=np.float64).';
 
 export const TS_BATCH_FORGE_SYSTEM_PROMPT =
     'You are a constrained local TypeScript/JavaScript component forge engine. Follow JPL-60 rules strictly and provide a concise typed implementation and standalone test() unit check (no JSDoc, prose, or redefinition of dependencies already in scope).';
@@ -101,6 +104,7 @@ export interface CandidateGates {
     jpl60: boolean;
     importsDeclared: boolean;
     testsPassed: boolean;
+    lintPassed?: boolean;
 }
 
 export interface CandidateScorecard extends CandidateScore {
@@ -120,6 +124,18 @@ export interface BatchForgeOptions {
     verify?: boolean;
     write?: boolean;
     overwrite?: boolean;
+    /** Forge mode: `'forge'` (default) or `'patch'` for surgical edits on existing implemented nodes (#119). */
+    mode?: 'forge' | 'patch';
+    /** Short surgical change instructions required when `mode: 'patch'` (#119). */
+    patchInstructions?: string;
+    /** Optional updated function/method signature header for single-node `patch` or `overwrite` calls (#119). */
+    signature?: string;
+    /** Reuse existing non-empty `node.check` on `overwrite: true` / `patch` (default `true`; pass `false` to regenerate checks) (#118). */
+    preserveCheck?: boolean;
+    /** Optional per-call micro-packet input token budget override (`>= 256`, clamped to worker context headroom) (#121). */
+    inputBudgetTokens?: number;
+    /** Optional injectable linter runner for deterministic tests (#120). */
+    linterExec?: ForgeLinterExec;
     llmOverride?: LlmConfigInput;
     fallbackLlm?: LlmConfigInput;
     env?: Readonly<Record<string, string | undefined>>;
@@ -179,6 +195,8 @@ export interface BatchForgeNodeResult {
     tieBreak?: TieBreakVerdict;
     /** True when the reviewer flagged stub test cases as insufficient with high confidence (#83). */
     casesFlagged?: boolean;
+    /** Non-fatal pre-forge warnings (e.g. stale on-disk signature vs contract) (#119). */
+    warnings?: string[];
 }
 
 export interface BatchForgeResult {
@@ -206,6 +224,14 @@ interface IndexedTarget {
     fullPath: string;
     node: SlateNode;
     unit: ParsedUnit;
+    /** Updated validation unit when caller passes an explicit `signature` override (#119). */
+    validationUnit?: ParsedUnit;
+    /** Explicit signature header requested by caller (`signature` option) (#119). */
+    requiredSignature?: string;
+    /** Pre-computed stub source using `requiredSignature` for `overwrite` mode (#119). */
+    overrideStubSource?: string;
+    /** Non-fatal pre-forge warnings (e.g. stale signature vs contract) (#119). */
+    preForgeWarnings?: string[];
     initialHash: string;
     initialNodeFingerprint: string;
     initialInputFingerprint: string;
@@ -487,6 +513,7 @@ export function compactBatchForgeResult(result: BatchForgeResult): Record<string
                 ...(item.reviewError ? { reviewError: item.reviewError } : {}),
                 ...(item.tieBreak ? { tieBreak: item.tieBreak } : {}),
                 ...(item.casesFlagged ? { casesFlagged: true } : {}),
+                ...(item.warnings && item.warnings.length > 0 ? { warnings: item.warnings } : {}),
                 ...(verification ? { verification } : {}),
                 ...(item.status !== 'forged' && item.reason ? { reason: compactFailureReason(item.reason) } : {}),
                 ...(!item.written && item.status === 'forged' && item.proposedCode !== undefined ? { proposedCode: item.proposedCode } : {}),
@@ -614,11 +641,22 @@ function buildBoundedForgePacket(
     language?: string,
     inputBudgetTokens?: number,
     stubifyTarget?: boolean,
+    extraOptions?: { omitUnitCheck?: boolean; patchInstructions?: string; requiredSignature?: string },
 ): GenerationPacket {
-    const baseOpts: { language?: string; inputBudgetTokens?: number; stubifyTarget?: boolean } = {
+    const baseOpts: {
+        language?: string;
+        inputBudgetTokens?: number;
+        stubifyTarget?: boolean;
+        omitUnitCheck?: boolean;
+        patchInstructions?: string;
+        requiredSignature?: string;
+    } = {
         ...(language ? { language } : {}),
         ...(inputBudgetTokens !== undefined ? { inputBudgetTokens } : {}),
         ...(stubifyTarget ? { stubifyTarget: true } : {}),
+        ...(extraOptions?.omitUnitCheck ? { omitUnitCheck: true } : {}),
+        ...(extraOptions?.patchInstructions ? { patchInstructions: extraOptions.patchInstructions } : {}),
+        ...(extraOptions?.requiredSignature ? { requiredSignature: extraOptions.requiredSignature } : {}),
     };
     const fallbackOpts = Object.keys(baseOpts).length > 0 ? baseOpts : undefined;
     if (!retryFeedback?.trim()) {
@@ -644,6 +682,214 @@ function buildBoundedForgePacket(
         }
     }
     return buildForgePacket(snapshot, sources, nodeId, fallbackOpts);
+}
+
+/** Validate upfront batch forge options shared between `batchForgeWorkspace` and `ForgeJobManager.submit`. */
+export function validateBatchForgeOptions(options: Pick<BatchForgeOptions, 'mode' | 'overwrite' | 'patchInstructions' | 'signature' | 'nodeIds' | 'inputBudgetTokens'>): void {
+    if (options.mode !== undefined && options.mode !== 'forge' && options.mode !== 'patch') {
+        throw new Error(`Invalid forge mode "${String(options.mode)}": expected "forge" or "patch".`);
+    }
+    if (options.inputBudgetTokens !== undefined) {
+        if (typeof options.inputBudgetTokens !== 'number' || !Number.isInteger(options.inputBudgetTokens) || options.inputBudgetTokens < 256) {
+            throw new Error(`Invalid inputBudgetTokens (${String(options.inputBudgetTokens)}): must be an integer >= 256.`);
+        }
+    }
+    if (options.nodeIds !== undefined && !Array.isArray(options.nodeIds)) {
+        throw new Error('Forge "nodeIds" must be an array of non-empty strings.');
+    }
+    const requestedIds: string[] = [];
+    if (Array.isArray(options.nodeIds)) {
+        for (const raw of options.nodeIds) {
+            if (typeof raw !== 'string') {
+                throw new Error(`Invalid nodeId entry (${String(raw)}): expected a non-empty string.`);
+            }
+            const trimmed = raw.trim();
+            if (trimmed && !requestedIds.includes(trimmed)) requestedIds.push(trimmed);
+        }
+    }
+    if (options.patchInstructions !== undefined && options.mode !== 'patch') {
+        throw new Error('Forge "patchInstructions" requires mode="patch" (remove overwrite or pass mode="patch").');
+    }
+    if (options.mode === 'patch') {
+        if (options.overwrite === true) {
+            throw new Error('Forge mode="patch" cannot be combined with overwrite=true; use mode="patch" without overwrite.');
+        }
+        if (requestedIds.length === 0) {
+            throw new Error('Forge mode="patch" requires explicit non-empty "nodeIds".');
+        }
+        if (typeof options.patchInstructions !== 'string' || !options.patchInstructions.trim()) {
+            throw new Error('Forge mode="patch" requires non-empty "patchInstructions".');
+        }
+    }
+    if (options.signature !== undefined) {
+        if (typeof options.signature !== 'string' || !options.signature.trim()) {
+            throw new Error('Forge "signature" override must be a non-empty string.');
+        }
+        if (requestedIds.length !== 1) {
+            throw new Error('Forge "signature" override requires exactly one target in "nodeIds".');
+        }
+    }
+}
+
+function resolveSignatureOverride(
+    rawSignature: string,
+    targetNode: SlateNode,
+    targetUnit: ParsedUnit,
+    language: string,
+): { validationUnit: ParsedUnit; headerText: string; stubSource: string } {
+    const adapter = getLanguageAdapter(language);
+    const trimmed = rawSignature.trim();
+    const isMethod = Boolean(targetNode.classOwner);
+    const decoratorErrors = adapter.validateNodeDecorators(trimmed, {
+        isMethod,
+        extension: typeof targetNode.extra?.extension === 'string' ? targetNode.extra.extension : undefined,
+    });
+    if (decoratorErrors.length > 0) {
+        throw new Error(`Invalid signature override for "${targetUnit.id}": ${decoratorErrors.join('; ')}`);
+    }
+
+    const stubSource = adapter.signatureToStubSource(trimmed);
+    const ext = typeof targetNode.extra?.extension === 'string' ? targetNode.extra.extension : adapter.defaultExtension;
+    const syntheticNode: SlateNode = {
+        ...targetNode,
+        code: codeLines(stubSource),
+    };
+    const parsed = adapter.parseNode(syntheticNode, `<signature>${ext}`, targetUnit.id, stubSource);
+    const topUnits = parsed.units.filter(u => u.parentId === null);
+    if (!parsed.valid || topUnits.length !== 1 || !['function', 'method'].includes(topUnits[0].kind)) {
+        throw new Error(`Invalid signature override for "${targetUnit.id}": must be a single valid ${language} function/method signature.`);
+    }
+    const parsedUnit = topUnits[0];
+    if (parsedUnit.name !== targetNode.name) {
+        throw new Error(`Signature override name "${parsedUnit.name}" does not match node "${targetNode.name}".`);
+    }
+    try {
+        adapter.validateEditedNodeCode(syntheticNode, targetUnit.id, stubSource, { enforceJpl60: false });
+    } catch (err) {
+        throw new Error(`Invalid signature override for "${targetUnit.id}": ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const astCheck = adapter.validateNodeAst(syntheticNode, `<signature>${ext}`);
+    if (!astCheck.valid) {
+        throw new Error(`Invalid signature override for "${targetUnit.id}": ${astCheck.errors.join('; ')}`);
+    }
+    const validationUnit: ParsedUnit = {
+        ...parsedUnit,
+        id: targetUnit.id,
+        qualifiedName: targetUnit.qualifiedName,
+        annotation: targetUnit.annotation,
+    };
+    return { validationUnit, headerText: trimmed, stubSource };
+}
+
+/** Extract top-level parameter names from a balanced `(...)` parameter list string. */
+function extractParamNamesFromParenList(paramList: string): string[] {
+    const parts: string[] = [];
+    let depthParen = 0;
+    let depthBracket = 0;
+    let depthBrace = 0;
+    let inQuote: string | null = null;
+    let escaped = false;
+    let current = '';
+
+    for (let i = 0; i < paramList.length; i++) {
+        const ch = paramList[i];
+        if (inQuote) {
+            current += ch;
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === inQuote) {
+                inQuote = null;
+            }
+            continue;
+        }
+        if (ch === '\'' || ch === '"' || ch === '`') {
+            inQuote = ch;
+            current += ch;
+            continue;
+        }
+        if (ch === '(') depthParen++;
+        else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+        else if (ch === '[') depthBracket++;
+        else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+        else if (ch === '{') depthBrace++;
+        else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+
+        if (ch === ',' && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+            parts.push(current.trim());
+            current = '';
+        } else {
+            current += ch;
+        }
+    }
+    if (current.trim()) parts.push(current.trim());
+
+    const names: string[] = [];
+    for (const part of parts) {
+        if (!part || part === '/' || part === '*') continue;
+        // Strip default value and type annotation outside nested groups
+        const cleaned = part.replace(/^\*+/, '').replace(/^\.\.\./, '').trim();
+        const match = cleaned.match(/^([A-Za-z_$][A-Za-z0-9_$]*)/);
+        if (match) names.push(match[1]);
+    }
+    return names;
+}
+
+/**
+ * Scan `contract` using balanced-parenthesis matching for an explicit signature declaration of `nodeName`
+ * (`def <name>(...)` or `function <name>(...)`) and warn if its parameter names differ from the on-disk signature (#119).
+ */
+export function detectContractSignatureMismatch(
+    nodeId: string,
+    nodeName: string,
+    contract: string,
+    diskParams: readonly { name: string }[] | undefined,
+    language: string,
+): string | null {
+    if (!contract || !diskParams) return null;
+    const declRe = getLanguageAdapter(language).buildContractDeclarationPattern(nodeName);
+    if (!declRe) return null;
+    const match = declRe.exec(contract);
+    if (!match) return null;
+
+    const openIdx = match.index + match[0].length - 1;
+    let depth = 0;
+    let inQuote: string | null = null;
+    let escaped = false;
+    let closeIdx = -1;
+    for (let i = openIdx; i < contract.length; i++) {
+        const ch = contract[i];
+        if (inQuote) {
+            if (escaped) escaped = false;
+            else if (ch === '\\') escaped = true;
+            else if (ch === inQuote) inQuote = null;
+            continue;
+        }
+        if (ch === '\'' || ch === '"' || ch === '`') {
+            inQuote = ch;
+            continue;
+        }
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+            depth--;
+            if (depth === 0) {
+                closeIdx = i;
+                break;
+            }
+        }
+    }
+    if (closeIdx < 0) return null;
+
+    const rawParamSection = contract.slice(openIdx + 1, closeIdx).trim();
+    if (rawParamSection === '...') return null;
+
+    const contractParams = extractParamNamesFromParenList(rawParamSection);
+    const actualParams = diskParams.map(p => p.name);
+    if (contractParams.length === actualParams.length && contractParams.every((p, idx) => p === actualParams[idx])) {
+        return null;
+    }
+    return `Contract for "${nodeId}" declares signature parameters (${contractParams.join(', ')}) that differ from on-disk signature (${actualParams.join(', ')}); pass "signature" or update the paired source header first to avoid stale-signature retries.`;
 }
 
 function summarizeVerificationFailure(verification: NodeVerificationResult): string {
@@ -742,13 +988,36 @@ async function forgeSingleTarget(
             approvedCredentialPairings: options.approvedCredentialPairings,
             usageSink: options.usageSink,
         });
-    const stubifyTarget = options.overwrite === true && !validateNodeStub(target.node, target.language).valid;
+    const isPatchMode = options.mode === 'patch';
+    const stubifyTarget = !isPatchMode && options.overwrite === true && !validateNodeStub(target.node, target.language).valid;
     const hasPreAuthoredCheck = Boolean(
         target.node.check
         && target.node.check.length > 0
-        && (validateNodeStub(target.node, target.language).valid || !options.overwrite),
+        && options.preserveCheck !== false,
     );
     const validateCallMode = options.validateCall ?? config.verification?.validateCall;
+    const activeValidationUnit = target.validationUnit ?? target.unit;
+    const packetSources = (!isPatchMode && target.overrideStubSource)
+        ? (() => {
+            const copy = new Map(sources);
+            copy.set(target.relPath, target.overrideStubSource!);
+            return copy;
+        })()
+        : sources;
+    const packetSnapshot = (!isPatchMode && target.overrideStubSource && target.validationUnit)
+        ? {
+            ...snapshot,
+            documents: snapshot.documents.map(doc => (
+                doc.path === target.relPath
+                    ? {
+                        ...doc,
+                        source: target.overrideStubSource,
+                        units: doc.units.map(u => (u.id === target.unit.id ? target.validationUnit! : u)),
+                    }
+                    : doc
+            )),
+        }
+        : snapshot;
 
     const { dependencies } = collectTransitiveDependencies(target.nodeId, target.node, nodesById);
 
@@ -784,7 +1053,10 @@ async function forgeSingleTarget(
                     const contextHeadroom = worker.config.contextWindowTokens > worker.config.outputTokens
                         ? worker.config.contextWindowTokens - worker.config.outputTokens
                         : undefined;
-                    const baseBudget = worker.config.inputBudgetTokens ?? FORGE_INPUT_BUDGET_TOKENS;
+                    const configuredBudget = worker.config.inputBudgetTokens ?? FORGE_INPUT_BUDGET_TOKENS;
+                    const baseBudget = options.inputBudgetTokens !== undefined
+                        ? options.inputBudgetTokens
+                        : (isPatchMode ? Math.max(configuredBudget, 1600) : configuredBudget);
                     const effectiveInputBudget = contextHeadroom !== undefined
                         ? Math.min(baseBudget, contextHeadroom)
                         : baseBudget;
@@ -792,13 +1064,18 @@ async function forgeSingleTarget(
                     let packet: GenerationPacket;
                     try {
                         packet = buildBoundedForgePacket(
-                            snapshot,
-                            sources,
+                            packetSnapshot,
+                            packetSources,
                             target.nodeId,
                             retryFeedback,
                             target.language,
                             effectiveInputBudget,
-                            stubifyTarget,
+                            stubifyTarget && !target.overrideStubSource,
+                            {
+                                omitUnitCheck: hasPreAuthoredCheck,
+                                ...(isPatchMode && options.patchInstructions ? { patchInstructions: options.patchInstructions } : {}),
+                                ...(isPatchMode && target.requiredSignature ? { requiredSignature: target.requiredSignature } : {}),
+                            },
                         );
                         estInputTokens = packet.estimatedInputTokens;
                     } catch (err) {
@@ -863,14 +1140,19 @@ async function forgeSingleTarget(
         }
 
         const estTotalTokens = estInputTokens + Math.ceil(raw.length / 4);
-        const candidate = parseForgeCandidate(raw, target.language);
-        const validation = validateForgeCandidate(target.unit, candidate, target.language);
+        const parsedCandidate = parseForgeCandidate(raw, target.language);
+        const candidate = hasPreAuthoredCheck
+            ? { implementation: parsedCandidate.implementation }
+            : parsedCandidate;
+        const validation = validateForgeCandidate(activeValidationUnit, candidate, target.language);
         const jpl60Ok = validation.lineCount <= 60;
         const importsOk = !validation.diagnostics.some(d => /import/i.test(d));
 
         if (finishReason === 'length') {
             const detail = validation.valid
-                ? 'Response hit max_tokens before completing both Implementation and Unit Check.'
+                ? (hasPreAuthoredCheck
+                    ? 'Response hit max_tokens before completing the Implementation section.'
+                    : 'Response hit max_tokens before completing both Implementation and Unit Check.')
                 : validation.diagnostics.join('; ');
             const reason = `Output truncated at max_tokens=${activeOutputTokens} (finish_reason=length): ${detail}`;
             return {
@@ -895,7 +1177,9 @@ async function forgeSingleTarget(
                 workerId,
                 model,
                 failureReason: reason,
-                retryFeedback: `Previous output was truncated at max_tokens=${activeOutputTokens} before finishing. Omit docstrings/comments and write compact, programmatic unit tests (e.g. comprehensions instead of large literal grids). ${validation.valid ? 'Ensure both sections finish cleanly.' : `Validation error: ${detail}`}`,
+                retryFeedback: hasPreAuthoredCheck
+                    ? `Previous output was truncated at max_tokens=${activeOutputTokens} before finishing. Omit docstrings/comments and output ONLY the concise implementation. ${validation.valid ? 'Ensure the Implementation section finishes cleanly.' : `Validation error: ${detail}`}`
+                    : `Previous output was truncated at max_tokens=${activeOutputTokens} before finishing. Omit docstrings/comments and write compact, programmatic unit tests (e.g. comprehensions instead of large literal grids). ${validation.valid ? 'Ensure both sections finish cleanly.' : `Validation error: ${detail}`}`,
             };
         }
         if (!validation.valid) {
@@ -926,12 +1210,41 @@ async function forgeSingleTarget(
             };
         }
 
+        if (options.preserveCheck === false && !candidate.check?.trim()) {
+            const reason = 'preserveCheck=false requires a non-empty ### Unit Check section to replace the existing check.';
+            return {
+                id,
+                passed: false,
+                scorecard: {
+                    id,
+                    gatesPassed: false,
+                    gates: { syntaxAndContract: false, jpl60: jpl60Ok, importsDeclared: importsOk, testsPassed: false },
+                    mutationScore: 0,
+                    complexity: Number.MAX_SAFE_INTEGER,
+                    loc: validation.lineCount,
+                    tokens: estTotalTokens,
+                    durationMs: Date.now() - candStartMs,
+                    workerId,
+                    model,
+                    failureReason: compactFailureReason(reason),
+                },
+                hoistedImports: [],
+                mergedTargetImports: [...target.node.imports],
+                estimatedInputTokens: estInputTokens,
+                workerId,
+                model,
+                failureReason: reason,
+                retryFeedback: reason,
+            };
+        }
+
         const normalizedImpl = validation.normalizedImplementation ?? candidate.implementation;
         const hoistedImports = validation.hoistedImports ?? [];
         const mergedTargetImports = Array.from(new Set([...target.node.imports, ...hoistedImports]));
         const { complexity, loc } = computeCandidateMetrics(normalizedImpl, target.language, validation.lineCount);
 
         let verification: NodeVerificationResult | undefined;
+        let lintPassedGate: boolean | undefined;
         if (shouldVerify) {
             options.onNodeState?.(target.nodeId, 'verifying', { attempts: attempt, workerId, model });
             const candidateExtra = validateCallMode && target.node.extra?.validateCall === undefined
@@ -946,6 +1259,73 @@ async function forgeSingleTarget(
                     : (candidate.check ? codeLines(candidate.check) : target.node.check),
                 ...(candidateExtra !== target.node.extra ? { extra: candidateExtra } : {}),
             };
+            const feedbackMaxChars = activeInputBudgetTokens && activeInputBudgetTokens > 600
+                ? Math.min(2400, Math.floor(activeInputBudgetTokens * 1.2))
+                : 480;
+
+            if (config.verification?.linter) {
+                const nonOwnedNodeIds = [...nodesById.entries()]
+                    .filter(([, n]) => !n.classOwner)
+                    .map(([id]) => id);
+                const lintRes = await waveContext.withVerifySlot(() => runForgeLinter({
+                    workspaceRoot: options.workspaceRoot,
+                    linter: config.verification?.linter,
+                    node: candidateNode,
+                    nodeId: target.nodeId,
+                    language: target.language,
+                    dependencies,
+                    compileOutDir: config.compile?.outDir,
+                    projectName: config.name,
+                    allNodeIds: nonOwnedNodeIds,
+                    pythonPath: options.pythonPath ?? config.pythonPath,
+                    isTrusted: options.isTrusted === true,
+                    timeoutMs: options.verifyTimeoutMs ?? 20_000,
+                    signal: options.signal,
+                    exec: options.linterExec,
+                    maxSummaryChars: feedbackMaxChars,
+                }));
+                if (!lintRes.skipped) {
+                    lintPassedGate = lintRes.ok;
+                }
+                if (!lintRes.ok) {
+                    const lintDetail = lintRes.summary || lintRes.errors.join('; ') || 'Linter check failed.';
+                    return {
+                        id,
+                        passed: false,
+                        scorecard: {
+                            id,
+                            gatesPassed: false,
+                            gates: {
+                                syntaxAndContract: true,
+                                jpl60: jpl60Ok,
+                                importsDeclared: importsOk,
+                                testsPassed: false,
+                                lintPassed: false,
+                            },
+                            mutationScore: 0,
+                            complexity,
+                            loc,
+                            tokens: estTotalTokens,
+                            durationMs: Date.now() - candStartMs,
+                            workerId,
+                            model,
+                            failureReason: compactFailureReason(lintDetail),
+                        },
+                        normalizedImpl,
+                        check: candidate.check,
+                        hoistedImports,
+                        mergedTargetImports,
+                        lineCount: validation.lineCount,
+                        checkLineCount: validation.checkLineCount,
+                        estimatedInputTokens: estInputTokens,
+                        workerId,
+                        model,
+                        failureReason: lintDetail,
+                        retryFeedback: `Repository linter (${config.verification.linter}) failed — fix these lint/type violations:\n${compactFailureReason(lintDetail, feedbackMaxChars)}`,
+                    };
+                }
+            }
+
             verification = await waveContext.withVerifySlot(() => runNodeVerification({
                 workspaceRoot: options.workspaceRoot,
                 node: candidateNode,
@@ -962,16 +1342,19 @@ async function forgeSingleTarget(
 
             if (verification.state === 'failed' || verification.state === 'mutant_survived') {
                 const failureSummary = summarizeVerificationFailure(verification);
-                const feedbackMaxChars = activeInputBudgetTokens && activeInputBudgetTokens > 600
-                    ? Math.min(2400, Math.floor(activeInputBudgetTokens * 1.2))
-                    : 480;
                 return {
                     id,
                     passed: false,
                     scorecard: {
                         id,
                         gatesPassed: false,
-                        gates: { syntaxAndContract: true, jpl60: jpl60Ok, importsDeclared: importsOk, testsPassed: false },
+                        gates: {
+                            syntaxAndContract: true,
+                            jpl60: jpl60Ok,
+                            importsDeclared: importsOk,
+                            testsPassed: false,
+                            ...(lintPassedGate !== undefined ? { lintPassed: lintPassedGate } : {}),
+                        },
                         mutationScore: computeMutationScore(verification),
                         complexity,
                         loc,
@@ -1006,7 +1389,13 @@ async function forgeSingleTarget(
             scorecard: {
                 id,
                 gatesPassed: true,
-                gates: { syntaxAndContract: true, jpl60: jpl60Ok, importsDeclared: importsOk, testsPassed: true },
+                gates: {
+                    syntaxAndContract: true,
+                    jpl60: jpl60Ok,
+                    importsDeclared: importsOk,
+                    testsPassed: true,
+                    ...(lintPassedGate !== undefined ? { lintPassed: lintPassedGate } : {}),
+                },
                 mutationScore,
                 complexity,
                 loc,
@@ -1069,12 +1458,13 @@ async function forgeSingleTarget(
                 break;
             }
             const baseFeedback = evaluated.find(e => e.retryFeedback)?.retryFeedback ?? lastReason;
+            const activeReviewSignature = activeValidationUnit.signature ?? target.requiredSignature ?? target.unit.signature ?? target.node.code[0] ?? '';
             let reviewerHint = '';
             if (reviewer && (reviewer.when === 'all-failed' || reviewer.when === 'always')) {
                 const sample = evaluated.find(e => e.normalizedImpl) ?? firstFail;
                 const verdict = await reviewForgedCandidate(reviewer, {
                     nodeId: target.nodeId,
-                    signature: target.unit.signature ?? target.node.code[0] ?? '',
+                    signature: activeReviewSignature,
                     intent: target.node.intent,
                     contract: target.node.contract,
                     body: sample?.normalizedImpl,
@@ -1092,6 +1482,7 @@ async function forgeSingleTarget(
             continue;
         }
 
+        const activeReviewSignature = activeValidationUnit.signature ?? target.requiredSignature ?? target.unit.signature ?? target.node.code[0] ?? '';
         let winnerId = rankedIds[0];
         let tieBreak: TieBreakVerdict | undefined;
         if (candidateCount > 1 && reviewer && (reviewer.when === 'tie' || reviewer.when === 'always')) {
@@ -1099,7 +1490,7 @@ async function forgeSingleTarget(
             if (tiedIds.length >= 2) {
                 const tb = await breakCandidateTieWithReviewer(reviewer, {
                     nodeId: target.nodeId,
-                    signature: target.unit.signature ?? target.node.code[0] ?? '',
+                    signature: activeReviewSignature,
                     intent: target.node.intent,
                     contract: target.node.contract,
                     candidates: tiedIds.map(id => {
@@ -1137,7 +1528,7 @@ async function forgeSingleTarget(
         if (reviewer && reviewer.when === 'always') {
             const verdict = await reviewForgedCandidate(reviewer, {
                 nodeId: target.nodeId,
-                signature: target.unit.signature ?? target.node.code[0] ?? '',
+                signature: activeReviewSignature,
                 intent: target.node.intent,
                 contract: target.node.contract,
                 body: normalizedImpl,
@@ -1168,8 +1559,7 @@ async function forgeSingleTarget(
                 } : {}),
             };
             const stagedPath = path.join(options.stagingDir, 'nodes', `${target.nodeId}.json`);
-            await fs.promises.mkdir(path.dirname(stagedPath), { recursive: true });
-            await fs.promises.writeFile(stagedPath, serializeNode(stagedNode), 'utf8');
+            await writeFileAtomic(stagedPath, serializeNode(stagedNode));
             if (options.signal?.aborted) {
                 options.onNodeState?.(target.nodeId, 'cancelled', { attempts: attemptsRun, workerId: lastWorkerId, model: lastModel, reason: 'Batch forge cancelled.' });
                 return {
@@ -1271,7 +1661,7 @@ async function forgeSingleTarget(
                     let depNode: SlateNode;
                     try {
                         const safeDep = assertSafeNodeId(options.workspaceRoot, depId);
-                        const depText = await fs.promises.readFile(safeDep.fullPath, 'utf8');
+                        const depText = await readFileWithRetry(safeDep.fullPath);
                         const waveOwnedText = waveContext.waveWrittenText.get(depId);
                         const waveBaseline = waveContext.waveStartNodes.get(depId);
                         depNode = (waveOwnedText !== undefined && waveOwnedText === depText && waveBaseline)
@@ -1443,6 +1833,7 @@ async function forgeSingleTarget(
             ...(lastReviewError ? { reviewError: lastReviewError } : {}),
             ...(tieBreak ? { tieBreak } : {}),
             ...(finalCasesFlagged ? { casesFlagged: true } : {}),
+            ...(target.preForgeWarnings && target.preForgeWarnings.length > 0 ? { warnings: target.preForgeWarnings } : {}),
             ...(shouldWrite && shouldAutoMerge ? {} : {
                 proposedCode: normalizedImpl,
                 ...(!hasPreAuthoredCheck && candidate.check ? { proposedCheck: candidate.check } : {}),
@@ -1474,6 +1865,7 @@ async function forgeSingleTarget(
         ...(lastReviewVerdict ? { reviewVerdict: lastReviewVerdict } : {}),
         ...(lastReviewError ? { reviewError: lastReviewError } : {}),
         ...(lastReviewVerdict?.casesFlagged ? { casesFlagged: true } : {}),
+        ...(target.preForgeWarnings && target.preForgeWarnings.length > 0 ? { warnings: target.preForgeWarnings } : {}),
     };
 }
 
@@ -1482,10 +1874,11 @@ async function forgeSingleTarget(
  * JPL-60 validation, optional Pydantic+pytest verification, and bounded revision retries.
  */
 export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<BatchForgeResult> {
+    validateBatchForgeOptions(options);
     const configPath = path.join(options.workspaceRoot, ...CONFIG_PATH.split('/'));
     let configText: string;
     try {
-        configText = await fs.promises.readFile(configPath, 'utf8');
+        configText = await readFileWithRetry(configPath);
     } catch (error) {
         throw new Error(`Cannot read ${CONFIG_PATH}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1512,9 +1905,13 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
         : defaultConcurrency;
     const maxRevisions = clampInt(options.maxRevisions, 1, 5, 3);
 
-    const requestedIds = Array.isArray(options.nodeIds)
-        ? Array.from(new Set(options.nodeIds.map(id => id.trim()).filter(Boolean)))
-        : [];
+    const requestedIds: string[] = [];
+    if (Array.isArray(options.nodeIds)) {
+        for (const raw of options.nodeIds) {
+            const trimmed = raw.trim();
+            if (trimmed && !requestedIds.includes(trimmed)) requestedIds.push(trimmed);
+        }
+    }
     const safeRequested = requestedIds.map(raw => assertSafeNodeId(options.workspaceRoot, raw));
 
     const nodeFiles = await discoverNodeFiles(options.workspaceRoot);
@@ -1528,13 +1925,13 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
         const nodeId = nodeIdForPath(relPath);
         if (!nodeId) continue;
         const fullPath = path.join(options.workspaceRoot, ...relPath.split('/'));
-        const text = await fs.promises.readFile(fullPath, 'utf8');
+        const text = await readFileWithRetry(fullPath);
         let pairedCodeText: string | undefined;
         try {
             const rawObj = JSON.parse(text) as { codeFile?: unknown };
             if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
                 const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
-                pairedCodeText = await fs.promises.readFile(path.join(options.workspaceRoot, ...codeRel.split('/')), 'utf8').catch(() => undefined);
+                pairedCodeText = await readFileWithRetry(path.join(options.workspaceRoot, ...codeRel.split('/'))).catch(() => undefined);
             }
         } catch {
             // Invalid JSON reported by indexNode
@@ -1631,13 +2028,26 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                 continue;
             }
 
-            if (!options.overwrite) {
-                const stubCheck = validateNodeStub(node, canonicalLang);
+            const isPatch = options.mode === 'patch';
+            const stubCheck = validateNodeStub(node, canonicalLang);
+            if (isPatch) {
+                if (stubCheck.valid) {
+                    results.push({
+                        nodeId: req.nodeId,
+                        status: 'failed',
+                        reason: 'Forge mode="patch" requires an existing implementation; use mode="forge" for stubs.',
+                        attempts: 0,
+                        written: false,
+                        durationMs: 0,
+                    });
+                    continue;
+                }
+            } else if (!options.overwrite) {
                 if (!stubCheck.valid) {
                     results.push({
                         nodeId: req.nodeId,
                         status: 'skipped',
-                        reason: 'Node already has an implementation (set overwrite: true to regenerate).',
+                        reason: 'Node already has an implementation (set overwrite: true to regenerate or mode: "patch" to edit in place).',
                         attempts: 0,
                         written: false,
                         durationMs: 0,
@@ -1659,6 +2069,16 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                 continue;
             }
 
+            let sigOverride: { validationUnit: ParsedUnit; headerText: string; stubSource: string } | undefined;
+            if (options.signature) {
+                sigOverride = resolveSignatureOverride(options.signature, node, unit, canonicalLang);
+            }
+            const preForgeWarnings: string[] = [];
+            if (!options.signature) {
+                const sigWarn = detectContractSignatureMismatch(req.nodeId, node.name, node.contract, unit.params, canonicalLang);
+                if (sigWarn) preForgeWarnings.push(sigWarn);
+            }
+
             const resultIndex = results.length;
             results.push({
                 nodeId: req.nodeId,
@@ -1676,6 +2096,12 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                     fullPath: req.fullPath,
                     node,
                     unit,
+                    ...(sigOverride ? {
+                        validationUnit: sigOverride.validationUnit,
+                        requiredSignature: sigOverride.headerText,
+                        overrideStubSource: sigOverride.stubSource,
+                    } : {}),
+                    ...(preForgeWarnings.length > 0 ? { preForgeWarnings } : {}),
                     initialHash: doc.sourceHash,
                     initialNodeFingerprint: computeSingleNodeMergeFingerprint(node),
                     initialInputFingerprint: computeForgeInputFingerprint(node, initialDeps.dependencies, initialDeps.missingDeps),
@@ -1814,18 +2240,18 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                 let nextPairedCode: string | undefined;
                 if (options.write !== false && resolvedAutoMerge && res.written) {
                     try {
-                        nextText = await fs.promises.readFile(item.target.fullPath, 'utf8');
+                        nextText = await readFileWithRetry(item.target.fullPath);
                         const rawObj = JSON.parse(nextText) as { codeFile?: unknown };
                         if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
                             const codeRel = pairedCodeRelPath(item.target.nodeId, rawObj.codeFile);
-                            nextPairedCode = await fs.promises.readFile(path.join(options.workspaceRoot, ...codeRel.split('/')), 'utf8').catch(() => undefined);
+                            nextPairedCode = await readFileWithRetry(path.join(options.workspaceRoot, ...codeRel.split('/'))).catch(() => undefined);
                         }
                     } catch {
                         nextText = null;
                     }
                 } else if (options.stagingDir) {
                     try {
-                        nextText = await fs.promises.readFile(path.join(options.stagingDir, 'nodes', `${item.target.nodeId}.json`), 'utf8');
+                        nextText = await readFileWithRetry(path.join(options.stagingDir, 'nodes', `${item.target.nodeId}.json`));
                     } catch {
                         nextText = null;
                     }
@@ -1868,6 +2294,9 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
 
     const advisories: string[] = [];
     for (const item of activeTargets) {
+        if (item.target.preForgeWarnings?.length) {
+            advisories.push(...item.target.preForgeWarnings);
+        }
         const doc = docById.get(item.target.nodeId);
         const cyc = doc?.metrics?.cyclomatic ?? 1;
         const nest = doc?.metrics?.maxNesting ?? 0;

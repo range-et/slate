@@ -61,7 +61,7 @@ const JPL60_MAX_LINES = 60;
 const UNIT_CHECK_MAX_LINES = 180;
 
 export const PYTHON_BATCH_FORGE_SYSTEM_PROMPT =
-    'You are a constrained local Python component forge engine. Follow JPL-60 rules strictly, provide concise implementation and pytest check (no docstrings or prose), and never import from slate.* or redefine dependencies already in scope. In pytest checks, omit match= on pytest.raises(ValueError) for type-mismatch cases on float/int params (Pydantic validate_call raises ValidationError). When a return annotation is np.ndarray, wrap 0-d NumPy scalar results with np.asarray(..., dtype=np.float64).';
+    'You are a constrained local Python component forge engine. Follow JPL-60 rules strictly, provide concise implementation and pytest check (no docstrings or prose), and never import from slate.* or redefine dependencies already in scope. In pytest checks, omit match= on pytest.raises(ValueError) for type-mismatch cases on float/int params (Pydantic validate_call raises ValidationError), and mock dependencies via monkeypatch.setattr(sys.modules[<target>.__module__], "<dep>", ...) (never patch("<targetName>.<dep>") or sys.modules[__name__]). When a return annotation is np.ndarray, wrap 0-d NumPy scalar results with np.asarray(..., dtype=np.float64).';
 
 export const FORBIDDEN_CLASS_FRAME_PY_MODULES = new Set([
     'os', 'sys', 'subprocess', 'shutil', 'pathlib', 'io', 'tempfile', 'glob', 'socket', 'ssl',
@@ -964,6 +964,40 @@ export class PythonSemanticProvider implements SemanticProvider {
     }
 }
 
+/**
+ * Canonicalize a Python parameter default expression using Lezer tokens so benign spacing
+ * reformats (e.g. `(1,2)` vs `(1, 2)`) match while preserving string literal contents verbatim
+ * and distinguishing absent defaults from explicit defaults.
+ */
+export function normalizePythonDefaultExpr(raw: string | null | undefined): string {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) return '';
+    const prefix = '_x = ';
+    const src = `${prefix}${trimmed}\n`;
+    const tree = pythonParser.parse(src);
+    const tokens: string[] = [];
+    const walk = (node: SyntaxNode): void => {
+        if (node.to <= prefix.length) return;
+        if (node.name === 'Comment') return;
+        if (node.name === 'String' || node.name === 'FormatString') {
+            tokens.push(src.slice(node.from, node.to));
+            return;
+        }
+        if (!node.firstChild) {
+            if (node.from >= prefix.length) {
+                const text = src.slice(node.from, node.to).trim();
+                if (text) tokens.push(text);
+            }
+            return;
+        }
+        for (let child: SyntaxNode | null = node.firstChild; child; child = child.nextSibling) {
+            walk(child);
+        }
+    };
+    walk(tree.topNode);
+    return tokens.join(' ');
+}
+
 export class PythonLanguageAdapter extends BaseLanguageAdapter {
     readonly language = 'python' as const;
     readonly displayName = 'Python';
@@ -1070,6 +1104,97 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
             throw new SlateFormatError(result.diagnostics[0].message);
         }
         return result;
+    }
+
+    override validateNodeDecorators(code: string): string[] {
+        const source = `${codeLines(code).join('\n')}\n`;
+        const { tree, text: normalized } = parseNormalizedPython(source);
+        const errors: string[] = [];
+        const checkArgList = (argList: SyntaxNode, snippet: string): void => {
+            const visitArg = (argNode: SyntaxNode): void => {
+                if (argNode.name === 'LambdaExpression') {
+                    errors.push(`Forbidden lambda expression in decorator arguments: "${snippet}".`);
+                    return;
+                }
+                if (argNode.name === 'VariableName' || argNode.name === 'PropertyName') {
+                    const ident = normalized.slice(argNode.from, argNode.to).trim();
+                    const forbidden = findForbiddenDecoratorSegment([ident]);
+                    if (forbidden) {
+                        const kind = FORBIDDEN_DECORATOR_IDENTIFIERS.has(forbidden) ? 'builtin/runtime' : 'dunder';
+                        errors.push(`Forbidden ${kind} identifier "${forbidden}" in decorator arguments: "${snippet}".`);
+                    }
+                }
+                for (let c = argNode.firstChild; c; c = c.nextSibling) {
+                    visitArg(c);
+                }
+            };
+            visitArg(argList);
+        };
+        const visit = (node: SyntaxNode): void => {
+            if (node.name === 'Decorator') {
+                const snippet = normalized.slice(node.from, node.to).trim();
+                const kids = directNodeChildren(node).filter(c => c.name !== 'At' && c.name !== '@' && c.name !== 'Comment');
+                if (kids.length === 0) {
+                    errors.push(`Unsafe or malformed decorator: "${snippet}".`);
+                } else {
+                    let nameParts: string[] | null = null;
+                    let argList: SyntaxNode | null = null;
+                    if (kids[0].name === 'VariableName') {
+                        const parts: string[] = [normalized.slice(kids[0].from, kids[0].to)];
+                        let idx = 1;
+                        while (
+                            idx + 1 < kids.length
+                            && kids[idx].name === '.'
+                            && (kids[idx + 1].name === 'VariableName' || kids[idx + 1].name === 'PropertyName')
+                        ) {
+                            parts.push(normalized.slice(kids[idx + 1].from, kids[idx + 1].to));
+                            idx += 2;
+                        }
+                        if (idx === kids.length - 1 && kids[idx].name === 'ArgList') {
+                            argList = kids[idx];
+                            idx += 1;
+                        }
+                        if (idx === kids.length) nameParts = parts;
+                    } else if (kids.length === 1 && isDottedPythonName(kids[0])) {
+                        nameParts = dottedPythonNameParts(kids[0], normalized);
+                    } else if (kids.length === 1 && kids[0].name === 'CallExpression') {
+                        const callKids = directNodeChildren(kids[0]).filter(c => c.name !== 'Comment');
+                        if (callKids.length === 2 && isDottedPythonName(callKids[0]) && callKids[1].name === 'ArgList') {
+                            nameParts = dottedPythonNameParts(callKids[0], normalized);
+                            argList = callKids[1];
+                        }
+                    }
+                    if (!nameParts || nameParts.length === 0) {
+                        errors.push(`Arbitrary expressions are refused in decorators: "${snippet}".`);
+                    } else {
+                        const forbidden = findForbiddenDecoratorSegment(nameParts);
+                        if (forbidden) {
+                            const kind = FORBIDDEN_DECORATOR_IDENTIFIERS.has(forbidden) ? 'builtin/runtime' : 'dunder';
+                            errors.push(`Forbidden ${kind} identifier "${forbidden}" in decorator: "${snippet}".`);
+                        }
+                        if (argList) {
+                            checkArgList(argList, snippet);
+                        }
+                    }
+                }
+            }
+            for (let child = node.firstChild; child; child = child.nextSibling) {
+                visit(child);
+            }
+        };
+        visit(tree.topNode);
+        return errors;
+    }
+
+    override signatureToStubSource(rawSignature: string): string {
+        const trimmed = rawSignature.trim();
+        const header = trimmed.endsWith(':') ? trimmed : `${trimmed}:`;
+        return `${header}\n    pass`;
+    }
+
+    override buildContractDeclarationPattern(nodeName: string): RegExp {
+        const escaped = nodeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`\\b(?:async\\s+)?def\\s+${escaped}\\s*\\(`, 'g');
     }
 
     override validateNodeAst(
@@ -1444,6 +1569,9 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
         signatureOnlySection: string;
         promptTargetSource: string;
         targetUnit: ParsedUnit;
+        omitUnitCheck?: boolean;
+        patchInstructions?: string;
+        requiredSignature?: string;
     }): string {
         const {
             ownerClassName,
@@ -1459,49 +1587,63 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
             signatureOnlySection,
             promptTargetSource,
             targetUnit,
+            omitUnitCheck,
+            patchInstructions,
+            requiredSignature,
         } = params;
-        return [
-            `You are a constrained local component forge engine. Follow JPL-60 rules strictly.`,
-            ownerClassName
-                ? `Implement exactly the Python method below for class ${ownerClassName} and forge its corresponding pytest unit check.`
-                : `Implement exactly the Python function below and forge its corresponding pytest unit check.`,
-            `Intent: ${intent}`,
-            contract ? `Contract: ${contract}` : '',
-            targetImports.length > 0 ? `Pre-declared imports (already at module top): ${targetImports.join('; ')}` : '',
-            casesFormatted ? `Structured Cases:\n${casesFormatted}` : '',
-            feedbackFormatted,
-            [
-                `Rules:`,
-                `- Preserve decorators, ${ownerClassName ? 'method' : 'function'} name, signature, and parameter/return type annotations.`,
-                ownerClassName
-                    ? `- Output ONLY the unindented \`def ${targetName}(...):\` method definition (do NOT wrap it inside \`class ${ownerClassName}:\`).`
-                    : '',
-                `- The implementation MUST be <=60 lines, strictly typed, with bounded control flow (JPL-60).`,
-                ownerClassName
-                    ? `- Class ${ownerClassName} and listed dependencies are already imported in the test file. NEVER import from slate.* or file paths, and NEVER redefine listed dependencies inside your method.`
-                    : `- Listed dependencies are already in scope inside your function; ${targetName} is already imported in the test file. NEVER import from slate.* or file paths, and NEVER redefine listed dependencies inside your function.`,
-                ownerClassName
-                    ? `- The unit check MUST be a pytest function (def test_${targetName}(): ...) that constructs ${ownerClassName} and verifies the contract/cases (use pytest.approx for float comparisons).`
-                    : `- The unit check MUST be a pytest function (def test_${targetName}(): ...) verifying the contract and cases (use pytest.approx for float comparisons).`,
-            ].filter(Boolean).join('\n'),
-            ownerFrameSection,
-            siblingSection,
-            neighborSection,
-            signatureOnlySection,
-            `### Target stub: ${targetUnit.qualifiedName}\n\`\`\`python\n${promptTargetSource}\n\`\`\``,
-            [
-                `Output format (use these exact section headers):`,
-                `### Implementation`,
-                `\`\`\`python`,
-                `def ${targetName}(...):`,
-                `    ...`,
-                `\`\`\``,
+        const isPatch = Boolean(patchInstructions?.trim());
+        const unitLabel = ownerClassName ? `method for class ${ownerClassName}` : 'function';
+        const headerTask = isPatch
+            ? (omitUnitCheck
+                ? `Apply the surgical patch below to the existing Python ${unitLabel} (keep untouched logic intact).`
+                : `Apply the surgical patch below to the existing Python ${unitLabel} and output its pytest unit check.`)
+            : (omitUnitCheck
+                ? `Implement the Python ${unitLabel} below (JPL-60, <=60 lines).`
+                : `Implement the Python ${unitLabel} below and its pytest unit check (JPL-60, <=60 lines).`);
+        const mockScopeRule = ownerClassName
+            ? `- Pytest check: define \`def test_${targetName}():\` constructing \`${ownerClassName}\` (use pytest.approx for floats). Module deps live in \`${ownerClassName}.__module__\`: mock via \`monkeypatch.setattr(sys.modules[${ownerClassName}.__module__], "<dep>", ...)\` or sibling via \`monkeypatch.setattr(${ownerClassName}, "<sibling>", ...)\` — NEVER \`patch("${targetName}.<dep>")\` or \`sys.modules[__name__]\`.`
+            : `- Pytest check: define \`def test_${targetName}():\` verifying contract/cases (use pytest.approx for floats). Target and deps live in \`${targetName}.__module__\`: mock via \`monkeypatch.setattr(sys.modules[${targetName}.__module__], "<dep>", ...)\` — NEVER \`patch("${targetName}.<dep>")\` or \`sys.modules[__name__]\`.`;
+        const outputLines = [
+            `Output format:`,
+            `### Implementation`,
+            `\`\`\`python`,
+            `def ${targetName}(...):`,
+            `    ...`,
+            `\`\`\``,
+            ...(omitUnitCheck ? [] : [
                 `### Unit Check`,
                 `\`\`\`python`,
                 `def test_${targetName}():`,
                 `    ...`,
                 `\`\`\``,
-            ].join('\n'),
+            ]),
+        ];
+        return [
+            `Constrained local forge engine (JPL-60). ${headerTask}`,
+            `Intent: ${intent}`,
+            contract ? `Contract: ${contract}` : '',
+            isPatch ? `### Patch Instructions\n${patchInstructions!.trim()}` : '',
+            requiredSignature ? `### Required Updated Signature\n\`\`\`python\n${requiredSignature.trim()}\n\`\`\`` : '',
+            targetImports.length > 0 ? `Pre-declared imports (already at module top): ${targetImports.join('; ')}` : '',
+            casesFormatted ? `Structured Cases:\n${casesFormatted}` : '',
+            feedbackFormatted,
+            [
+                `Rules:`,
+                `- Preserve decorators, name, signature, and parameter/return types${requiredSignature ? ' (matching Required Updated Signature)' : ''}; <=60 lines, bounded control flow (JPL-60).`,
+                ownerClassName
+                    ? `- Output ONLY the unindented \`def ${targetName}(...):\` method (no \`class ${ownerClassName}:\` wrapper).`
+                    : '',
+                ownerClassName
+                    ? `- ${ownerClassName} and listed dependencies are already in scope; NEVER import from slate.* or redefine listed dependencies.`
+                    : `- Listed dependencies are already in scope; NEVER import from slate.* or redefine listed dependencies.`,
+                !omitUnitCheck ? mockScopeRule : '',
+            ].filter(Boolean).join('\n'),
+            ownerFrameSection,
+            siblingSection,
+            neighborSection,
+            signatureOnlySection,
+            `${isPatch ? '### Current Implementation' : '### Target stub'}: ${targetUnit.qualifiedName}\n\`\`\`python\n${promptTargetSource}\n\`\`\``,
+            outputLines.join('\n'),
         ].filter(Boolean).join('\n\n');
     }
 
@@ -1672,6 +1814,19 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
 
         if (implUnits.length === 1 && implUnits[0].name === targetUnit.name) {
             const generatedUnit = implUnits[0];
+            if (Boolean(generatedUnit.async) !== Boolean(targetUnit.async)) {
+                diagnostics.push(`Candidate async modifier (${Boolean(generatedUnit.async)}) does not match target (${Boolean(targetUnit.async)}).`);
+            }
+            const expectedDecorators = (targetUnit.decorators ?? []).map(d => d.trim()).filter(Boolean);
+            const actualDecorators = (generatedUnit.decorators ?? []).map(d => d.trim()).filter(Boolean);
+            if (
+                expectedDecorators.length !== actualDecorators.length
+                || expectedDecorators.some((dec, idx) => dec !== actualDecorators[idx])
+            ) {
+                diagnostics.push(
+                    `Candidate decorators (${actualDecorators.join(', ') || 'none'}) do not match target (${expectedDecorators.join(', ') || 'none'}).`,
+                );
+            }
             if (targetUnit.params && generatedUnit.params) {
                 if (generatedUnit.params.length !== targetUnit.params.length) {
                     diagnostics.push(`Candidate parameter count does not match target stub (expected ${targetUnit.params.length}, got ${generatedUnit.params.length}).`);
@@ -1681,6 +1836,12 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
                         const gp = generatedUnit.params[i];
                         if (gp.name !== tp.name) {
                             diagnostics.push(`Candidate parameter ${i + 1} named "${gp.name}" does not match target parameter "${tp.name}".`);
+                        }
+                        if ((gp.kind ?? 'keyword') !== (tp.kind ?? 'keyword')) {
+                            diagnostics.push(`Candidate parameter "${tp.name}" kind "${gp.kind ?? 'keyword'}" does not match target "${tp.kind ?? 'keyword'}".`);
+                        }
+                        if (normalizePythonDefaultExpr(gp.default) !== normalizePythonDefaultExpr(tp.default)) {
+                            diagnostics.push(`Candidate parameter "${tp.name}" default value "${gp.default ?? ''}" does not match target "${tp.default ?? ''}".`);
                         }
                         if ((gp.annotation ?? '').trim() !== (tp.annotation ?? '').trim()) {
                             diagnostics.push(`Candidate parameter "${tp.name}" type annotation "${gp.annotation ?? ''}" does not match target "${tp.annotation ?? ''}".`);

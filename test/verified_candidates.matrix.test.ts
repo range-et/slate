@@ -108,9 +108,9 @@ describe('S-701 Verified Candidates, Revision Loop & Local LLM Health Matrix', (
             annotation: null,
             decorators: [],
             params: [
-                { name: 'val', annotation: 'int', default: null, kind: 'positional' },
-                { name: 'low', annotation: 'int', default: null, kind: 'positional' },
-                { name: 'high', annotation: 'int', default: null, kind: 'positional' },
+                { name: 'val', annotation: 'int', default: null, kind: 'keyword' },
+                { name: 'low', annotation: 'int', default: null, kind: 'keyword' },
+                { name: 'high', annotation: 'int', default: null, kind: 'keyword' },
             ],
             returnAnnotation: 'int',
             signature: 'def clamp(val: int, low: int, high: int) -> int',

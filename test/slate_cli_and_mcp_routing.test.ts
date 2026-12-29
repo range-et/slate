@@ -256,7 +256,8 @@ describe('Slice 1 (#95): Unified slate CLI entrypoint', () => {
 
         const instrCap = captureIo();
         expect(await runSlateCli(['instructions'], instrCap.io)).toBe(0);
-        expect(instrCap.stdout()).toContain('Slate Frontier Architect Instructions');
+        expect(instrCap.stdout()).toContain('Slate Harness System Prompt');
+        expect(instrCap.stdout()).toContain('slate_verify_node');
 
         const toolsCap = captureIo();
         expect(await runSlateCli(['tools'], toolsCap.io)).toBe(0);

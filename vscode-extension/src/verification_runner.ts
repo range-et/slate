@@ -138,6 +138,13 @@ export function collectExpandedDependencies(
                 extraSeeds.push(mergedTypeId);
             }
         }
+    } else if (rootNode.kind === 'class') {
+        for (const methodId of methodsByOwner.get(rootId) ?? []) {
+            extraSeeds.push(methodId);
+        }
+        for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(rootId)}::${rootNode.name}`) ?? []) {
+            extraSeeds.push(mergedTypeId);
+        }
     } else if (!rootNode.kind) {
         for (const mergedTypeId of mergedTypesByFolderAndName.get(`${folderOf(rootId)}::${rootNode.name}`) ?? []) {
             extraSeeds.push(mergedTypeId);
@@ -152,11 +159,16 @@ export function collectExpandedDependencies(
 
 function sortPythonMethods(methods: Array<[string, SlateNode]>): Array<[string, SlateNode]> {
     return [...methods].sort(([leftId, left], [rightId, right]) => {
-        if (left.name === '__init__' && right.name !== '__init__') return -1;
-        if (right.name === '__init__' && left.name !== '__init__') return 1;
-        if (left.order !== undefined && right.order !== undefined && left.order !== right.order) {
-            return left.order - right.order;
+        const leftHasOrder = left.order !== undefined;
+        const rightHasOrder = right.order !== undefined;
+        if (leftHasOrder && rightHasOrder && left.order !== right.order) {
+            return left.order! - right.order!;
         }
+        if (!leftHasOrder && !rightHasOrder) {
+            if (left.name === '__init__' && right.name !== '__init__') return -1;
+            if (right.name === '__init__' && left.name !== '__init__') return 1;
+        }
+        if (leftHasOrder !== rightHasOrder) return leftHasOrder ? -1 : 1;
         return leftId.localeCompare(rightId);
     });
 }
@@ -1149,6 +1161,7 @@ export function generateVerificationFiles(
     }
 
     const siblingMethods: Array<[string, SlateNode]> = [];
+    const targetOwnedMethods: Array<[string, SlateNode]> = [];
     const emittedDepEntries: Array<[string, SlateNode]> = [];
     const depExportNames = new Set<string>();
     const preludeExportNames = new Set<string>();
@@ -1167,6 +1180,13 @@ export function generateVerificationFiles(
                     pushImport(imp);
                 }
                 siblingMethods.push([depId, depNode]);
+                continue;
+            }
+            if (node.kind === 'class' && nodeId && depNode.classOwner === nodeId) {
+                for (const imp of depNode.imports ?? []) {
+                    pushImport(imp);
+                }
+                targetOwnedMethods.push([depId, depNode]);
                 continue;
             }
             if (depNode.classOwner && depClassFrameIds.has(depNode.classOwner)) {
@@ -1483,8 +1503,12 @@ export function generateVerificationFiles(
         if (postOwnerDepBlocks.length > 0) {
             moduleParts.push(...postOwnerDepBlocks);
         }
-        moduleParts.push(`\n# Target implementation: ${node.name}`);
-        moduleParts.push(...node.code);
+        if (node.kind === 'class' && targetOwnedMethods.length > 0) {
+            moduleParts.push(...assemblePythonClassLines(node, targetOwnedMethods, undefined, `\n# Target class: ${node.name}`));
+        } else {
+            moduleParts.push(`\n# Target implementation: ${node.name}`);
+            moduleParts.push(...node.code);
+        }
 
         const validateBlock = buildPythonValidateCallBlock(node.name, validateCallMode, 'function');
         if (validateBlock) {
@@ -3537,6 +3561,7 @@ async function runTsNodeVerification(
         }
 
         const siblingMethods: Array<[string, SlateNode]> = [];
+        const targetOwnedMethods: Array<[string, SlateNode]> = [];
         const ownerMergedTypes: Array<[string, SlateNode]> = [];
         const targetMergedTypes: Array<[string, SlateNode]> = [];
         const methodsByClassDep = new Map<string, Array<[string, SlateNode]>>();
@@ -3547,6 +3572,10 @@ async function runTsNodeVerification(
             if (ownerNode && dep === ownerNode) continue;
             if (node.classOwner && dep.classOwner === node.classOwner) {
                 siblingMethods.push([depId, dep]);
+                continue;
+            }
+            if (node.kind === 'class' && dep.classOwner === nodeId) {
+                targetOwnedMethods.push([depId, dep]);
                 continue;
             }
             if (ownerNode && dep.kind === 'type' && dep.name === ownerNode.name) {
@@ -3587,6 +3616,7 @@ async function runTsNodeVerification(
         const targetModuleExtraCode = [
             ...(ownerNode ? ownerNode.code : []),
             ...siblingMethods.flatMap(([, m]) => m.code),
+            ...targetOwnedMethods.flatMap(([, m]) => m.code),
             ...ownerMergedTypes.flatMap(([, t]) => t.code),
             ...targetMergedTypes.flatMap(([, t]) => t.code),
         ].join('\n');
@@ -3856,6 +3886,21 @@ async function runTsNodeVerification(
                 ...siblingMethods.flatMap(([, m]) => m.imports ?? []),
                 ...ownerMergedTypes.flatMap(([, t]) => t.imports ?? []),
                 ...(node.imports ?? []),
+            ];
+        } else if (node.kind === 'class' && targetOwnedMethods.length > 0) {
+            const sortedOwned = sortTsVerificationMethods(targetOwnedMethods).map(([id, m]) => ({
+                id,
+                labelPrefix: 'Owned',
+                node: m,
+            }));
+            assembledTargetCodeLines = [
+                ...targetMergedTypes.flatMap(([, t]) => t.code),
+                ...assembleTsClassLines(node.code, sortedOwned, { memberComments: true }),
+            ];
+            rawTargetImports = [
+                ...targetMergedTypes.flatMap(([, t]) => t.imports ?? []),
+                ...(node.imports ?? []),
+                ...targetOwnedMethods.flatMap(([, m]) => m.imports ?? []),
             ];
         } else {
             assembledTargetCodeLines = [

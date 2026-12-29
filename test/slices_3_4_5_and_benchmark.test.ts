@@ -110,14 +110,14 @@ describe('Slice 3 (#97): Governed Code Scratchpad', () => {
             expect(badRes.isError).toBe(true);
             expect(badRes.content[0].text).toMatch(/failed verification/i);
 
-            // Compile stays drift-free; CI warns by default and fails under strictNoOverrides
+            // Compile stays drift-free; default CI tracks overrides silently (zero warnings) and fails under strictNoOverrides
             const compileRes = await server.callTool('slate_compile', {});
             expect(compileRes.isError, compileRes.content[0].text).toBe(false);
 
-            const warnCi = verifyProjectCi(ws);
-            expect(warnCi.valid).toBe(true);
-            expect(warnCi.scratchpadOverrides).toEqual(['ops/add_one']);
-            expect(warnCi.warnings.some(w => w.includes('[SCRATCHPAD_OVERRIDE]'))).toBe(true);
+            const defaultCi = verifyProjectCi(ws);
+            expect(defaultCi.valid).toBe(true);
+            expect(defaultCi.scratchpadOverrides).toEqual(['ops/add_one']);
+            expect(defaultCi.warnings.some(w => w.includes('[SCRATCHPAD_OVERRIDE]'))).toBe(false);
 
             const strictCi = verifyProjectCi(ws, { strictNoOverrides: true });
             expect(strictCi.valid).toBe(false);

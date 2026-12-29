@@ -16,9 +16,9 @@ Slate is a visual node canvas and Two-Tier build harness for composing software.
 
 1. **Atomic Library Units (`slate/nodes/**/*.json`):** Each unit holds one function, class, or prelude block constrained by JPL-60 (`<= 60` lines, typed inputs and return annotation, intent, contract, structured cases, and checks).
 2. **Deterministic Flows (`slate/flows/**/*.json`):** Functions connect through typed ports and wires, including `branch`, `foreach`, and `repeat` control regions. Slate compiles flows directly to native modules.
-3. **Two-Tier AI Division of Labor:**
-   - **Tier 1 — Frontier Architect (MCP):** Connects over the Model Context Protocol (`vscode-extension/out/mcp/slate_mcp_server.js`) to search nodes, place canvas notes, pan the canvas camera, define typed stubs (`slate_define_stub`, no body code allowed), wire flows, and trigger batch forging.
-   - **Tier 2 — Component Forge (HTTP):** Receives bounded micro-packets (`<= 600` input tokens, `1536` default output tokens) over OpenAI-compatible HTTP SSE (`llama.cpp`, Ollama, LM Studio, or OpenRouter) and writes each bounded body plus unit check, verified automatically.
+3. **Two-Tier AI Division of Labor (Economic Leverage):**
+   - **Tier 1 — Frontier Architect (MCP):** Connects over the Model Context Protocol (`vscode-extension/out/mcp/slate_mcp_server.js`) to search nodes, place canvas notes, pan the canvas camera, define typed stubs (`slate_define_stub` stays stub-only for bulk offloading), wire flows, trigger parallel batch forging, and make direct verified fixes on individual failing nodes (`slate/nodes/<id>.<ext>` or `slate_scratchpad` + `slate_verify_node`).
+   - **Tier 2 — Component Forge Worker Pool (HTTP):** Receives bounded micro-packets (`<= 600` default stub input tokens, `1536` default output tokens) over OpenAI-compatible HTTP SSE (`llama.cpp`, Ollama, LM Studio, or OpenRouter) and writes each bounded body plus unit check in parallel, verified automatically.
 
 ### Micro-Packet Forging & Confined Review
 
@@ -69,9 +69,16 @@ Set up Slate from https://github.com/range-et/slate.git for my workspace:
      (or run `npm run package-extension -- --install` to verify, package, and install the VSIX).
 4. Verify the MCP server binary responds to tool discovery:
    `node <path-to-slate>/vscode-extension/out/mcp/slate_mcp_server.js --workspace "<path-to-target-project>" --list-tools`
-5. Register `slate` in my MCP client configuration running `node` with `["<path-to-slate>/vscode-extension/out/mcp/slate_mcp_server.js", "--workspace", "<path-to-target-project>"]` (and pass `OPENROUTER_API_KEY` or `SLATE_LLM_API_KEY` in `env` if using a remote endpoint).
+5. Ask me to confirm that I trust `<path-to-target-project>` to run its tests/linters, then register `slate` in my MCP client configuration running `node` with `["<path-to-slate>/vscode-extension/out/mcp/slate_mcp_server.js", "--workspace", "<path-to-target-project>"]` — adding `"--trust-workspace"` only after I confirm (standalone MCP servers require explicit `--trust-workspace` to execute tests, linters, `slate_verify_node`, `slate_scratchpad`, or `slate_forge_batch`; pass `OPENROUTER_API_KEY` or `SLATE_LLM_API_KEY` in `env` if using a remote endpoint).
 6. Do not put raw API keys inside `slate/slate.json`. Reload VS Code after installing the VSIX.
+7. Load Slate's built-in harness system prompt (delivered automatically on MCP `initialize`, readable at `slate://instructions` / prompt `slate-architect-instructions`, or printable for any CLI/agent harness via `node <path-to-slate>/scripts/slate-cli.mjs instructions`).
 ```
+
+### Built-In Harness System Prompt
+
+Slate ships its own canonical harness operating prompt ([slate_instructions.ts](vscode-extension/src/mcp/slate_instructions.ts)) explaining when to stub and bulk-forge via Tier-2, when to compose Flows, when to directly edit `slate/nodes/<id>.<ext>` + `slate_verify_node`, and how to batch-patch (`mode: "patch"`), lint, compile, and run CI:
+- **MCP clients:** Delivered automatically in `initialize.result.instructions`, exposed as the `slate://instructions` resource and `slate-architect-instructions` prompt.
+- **Any CLI / custom agent harness:** Print the exact prompt with `slate instructions` (or `node <path-to-slate>/scripts/slate-cli.mjs instructions`).
 
 ---
 

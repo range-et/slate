@@ -5,16 +5,20 @@ import * as readline from 'readline';
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
 
-import { withFileLock, writeFileAtomic } from '../atomic_fs';
+import { readFileWithRetry, withFileLock, writeFileAtomic } from '../atomic_fs';
 import { batchForgeWorkspace, compactBatchForgeResult } from '../batch_forge';
 import { formatCompiledFiles } from '../compile_formatter';
+import { runForgeLinter, type ForgeLinterExec } from '../forge_linter';
 import { exportContractTests, forgeBlindTests } from '../contract_tests';
 import {
+    computeCodeHash,
+    extractTopLevelImportsFromCode,
     migrateWorkspaceNodesToPaired,
     pairedCodeRelPath,
     readNodeFromDisk,
     syncWorkspaceCodeHashes,
     writePairedNodeToDisk,
+    type SerializedPairedNode,
 } from '../node_storage';
 import { ForgeJobManager } from '../forge_jobs';
 import { UsageLedger } from '../usage_ledger';
@@ -27,17 +31,17 @@ import {
 import { liftStraightLineNodeToFlow, type LiftCallTarget } from '../flow_lifter';
 import { runFlow } from '../flow_runner';
 import { runFlowGuardrails } from '../guardrails_runner';
-import { runNodeVerification } from '../verification_runner';
+import { collectExpandedDependencies, runNodeVerification } from '../verification_runner';
 import { buildOverrideProvenance, isScratchpadOverride, sanitizeSandboxName } from '../generated/scratchpad_core';
 import { classifyGlueSeverity, scoreGlueCandidate } from '../generated/composition_audit_core';
 import { compareSemver, evaluateVersionStatus } from '../generated/version_core';
 import {
-    assertSafeNodeId, classFrameFromHeader, CONFIG_PATH, DEFAULT_NODE_LANGUAGE, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, mergeLayouts, NODES_DIR,
+    assertSafeNodeId, classFrameFromHeader, codeText, CONFIG_PATH, DEFAULT_NODE_LANGUAGE, emptyLayout, extractClassFrameMetadata, indexNode, LAYOUT_PATH, mergeLayouts, NODES_DIR,
     nodeIdForPath, parseConfig, parseLayout, parseNode,
     pathForNodeId, serializeConfig, serializeLayout, serializeNode,
     validateNodeStub, validateStubBody,
     type SlateConfig, type SlateLayout, type SlateLlmConfig, type SlateLlmProvider,
-    type SlateNode, type StubValidationResult
+    type SlateNode, type StubValidationResult, type ValidateCallMode,
 } from '../slate_folder';
 import type {
     AgentActivityEvent,
@@ -58,8 +62,8 @@ import type {
     SlateFlow,
     TestCase,
 } from '../harness_protocol';
-import { compileProjectForLanguage, getLanguageAdapter, listRegisteredLanguages, tryGetLanguageAdapter } from '../language_adapter';
-import { isSlateGeneratedContent, normalizeCompileOutputPath, RESERVED_OUTPUT_ROOTS } from '../language_types';
+import { compileProjectForLanguage, getLanguageAdapter, listRegisteredLanguages, sourceHash, tryGetLanguageAdapter } from '../language_adapter';
+import { isSlateGeneratedContent, normalizeCompileOutputPath, RESERVED_OUTPUT_ROOTS, tryNormalizeLanguage } from '../language_types';
 import { checkLlamaHealth, credentialPairingKey, DEFAULT_OPENROUTER_MODEL, evaluateProjectCredentialAccess, inferProviderFromEndpoint, resolveLlmConfig, validateLlmEndpointUrl, type LlmConfigInput } from '../llama_transport';
 import { LIVE_BRIDGE_TOKEN_HEADER, readValidatedLiveBridgeRecord } from '../live_bridge';
 import { assertPathInsideRealDir, assertSafeCompileOutDir, caseCollisionKey } from '../path_safety';
@@ -91,7 +95,7 @@ import {
     SLATE_MCP_INSTRUCTIONS,
 } from './slate_instructions';
 
-export const SLATE_TOOL_VERSION = '0.3.2';
+export const SLATE_TOOL_VERSION = '0.3.3';
 export const SLATE_MASTER_VERSION_URL = 'https://range-et.github.io/slate/version.json';
 
 export {
@@ -109,6 +113,7 @@ export interface SlateMcpServerOptions {
     versionManifestUrl?: string;
     bridgeDir?: string;
     activityHeartbeatMs?: number;
+    linterExec?: ForgeLinterExec;
 }
 
 export interface SlateMcpBridge {
@@ -463,6 +468,11 @@ const RAW_MCP_TOOLS = [
                 verify: { type: 'boolean' },
                 write: { type: 'boolean' },
                 overwrite: { type: 'boolean' },
+                mode: { type: 'string', enum: ['forge', 'patch'] },
+                patchInstructions: { type: 'string' },
+                signature: { type: 'string' },
+                preserveCheck: { type: 'boolean' },
+                inputBudgetTokens: { type: 'number' },
                 verbose: { type: 'boolean' },
                 ...LLM_OVERRIDE_PROPS,
             },
@@ -482,6 +492,11 @@ const RAW_MCP_TOOLS = [
                 verify: { type: 'boolean' },
                 autoMerge: { type: 'boolean' },
                 overwrite: { type: 'boolean' },
+                mode: { type: 'string', enum: ['forge', 'patch'] },
+                patchInstructions: { type: 'string' },
+                signature: { type: 'string' },
+                preserveCheck: { type: 'boolean' },
+                inputBudgetTokens: { type: 'number' },
                 ...LLM_OVERRIDE_PROPS,
             },
         },
@@ -596,7 +611,7 @@ const RAW_MCP_TOOLS = [
     },
     {
         name: 'slate_scratchpad',
-        description: 'Direct code escape hatch: verified node "override" with provenance, or ".slate/scratchpad/" "sandbox".',
+        description: 'Direct verified node edit with provenance, or ".slate/scratchpad/" sandbox.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -604,10 +619,27 @@ const RAW_MCP_TOOLS = [
                 nodeId: { type: 'string' },
                 sandboxName: { type: 'string' },
                 code: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+                imports: { type: 'array', items: { type: 'string' } },
+                check: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
                 reason: { type: 'string' },
                 cases: { type: 'array', items: { type: 'object' } },
                 verify: { type: 'boolean' },
                 language: { type: 'string' },
+            },
+        },
+    },
+    {
+        name: 'slate_verify_node',
+        description: 'Verify edited node(s) (AST/JPL-60/linter/tests) and seal codeHash on pass.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                nodeId: { type: 'string' },
+                nodeIds: { type: 'array', items: { type: 'string' } },
+                write: { type: 'boolean' },
+                lint: { type: 'boolean' },
+                timeoutMs: { type: 'number' },
+                validateCall: { type: 'string', enum: ['strict', 'lax', 'off'] },
             },
         },
     },
@@ -762,11 +794,46 @@ export class SlateMcpServer {
     /** Read a file's text; returns null only when the file is missing, throws on any other failure. */
     private async readTextIfExists(rel: string): Promise<string | null> {
         try {
-            return await fs.readFile(this.absPath(rel), 'utf8');
+            return await readFileWithRetry(this.absPath(rel));
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
             throw new Error(`Cannot read "${rel}": ${(error as Error).message}`);
         }
+    }
+
+    /** Capture current disk contents of a node's JSON + paired code file for TOCTOU write-conflict detection. */
+    private async snapshotNodeDiskState(nodeId: string): Promise<{
+        jsonText: string | null;
+        codeRel: string | null;
+        codeText: string | null;
+    }> {
+        const nodeRelPath = pathForNodeId(nodeId);
+        const jsonText = await this.readTextIfExists(nodeRelPath);
+        let codeRel: string | null = null;
+        let codeText: string | null = null;
+        if (jsonText !== null) {
+            try {
+                const raw = JSON.parse(jsonText) as { codeFile?: unknown };
+                if (typeof raw.codeFile === 'string' && raw.codeFile) {
+                    codeRel = pairedCodeRelPath(nodeId, raw.codeFile);
+                    codeText = await this.readTextIfExists(codeRel);
+                }
+            } catch {
+                // Invalid JSON will surface when parsing or via raw jsonText comparison
+            }
+        }
+        return { jsonText, codeRel, codeText };
+    }
+
+    /** Return true if a node's JSON or paired code file changed on disk since `before` (including lock toggles or deletion). */
+    private async hasNodeDiskStateChanged(
+        nodeId: string,
+        before: { jsonText: string | null; codeRel: string | null; codeText: string | null },
+    ): Promise<boolean> {
+        const current = await this.snapshotNodeDiskState(nodeId);
+        return current.jsonText !== before.jsonText
+            || current.codeRel !== before.codeRel
+            || current.codeText !== before.codeText;
     }
 
     /** Read + parse + hydrate an existing node (paired or legacy inline); null if missing. */
@@ -805,9 +872,9 @@ export class SlateMcpServer {
         await writeFileAtomic(full, content);
     }
 
-    private async writeNodePaired(nodeId: string, node: SlateNode): Promise<void> {
+    private async writeNodePaired(nodeId: string, node: SlateNode): Promise<SerializedPairedNode> {
         const defaultLang = await this.defaultProjectLanguage();
-        await writePairedNodeToDisk(this.workspaceRoot, nodeId, node, defaultLang);
+        return writePairedNodeToDisk(this.workspaceRoot, nodeId, node, defaultLang);
     }
 
     private async readLayout(): Promise<SlateLayout> {
@@ -1498,8 +1565,17 @@ export class SlateMcpServer {
                 return { nodeIds: ids, flowId, phase: 'wiring', label: flowId ? `Wiring ${flowId}` : 'Updating graph', ttlMs: 20000 };
             case 'slate_run_flow':
             case 'slate_verify_flow':
+            case 'slate_verify_node':
             case 'slate_verify_ci':
-                return { nodeIds: ids, flowId, phase: 'verifying', label: flowId ? `Verifying ${flowId}` : 'Verifying workspace', ttlMs: 20000 };
+                return {
+                    nodeIds: ids,
+                    flowId,
+                    phase: 'verifying',
+                    label: flowId
+                        ? `Verifying ${flowId}`
+                        : (toolName === 'slate_verify_node' && ids.length === 1 ? `Verifying ${ids[0]}` : 'Verifying workspace'),
+                    ttlMs: 20000,
+                };
             case 'slate_compile':
                 return { nodeIds: ids, phase: 'compiling', label: 'Compiling project', ttlMs: 20000 };
             case 'slate_place_notes':
@@ -2088,7 +2164,8 @@ export class SlateMcpServer {
                     if (!existingValidation.valid) {
                         throw new Error(
                             `Node "${nodeId}" already has an active implementation and cannot be overwritten with a stub. ` +
-                            `Frontier Architect only authors stubs for unimplemented nodes. Existing implementation: ${existingValidation.reason}`
+                            `To fix or update an existing implementation, edit its paired source file directly and run slate_verify_node, ` +
+                            `call slate_scratchpad, or run slate_forge_batch with mode="patch". Existing implementation: ${existingValidation.reason}`
                         );
                     }
                 }
@@ -2997,6 +3074,11 @@ export class SlateMcpServer {
         verify?: boolean;
         write?: boolean;
         overwrite?: boolean;
+        mode?: 'forge' | 'patch';
+        patchInstructions?: string;
+        signature?: string;
+        preserveCheck?: boolean;
+        inputBudgetTokens?: number;
         provider?: string;
         endpoint?: string;
         model?: string;
@@ -3041,6 +3123,11 @@ export class SlateMcpServer {
             verify: typeof args.verify === 'boolean' ? args.verify : undefined,
             write: typeof args.write === 'boolean' ? args.write : undefined,
             overwrite: typeof args.overwrite === 'boolean' ? args.overwrite : undefined,
+            mode: args.mode !== undefined ? (args.mode as 'forge' | 'patch') : undefined,
+            patchInstructions: args.patchInstructions !== undefined ? (args.patchInstructions as string) : undefined,
+            signature: args.signature !== undefined ? (args.signature as string) : undefined,
+            preserveCheck: typeof args.preserveCheck === 'boolean' ? args.preserveCheck : undefined,
+            inputBudgetTokens: args.inputBudgetTokens !== undefined ? (args.inputBudgetTokens as number) : undefined,
             isTrusted: this.isWorkspaceTrusted(),
             approvedCredentialPairings: this.getApprovedCredentialPairings(),
             fallbackLlm: this.bridge?.getLlamaConfig ? this.bridge.getLlamaConfig() : undefined,
@@ -3102,6 +3189,11 @@ export class SlateMcpServer {
             verify: typeof args.verify === 'boolean' ? args.verify : undefined,
             autoMerge: typeof args.autoMerge === 'boolean' ? args.autoMerge : undefined,
             overwrite: typeof args.overwrite === 'boolean' ? args.overwrite : undefined,
+            mode: args.mode !== undefined ? (args.mode as 'forge' | 'patch') : undefined,
+            patchInstructions: args.patchInstructions !== undefined ? (args.patchInstructions as string) : undefined,
+            signature: args.signature !== undefined ? (args.signature as string) : undefined,
+            preserveCheck: typeof args.preserveCheck === 'boolean' ? args.preserveCheck : undefined,
+            inputBudgetTokens: args.inputBudgetTokens !== undefined ? (args.inputBudgetTokens as number) : undefined,
             isTrusted: this.isWorkspaceTrusted(),
             approvedCredentialPairings: this.getApprovedCredentialPairings(),
             fallbackLlm: this.bridge?.getLlamaConfig ? this.bridge.getLlamaConfig() : undefined,
@@ -3169,7 +3261,7 @@ export class SlateMcpServer {
             const id = nodeIdForPath(file);
             if (!id) continue;
             try {
-                const text = await fs.readFile(this.absPath(file), 'utf8');
+                const text = await readFileWithRetry(this.absPath(file));
                 let pairedCodeText: string | undefined;
                 try {
                     const rawObj = JSON.parse(text) as { codeFile?: unknown };
@@ -3196,7 +3288,7 @@ export class SlateMcpServer {
             const id = flowIdForPath(file);
             if (!id) continue;
             try {
-                const text = await fs.readFile(this.absPath(file), 'utf8');
+                const text = await readFileWithRetry(this.absPath(file));
                 flows.push({ id, flow: parseFlow(text) });
             } catch {
                 // Skip unreadable flow files
@@ -4100,12 +4192,452 @@ export class SlateMcpServer {
         return { server: delegated, args: forwardArgs };
     }
 
+    private validateDirectNodeCandidate(
+        node: SlateNode,
+        nodeId: string,
+        nodeRelPath: string,
+        defaultLanguage: string,
+    ): { valid: boolean; errors: string[]; warnings: string[]; lang: string; adapter: ReturnType<typeof getLanguageAdapter> } {
+        const lang = tryNormalizeLanguage(node.language ?? defaultLanguage) ?? DEFAULT_NODE_LANGUAGE;
+        const adapter = getLanguageAdapter(lang);
+        const errors: string[] = [];
+        const warnings: string[] = [];
+        if (adapter.verifyStaticRubric(node, nodeId) !== null) {
+            return { valid: true, errors, warnings, lang, adapter };
+        }
+
+        const rawCode = codeText(node);
+
+        const astRes = validateNodeAst(node, nodeRelPath, defaultLanguage);
+        if (!astRes.valid) errors.push(...astRes.errors);
+        warnings.push(...astRes.warnings);
+
+        try {
+            adapter.validateEditedNodeCode(node, nodeId, rawCode, {
+                enforceJpl60: node.kind !== 'prelude' && node.kind !== 'epilogue' && node.kind !== 'class' && node.kind !== 'type',
+            });
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!errors.some(e => e.includes(msg))) errors.push(msg);
+        }
+
+        if (adapter.capabilities.stubs) {
+            for (const entry of node.imports) {
+                try {
+                    adapter.normalizeStubImport(entry, nodeId);
+                } catch (err) {
+                    errors.push(err instanceof Error ? err.message : String(err));
+                }
+            }
+        }
+
+        const combinedImportCheck = [...node.imports, rawCode].filter(Boolean).join('\n');
+        const checkStr = node.check?.length ? node.check.join('\n') : undefined;
+        const hoisted = adapter.hoistCandidateImports(combinedImportCheck, checkStr);
+        if (hoisted.forbiddenImports.length > 0) {
+            errors.push(`Forbidden internal Slate import(s): ${hoisted.forbiddenImports.join(', ')}.`);
+        }
+
+        if (node.kind === 'class' && node.imports.length > 0) {
+            try {
+                adapter.assertSafeClassFrameImports(node.imports, nodeId);
+            } catch (err) {
+                errors.push(err instanceof Error ? err.message : String(err));
+            }
+        }
+
+        const decoratorErrors = adapter.validateNodeDecorators(rawCode, {
+            isMethod: Boolean(node.classOwner),
+            extension: typeof node.extra?.extension === 'string' ? node.extra.extension : undefined,
+        });
+        if (decoratorErrors.length > 0) errors.push(...decoratorErrors);
+
+        return { valid: errors.length === 0, errors, warnings, lang, adapter };
+    }
+
+    private async loadAllNodesMap(defaultLanguage: string): Promise<Map<string, SlateNode>> {
+        const allNodes = new Map<string, SlateNode>();
+        for (const rel of await this.findNodeFiles()) {
+            const id = nodeIdForPath(rel);
+            if (!id) continue;
+            try {
+                const hydrated = await readNodeFromDisk(this.workspaceRoot, id, defaultLanguage);
+                if (!hydrated.handshakeError?.startsWith('Missing paired source file')) {
+                    allNodes.set(id, hydrated.node);
+                }
+            } catch {
+                // Skip unreadable sibling nodes; target node errors are reported directly
+            }
+        }
+        return allNodes;
+    }
+
+    /** Tool: slate_verify_node — validate, run tests/rubric, and seal codeHash on edited node(s). */
+    async toolVerifyNode(args: {
+        nodeId?: string;
+        nodeIds?: string[];
+        write?: boolean;
+        lint?: boolean;
+        timeoutMs?: number;
+        validateCall?: ValidateCallMode;
+    }): Promise<Record<string, unknown>> {
+        const rawIds: string[] = [];
+        if (args.nodeId !== undefined) {
+            if (typeof args.nodeId !== 'string' || !args.nodeId.trim()) {
+                throw new Error('slate_verify_node "nodeId" must be a non-empty string.');
+            }
+            rawIds.push(args.nodeId.trim());
+        }
+        if (args.nodeIds !== undefined) {
+            if (!Array.isArray(args.nodeIds)) {
+                throw new Error('slate_verify_node "nodeIds" must be an array of strings.');
+            }
+            for (const entry of args.nodeIds) {
+                if (typeof entry !== 'string' || !entry.trim()) {
+                    throw new Error('slate_verify_node "nodeIds" entries must be non-empty strings.');
+                }
+                rawIds.push(entry.trim());
+            }
+        }
+        const uniqueIds = Array.from(new Set(rawIds)).map(id => assertSafeNodeId(id));
+        if (uniqueIds.length === 0) {
+            throw new Error('slate_verify_node requires "nodeId" or a non-empty "nodeIds" array.');
+        }
+
+        if (args.write !== undefined && typeof args.write !== 'boolean') {
+            throw new Error('slate_verify_node "write" must be a boolean.');
+        }
+        if (args.lint !== undefined && typeof args.lint !== 'boolean') {
+            throw new Error('slate_verify_node "lint" must be a boolean.');
+        }
+        if (args.timeoutMs !== undefined && (typeof args.timeoutMs !== 'number' || !Number.isInteger(args.timeoutMs) || args.timeoutMs < 1)) {
+            throw new Error('slate_verify_node "timeoutMs" must be a positive integer.');
+        }
+        if (args.validateCall !== undefined && args.validateCall !== 'strict' && args.validateCall !== 'lax' && args.validateCall !== 'off') {
+            throw new Error('slate_verify_node "validateCall" must be "strict", "lax", or "off".');
+        }
+
+        const shouldWrite = args.write !== false;
+        const timeoutMs = args.timeoutMs !== undefined ? Math.min(300_000, Math.max(1_000, args.timeoutMs)) : 30_000;
+        const rawConfig = await this.readTextIfExists(CONFIG_PATH);
+        const config = rawConfig ? parseConfig(rawConfig) : undefined;
+        const defaultLanguage = config?.language ?? DEFAULT_NODE_LANGUAGE;
+        const allNodes = await this.loadAllNodesMap(defaultLanguage);
+
+        const results: Array<Record<string, unknown>> = [];
+        for (const nodeId of uniqueIds) {
+            const nodeRelPath = pathForNodeId(nodeId);
+            this.assertSafePath(nodeRelPath, NODES_DIR);
+            let diskSnapshot: Awaited<ReturnType<SlateMcpServer['snapshotNodeDiskState']>> | null = null;
+            let hydrated;
+            try {
+                diskSnapshot = shouldWrite ? await this.snapshotNodeDiskState(nodeId) : null;
+                hydrated = await readNodeFromDisk(this.workspaceRoot, nodeId, defaultLanguage);
+            } catch (err) {
+                const code = (err as NodeJS.ErrnoException)?.code;
+                results.push({
+                    nodeId,
+                    ok: false,
+                    state: 'failed',
+                    diagnostics: [code === 'ENOENT' ? `Node "${nodeId}" does not exist under "${NODES_DIR}".` : (err instanceof Error ? err.message : String(err))],
+                    written: false,
+                });
+                continue;
+            }
+            if (hydrated.handshakeError?.startsWith('Missing paired source file')) {
+                results.push({
+                    nodeId,
+                    ok: false,
+                    state: 'failed',
+                    diagnostics: [hydrated.handshakeError],
+                    written: false,
+                });
+                continue;
+            }
+
+            const node = hydrated.node;
+            if (node.locked && shouldWrite) {
+                results.push({
+                    nodeId,
+                    ok: false,
+                    state: 'failed',
+                    diagnostics: [`Node "${nodeId}" is locked; unlock it or pass write=false for read-only verification.`],
+                    written: false,
+                });
+                continue;
+            }
+
+            const staticCheck = this.validateDirectNodeCandidate(node, nodeId, nodeRelPath, defaultLanguage);
+            if (!staticCheck.valid) {
+                results.push({
+                    nodeId,
+                    ok: false,
+                    state: 'failed',
+                    diagnostics: staticCheck.errors,
+                    written: false,
+                });
+                continue;
+            }
+
+            const lang = staticCheck.lang;
+            const nodeAdapter = staticCheck.adapter;
+
+            const rubricRes = nodeAdapter.verifyStaticRubric(node, nodeId);
+            if (rubricRes !== null) {
+                if (!rubricRes.valid) {
+                    results.push({
+                        nodeId,
+                        ok: false,
+                        state: 'failed',
+                        diagnostics: rubricRes.errors,
+                        written: false,
+                    });
+                    continue;
+                }
+                const sealedNode: SlateNode = {
+                    ...node,
+                    verification: {
+                        nodeId,
+                        state: 'passed',
+                        timestamp: Date.now(),
+                        sourceHash: sourceHash(codeText(node)),
+                        diagnostics: rubricRes.diagnostics,
+                    },
+                };
+                let codeHash = computeCodeHash(codeText(sealedNode));
+                if (shouldWrite) {
+                    if (diskSnapshot && await this.hasNodeDiskStateChanged(nodeId, diskSnapshot)) {
+                        results.push({
+                            nodeId,
+                            ok: false,
+                            state: 'conflict',
+                            diagnostics: [`Node "${nodeId}" changed on disk while verification was running; aborted write to avoid overwriting newer edits. Re-run slate_verify_node.`],
+                            written: false,
+                        });
+                        continue;
+                    }
+                    const pair = await this.writeNodePaired(nodeId, sealedNode);
+                    codeHash = pair.codeHash;
+                    allNodes.set(nodeId, sealedNode);
+                    await this.bridge?.onStubDefined?.(nodeId);
+                }
+                results.push({
+                    nodeId,
+                    ok: true,
+                    state: 'passed',
+                    codeHash,
+                    written: shouldWrite,
+                });
+                continue;
+            }
+
+            const isStructural = node.kind === 'class' || node.kind === 'prelude' || node.kind === 'epilogue' || node.kind === 'type';
+            const isRuntimeLanguage = nodeAdapter.capabilities.forge;
+            const shouldLint = Boolean(config?.verification?.linter && args.lint !== false);
+            if (isStructural || !isRuntimeLanguage) {
+                if (shouldLint) {
+                    allNodes.set(nodeId, node);
+                    const { dependencies } = collectExpandedDependencies(nodeId, node, allNodes);
+                    const lintRes = await runForgeLinter({
+                        workspaceRoot: this.workspaceRoot,
+                        linter: config?.verification?.linter,
+                        node,
+                        nodeId,
+                        language: lang,
+                        dependencies,
+                        compileOutDir: config?.compile?.outDir,
+                        projectName: config?.name,
+                        allNodeIds: [...allNodes.entries()].filter(([, n]) => !n.classOwner).map(([id]) => id),
+                        pythonPath: config?.pythonPath,
+                        isTrusted: this.isWorkspaceTrusted(),
+                        timeoutMs,
+                        exec: this.options?.linterExec,
+                    });
+                    if (!lintRes.ok) {
+                        results.push({
+                            nodeId,
+                            ok: false,
+                            state: 'failed',
+                            diagnostics: [
+                                ...lintRes.errors,
+                                ...lintRes.diagnostics.map(d => `[${d.code ? `${d.tool} ${d.code}` : d.tool}] ${d.line === 0 ? 'import' : `line ${d.line}`}: ${d.message}`),
+                            ],
+                            ...(lintRes.diagnostics.length > 0 ? { lintDiagnostics: lintRes.diagnostics } : {}),
+                            written: false,
+                        });
+                        continue;
+                    }
+                }
+                const sealedNode: SlateNode = {
+                    ...node,
+                    verification: undefined,
+                };
+                let codeHash = computeCodeHash(codeText(sealedNode));
+                if (shouldWrite) {
+                    if (diskSnapshot && await this.hasNodeDiskStateChanged(nodeId, diskSnapshot)) {
+                        results.push({
+                            nodeId,
+                            ok: false,
+                            state: 'conflict',
+                            diagnostics: [`Node "${nodeId}" changed on disk while verification was running; aborted write to avoid overwriting newer edits. Re-run slate_verify_node.`],
+                            written: false,
+                        });
+                        continue;
+                    }
+                    const pair = await this.writeNodePaired(nodeId, sealedNode);
+                    codeHash = pair.codeHash;
+                    allNodes.set(nodeId, sealedNode);
+                    await this.bridge?.onStubDefined?.(nodeId);
+                }
+                results.push({
+                    nodeId,
+                    ok: true,
+                    state: isStructural ? 'structural_sealed' : 'ast_only',
+                    codeHash,
+                    written: shouldWrite,
+                });
+                continue;
+            }
+
+            if (!this.isWorkspaceTrusted()) {
+                results.push({
+                    nodeId,
+                    ok: false,
+                    state: 'failed',
+                    diagnostics: [`Verifying executable node "${nodeId}" requires a trusted workspace (pass --trust-workspace or trust the VS Code workspace).`],
+                    written: false,
+                });
+                continue;
+            }
+
+            allNodes.set(nodeId, node);
+            const { dependencies } = collectExpandedDependencies(nodeId, node, allNodes);
+
+            if (shouldLint) {
+                const lintRes = await runForgeLinter({
+                    workspaceRoot: this.workspaceRoot,
+                    linter: config?.verification?.linter,
+                    node,
+                    nodeId,
+                    language: lang,
+                    dependencies,
+                    compileOutDir: config?.compile?.outDir,
+                    projectName: config?.name,
+                    allNodeIds: [...allNodes.entries()].filter(([, n]) => !n.classOwner).map(([id]) => id),
+                    pythonPath: config?.pythonPath,
+                    isTrusted: true,
+                    timeoutMs,
+                    exec: this.options?.linterExec,
+                });
+                if (!lintRes.ok) {
+                    results.push({
+                        nodeId,
+                        ok: false,
+                        state: 'failed',
+                        diagnostics: [
+                            ...lintRes.errors,
+                            ...lintRes.diagnostics.map(d => `[${d.code ? `${d.tool} ${d.code}` : d.tool}] ${d.line === 0 ? 'import' : `line ${d.line}`}: ${d.message}`),
+                        ],
+                        ...(lintRes.diagnostics.length > 0 ? { lintDiagnostics: lintRes.diagnostics } : {}),
+                        written: false,
+                    });
+                    continue;
+                }
+            }
+
+            const verRes = await runNodeVerification({
+                workspaceRoot: this.workspaceRoot,
+                node,
+                nodeId,
+                dependencies,
+                isTrusted: true,
+                timeoutMs,
+                pythonPath: config?.pythonPath,
+                language: lang,
+                configOutDir: config?.compile?.outDir,
+                ...(args.validateCall ? { validateCall: args.validateCall } : {}),
+            });
+
+            if (verRes.state === 'untested') {
+                results.push({
+                    nodeId,
+                    ok: false,
+                    state: 'untested',
+                    diagnostics: [`Node "${nodeId}" has neither structured cases nor a unit check (state="untested"); add cases/check before sealing or run slate_sync_hashes explicitly.`],
+                    written: false,
+                });
+                continue;
+            }
+
+            if (verRes.state !== 'passed') {
+                results.push({
+                    nodeId,
+                    ok: false,
+                    state: verRes.state,
+                    diagnostics: verRes.diagnostics ?? [],
+                    ...(verRes.traceback ? { traceback: verRes.traceback } : {}),
+                    ...(verRes.mutantDiff ? { mutantDiff: verRes.mutantDiff } : {}),
+                    ...(verRes.testsPassed !== undefined ? { testsPassed: verRes.testsPassed } : {}),
+                    ...(verRes.testsTotal !== undefined ? { testsTotal: verRes.testsTotal } : {}),
+                    written: false,
+                });
+                continue;
+            }
+
+            const sealedNode: SlateNode = {
+                ...node,
+                verification: {
+                    ...verRes,
+                    sourceHash: sourceHash(codeText(node)),
+                },
+            };
+            let codeHash = computeCodeHash(codeText(sealedNode));
+            if (shouldWrite) {
+                if (diskSnapshot && await this.hasNodeDiskStateChanged(nodeId, diskSnapshot)) {
+                    results.push({
+                        nodeId,
+                        ok: false,
+                        state: 'conflict',
+                        diagnostics: [`Node "${nodeId}" changed on disk while verification was running; aborted write to avoid overwriting newer edits. Re-run slate_verify_node.`],
+                        written: false,
+                    });
+                    continue;
+                }
+                const pair = await this.writeNodePaired(nodeId, sealedNode);
+                codeHash = pair.codeHash;
+                allNodes.set(nodeId, sealedNode);
+                await this.bridge?.onStubDefined?.(nodeId);
+            }
+            results.push({
+                nodeId,
+                ok: true,
+                state: 'passed',
+                codeHash,
+                ...(verRes.testsPassed !== undefined ? { testsPassed: verRes.testsPassed } : {}),
+                ...(verRes.testsTotal !== undefined ? { testsTotal: verRes.testsTotal } : {}),
+                written: shouldWrite,
+            });
+        }
+
+        const verified = results.filter(r => r.ok === true).length;
+        const failed = results.length - verified;
+        return {
+            ok: failed === 0,
+            verified,
+            failed,
+            write: shouldWrite,
+            results,
+        };
+    }
+
     /** Tool: slate_scratchpad (Slice 3 / #97) */
     async toolScratchpad(args: {
         mode?: 'override' | 'sandbox';
         nodeId?: string;
         sandboxName?: string;
         code?: string | string[];
+        imports?: string[];
+        check?: string | string[];
         reason?: string;
         cases?: unknown[];
         verify?: boolean;
@@ -4116,7 +4648,7 @@ export class SlateMcpServer {
         if (rawCode === undefined || (typeof rawCode !== 'string' && !Array.isArray(rawCode))) {
             throw new Error('slate_scratchpad requires "code" as a string or array of lines.');
         }
-        const codeLines = Array.isArray(rawCode)
+        const rawCodeLines = Array.isArray(rawCode)
             ? rawCode.map(l => String(l))
             : rawCode.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
 
@@ -4142,7 +4674,7 @@ export class SlateMcpServer {
             }
             await fs.mkdir(scratchDir, { recursive: true });
             const verifiedPath = await assertPathInsideRealDir(realRoot, fullPath, true);
-            const content = `${codeLines.join('\n')}\n`;
+            const content = `${rawCodeLines.join('\n')}\n`;
             await fs.writeFile(verifiedPath, content, 'utf8');
             return {
                 ok: true,
@@ -4156,9 +4688,17 @@ export class SlateMcpServer {
         if (!args.nodeId || typeof args.nodeId !== 'string') {
             throw new Error('slate_scratchpad mode="override" requires "nodeId".');
         }
+        if (args.imports !== undefined && (!Array.isArray(args.imports) || args.imports.some(i => typeof i !== 'string'))) {
+            throw new Error('slate_scratchpad "imports" must be an array of strings.');
+        }
+        if (args.check !== undefined && typeof args.check !== 'string' && !Array.isArray(args.check)) {
+            throw new Error('slate_scratchpad "check" must be a string or array of lines.');
+        }
+
         const nodeId = assertSafeNodeId(args.nodeId);
         const nodeRelPath = pathForNodeId(nodeId);
         this.assertSafePath(nodeRelPath, NODES_DIR);
+        const diskSnapshot = await this.snapshotNodeDiskState(nodeId);
         const existing = await this.readExistingNode(nodeRelPath);
         if (!existing) {
             throw new Error(`Node "${nodeId}" does not exist under "${NODES_DIR}".`);
@@ -4169,10 +4709,38 @@ export class SlateMcpServer {
 
         const rawConfig = await this.readTextIfExists(CONFIG_PATH);
         const config = rawConfig ? parseConfig(rawConfig) : undefined;
+        const defaultLanguage = config?.language ?? DEFAULT_NODE_LANGUAGE;
+        const canonicalLang = tryNormalizeLanguage(existing.language ?? defaultLanguage) ?? DEFAULT_NODE_LANGUAGE;
+        const { imports: extractedImports, bodyLines } = extractTopLevelImportsFromCode(
+            rawCodeLines.join('\n'),
+            canonicalLang,
+            existing.kind,
+        );
+        const explicitImports = (args.imports ?? []).map(i => i.trim()).filter(Boolean);
+        const adapter = getLanguageAdapter(canonicalLang);
+        const rawMergedImports = Array.from(new Set([...existing.imports, ...extractedImports, ...explicitImports]));
+        const mergedImports: string[] = [];
+        if (adapter.capabilities.stubs) {
+            for (const entry of rawMergedImports) {
+                for (const norm of adapter.normalizeStubImport(entry, nodeId)) {
+                    if (!mergedImports.includes(norm)) mergedImports.push(norm);
+                }
+            }
+        } else {
+            mergedImports.push(...rawMergedImports);
+        }
+        const nextCheck = args.check !== undefined
+            ? (Array.isArray(args.check)
+                ? args.check.map(l => String(l))
+                : args.check.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n'))
+            : existing.check;
+
         const provenance = buildOverrideProvenance(args.reason ?? '', Date.now());
         const nextNode: SlateNode = {
             ...existing,
-            code: codeLines,
+            imports: mergedImports,
+            code: bodyLines,
+            ...(nextCheck !== undefined ? { check: nextCheck } : {}),
             verification: undefined,
             ...(args.cases !== undefined ? { cases: args.cases } : {}),
             extra: {
@@ -4181,40 +4749,105 @@ export class SlateMcpServer {
             },
         };
 
-        const astRes = validateNodeAst(nextNode, nodeRelPath, config?.language);
-        if (!astRes.valid) {
-            throw new Error(`Scratchpad override rejected by AST/JPL-60 validation: ${astRes.errors.join('; ')}`);
+        const staticCheck = this.validateDirectNodeCandidate(nextNode, nodeId, nodeRelPath, defaultLanguage);
+        if (!staticCheck.valid) {
+            throw new Error(`Scratchpad override rejected by AST/JPL-60 validation: ${staticCheck.errors.join('; ')}`);
         }
 
         let verified = false;
-        if (args.verify !== false && this.isWorkspaceTrusted()) {
-            const dependencies = new Map<string, SlateNode>();
-            for (const rel of await this.findNodeFiles()) {
-                const depId = nodeIdForPath(rel);
-                if (!depId || depId === nodeId) continue;
-                const depNode = await this.readExistingNode(rel);
-                if (depNode) dependencies.set(depId, depNode);
+        if (args.verify !== false) {
+            const isStructural = nextNode.kind === 'class' || nextNode.kind === 'prelude' || nextNode.kind === 'epilogue' || nextNode.kind === 'type';
+            const isRuntimeLanguage = adapter.capabilities.forge;
+            const rubricRes = adapter.verifyStaticRubric(nextNode, nodeId);
+            if (rubricRes !== null) {
+                if (!rubricRes.valid) {
+                    throw new Error(`Scratchpad override failed rubric verification: ${rubricRes.errors.join(' | ')}`);
+                }
+                verified = true;
+                nextNode.verification = {
+                    nodeId,
+                    state: 'passed',
+                    timestamp: Date.now(),
+                    sourceHash: sourceHash(codeText(nextNode)),
+                    diagnostics: rubricRes.diagnostics,
+                };
+            } else if (isStructural && config?.verification?.linter) {
+                const allNodes = await this.loadAllNodesMap(defaultLanguage);
+                allNodes.set(nodeId, nextNode);
+                const { dependencies } = collectExpandedDependencies(nodeId, nextNode, allNodes);
+                const lintRes = await runForgeLinter({
+                    workspaceRoot: this.workspaceRoot,
+                    linter: config.verification.linter,
+                    node: nextNode,
+                    nodeId,
+                    language: canonicalLang,
+                    dependencies,
+                    compileOutDir: config.compile?.outDir,
+                    projectName: config.name,
+                    allNodeIds: [...allNodes.entries()].filter(([, n]) => !n.classOwner).map(([id]) => id),
+                    pythonPath: config.pythonPath,
+                    isTrusted: this.isWorkspaceTrusted(),
+                    exec: this.options?.linterExec,
+                });
+                if (!lintRes.ok) {
+                    throw new Error(`Scratchpad override failed linter (${config.verification.linter}): ${lintRes.summary ?? lintRes.errors.join(' | ')}`);
+                }
+            } else if (!isStructural && isRuntimeLanguage) {
+                if (!this.isWorkspaceTrusted()) {
+                    throw new Error('Scratchpad verification requires a trusted workspace (pass --trust-workspace or explicitly pass verify=false).');
+                }
+                const allNodes = await this.loadAllNodesMap(defaultLanguage);
+                allNodes.set(nodeId, nextNode);
+                const { dependencies } = collectExpandedDependencies(nodeId, nextNode, allNodes);
+                if (config?.verification?.linter) {
+                    const lintRes = await runForgeLinter({
+                        workspaceRoot: this.workspaceRoot,
+                        linter: config.verification.linter,
+                        node: nextNode,
+                        nodeId,
+                        language: canonicalLang,
+                        dependencies,
+                        compileOutDir: config.compile?.outDir,
+                        projectName: config.name,
+                        allNodeIds: [...allNodes.entries()].filter(([, n]) => !n.classOwner).map(([id]) => id),
+                        pythonPath: config.pythonPath,
+                        isTrusted: true,
+                        exec: this.options?.linterExec,
+                    });
+                    if (!lintRes.ok) {
+                        throw new Error(`Scratchpad override failed linter (${config.verification.linter}): ${lintRes.summary ?? lintRes.errors.join(' | ')}`);
+                    }
+                }
+                const verRes = await runNodeVerification({
+                    workspaceRoot: this.workspaceRoot,
+                    node: nextNode,
+                    nodeId,
+                    dependencies,
+                    isTrusted: true,
+                    pythonPath: config?.pythonPath,
+                    language: canonicalLang,
+                    configOutDir: config?.compile?.outDir,
+                });
+                if (verRes.state !== 'passed') {
+                    throw new Error(
+                        `Scratchpad override failed verification (${verRes.state}): ${verRes.diagnostics?.join(' | ') || 'check failed'}`,
+                    );
+                }
+                verified = true;
+                nextNode.verification = {
+                    ...verRes,
+                    sourceHash: sourceHash(codeText(nextNode)),
+                };
             }
-            const verRes = await runNodeVerification({
-                workspaceRoot: this.workspaceRoot,
-                node: nextNode,
-                nodeId,
-                dependencies,
-                isTrusted: true,
-                pythonPath: config?.pythonPath,
-                language: nextNode.language ?? config?.language,
-                configOutDir: config?.compile?.outDir,
-            });
-            if (verRes.state !== 'passed') {
-                throw new Error(
-                    `Scratchpad override failed verification (${verRes.state}): ${verRes.diagnostics?.join(' | ') || 'check failed'}`,
-                );
-            }
-            verified = true;
-            nextNode.verification = verRes;
         }
 
+        if (await this.hasNodeDiskStateChanged(nodeId, diskSnapshot)) {
+            throw new Error(
+                `Conflict: node "${nodeId}" changed on disk while scratchpad verification was running; aborted write to avoid overwriting newer edits. Re-run slate_scratchpad.`,
+            );
+        }
         await this.writeNodePaired(nodeId, nextNode);
+        await this.bridge?.onStubDefined?.(nodeId);
 
         return {
             ok: true,
@@ -4223,7 +4856,7 @@ export class SlateMcpServer {
             provenance,
             isOverride: isScratchpadOverride(provenance.author),
             verified,
-            lineCount: codeLines.length,
+            lineCount: bodyLines.length,
         };
     }
 
@@ -4777,6 +5410,11 @@ export class SlateMcpServer {
                 case 'slate_scratchpad':
                     result = await this.runSerialized(() => this.toolScratchpad(args as any));
                     break;
+                case 'slate_verify_node':
+                    result = (args as { write?: unknown }).write === false
+                        ? await this.toolVerifyNode(args as any)
+                        : await this.runSerialized(() => this.toolVerifyNode(args as any));
+                    break;
                 case 'slate_audit_composition':
                     result = await this.toolAuditComposition(args as any);
                     break;
@@ -5300,7 +5938,7 @@ export async function runSlateMcpCli(
                 return 1;
             }
             io.stdout(`${text}\n`);
-            if (callToolName === 'slate_compile' && parsedArgs.check === true) {
+            if ((callToolName === 'slate_compile' && parsedArgs.check === true) || callToolName === 'slate_verify_node') {
                 try {
                     const parsed = JSON.parse(text) as { ok?: unknown };
                     if (parsed.ok === false) return 1;

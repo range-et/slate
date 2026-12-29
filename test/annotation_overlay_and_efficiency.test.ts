@@ -728,8 +728,8 @@ describe('Interactive Node Annotation Overlays & MCP Token Efficiency', () => {
     });
 
     describe('MCP token efficiency', () => {
-        it('keeps slimmed MCP tool schema compact across all 30 tools and returns compact single-line JSON', async () => {
-            expect(MCP_TOOLS).toHaveLength(30);
+        it('keeps slimmed MCP tool schema compact across all 31 tools and returns compact single-line JSON', async () => {
+            expect(MCP_TOOLS).toHaveLength(31);
             expect(MCP_SCHEMA_TOKENS_EST).toBeLessThan(5500);
             const res = await server.callTool('slate_find', { scope: 'nodes', compact: true });
             expect(res.isError).toBe(false);

@@ -10,11 +10,14 @@ import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { readFileWithRetry, writeFileAtomic } from './atomic_fs';
+
 import {
     batchForgeWorkspace,
     compactBatchForgeResult,
     compactFailureReason,
     isAutoForgeCandidate,
+    validateBatchForgeOptions,
     type BatchForgeNodeResult,
     type BatchForgeOptions,
     type BatchForgeResult,
@@ -202,13 +205,13 @@ async function discoverCandidateStubIds(
                 const nodeId = nodeIdForPath(rel);
                 if (!nodeId) continue;
                 try {
-                    const text = await fs.promises.readFile(full, 'utf8');
+                    const text = await readFileWithRetry(full);
                     let pairedCodeText: string | undefined;
                     try {
                         const rawObj = JSON.parse(text) as { codeFile?: unknown };
                         if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
                             const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
-                            pairedCodeText = await fs.promises.readFile(path.join(workspaceRoot, ...codeRel.split('/')), 'utf8').catch(() => undefined);
+                            pairedCodeText = await readFileWithRetry(path.join(workspaceRoot, ...codeRel.split('/'))).catch(() => undefined);
                         }
                     } catch {
                         // Handled by indexNode
@@ -319,13 +322,11 @@ export class ForgeJobManager {
 
     private persistManifest(record: ActiveJobRecord): void {
         const manifestPath = path.join(record.stagingDir, JOB_MANIFEST_FILENAME);
-        const tmpPath = `${manifestPath}.tmp`;
         const payload = JSON.stringify(record.manifest, null, 2);
         record.writeQueue = record.writeQueue
             .then(async () => {
                 if (!fs.existsSync(record.stagingDir)) return;
-                await fs.promises.writeFile(tmpPath, payload, 'utf8');
-                await fs.promises.rename(tmpPath, manifestPath);
+                await writeFileAtomic(manifestPath, payload);
                 record.manifest.persistError = undefined;
             })
             .catch(error => {
@@ -370,7 +371,7 @@ export class ForgeJobManager {
         const configPath = path.join(this.workspaceRoot, ...CONFIG_PATH.split('/'));
         let configText: string;
         try {
-            configText = await fs.promises.readFile(configPath, 'utf8');
+            configText = await readFileWithRetry(configPath);
         } catch (error) {
             throw new Error(`Cannot read ${CONFIG_PATH}: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -387,6 +388,7 @@ export class ForgeJobManager {
         if (options.verify !== false && !trusted) {
             throw new Error('Workspace is not trusted; refusing to run forge job verification in an untrusted workspace.');
         }
+        validateBatchForgeOptions(options);
 
         const targetIds = await discoverCandidateStubIds(
             this.workspaceRoot,
