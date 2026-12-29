@@ -284,13 +284,25 @@ function lineNumberAtOffset(text: string, offset: number): number {
     return line;
 }
 
+function isPythonDocstringExpr(node: SyntaxNode): boolean {
+    if (node.name === 'String' || node.name === 'ContinuedString') return true;
+    if (node.name === 'ParenthesizedExpression') {
+        const inner: SyntaxNode[] = [];
+        for (let c: SyntaxNode | null = node.firstChild; c; c = c.nextSibling) {
+            if (c.name !== '(' && c.name !== ')' && c.name !== 'Comment') inner.push(c);
+        }
+        return inner.length === 1 && isPythonDocstringExpr(inner[0]);
+    }
+    return false;
+}
+
 /**
  * Use `@lezer/python` AST to split ONLY genuine leading top-level `from __future__ import ...`
  * statements (including multiline parenthesized imports, ignoring string literal interiors and
  * stopping immediately at the first non-future code statement so misplaced `from __future__`
  * statements stay in place and are still caught by Ruff/Python).
  */
-function splitLeadingFutureImportsAst(raw: string): {
+export function splitLeadingFutureImportsAst(raw: string): {
     futures: HoistedFutureStmt[];
     bodyEntries: Array<{ text: string; origLine: number }>;
     remaining: string;
@@ -307,10 +319,10 @@ function splitLeadingFutureImportsAst(raw: string): {
 
     for (let child: SyntaxNode | null = tree.topNode.firstChild; child; child = child.nextSibling) {
         if (child.name === 'Comment') continue;
-        // Python PEP 236 allows an optional module docstring before `from __future__`
+        // Python PEP 236 allows an optional module docstring (plain, continued, or parenthesized) before `from __future__`
         if (!seenDocstring && child.name === 'ExpressionStatement') {
             const exprChild = child.firstChild;
-            if (exprChild && exprChild.name === 'String' && !exprChild.nextSibling) {
+            if (exprChild && !exprChild.nextSibling && isPythonDocstringExpr(exprChild)) {
                 seenDocstring = true;
                 continue;
             }
@@ -357,7 +369,7 @@ function splitLeadingFutureImportsAst(raw: string): {
     };
 }
 
-function comparePreludeOrder(leftId: string, left: SlateNode, rightId: string, right: SlateNode): number {
+export function comparePreludeOrder(leftId: string, left: SlateNode, rightId: string, right: SlateNode): number {
     return (left.order ?? Number.MAX_SAFE_INTEGER) - (right.order ?? Number.MAX_SAFE_INTEGER)
         || leftId.localeCompare(rightId);
 }

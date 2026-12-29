@@ -17,6 +17,7 @@ import {
 import type { ResolvedDecisionReviewer } from '../vscode-extension/src/decision_reviewer';
 import {
     buildPythonLintHarness,
+    comparePreludeOrder,
     compiledPythonStdinFilename,
     defaultForgeLinterExec,
     formatLintSummary,
@@ -24,6 +25,7 @@ import {
     parseRuffJsonOutput,
     resolvePythonLinterInvocation,
     runForgeLinter,
+    splitLeadingFutureImportsAst,
     type ForgeLinterExec,
 } from '../vscode-extension/src/forge_linter';
 import { ForgeJobManager } from '../vscode-extension/src/forge_jobs';
@@ -1361,8 +1363,22 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
                 name: 'PyCounter',
                 language: 'python',
                 kind: 'class',
-                check: ['def test_py_counter():', '    assert PyCounter().ping() == 1'],
-                code: ['class PyCounter:', '    value: int = 0'],
+                check: ['def test_py_counter():', '    c = PyCounter()', '    c.value = 7', '    assert c.value == 7 and c.ping() == 1'],
+                code: ['class PyCounter:', '    _val: int = 0'],
+            });
+            const pyGetter = makeNode({
+                name: 'value',
+                language: 'python',
+                classOwner: 'pkg/PyCounter',
+                order: 0,
+                code: ['@property', 'def value(self) -> int:', '    return self._val'],
+            });
+            // Unordered `@value.setter` whose ID (`set_value`) sorts alphabetically BEFORE `value` must still emit AFTER `order: 0` getter
+            const pySetter = makeNode({
+                name: 'set_value',
+                language: 'python',
+                classOwner: 'pkg/PyCounter',
+                code: ['@value.setter', 'def value(self, v: int) -> None:', '    self._val = v'],
             });
             const pyMeth = makeNode({
                 name: 'ping',
@@ -1370,7 +1386,16 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
                 classOwner: 'pkg/PyCounter',
                 code: ['def ping(self) -> int:', '    return 1'],
             });
-            const pyExpanded = collectExpandedDependencies('pkg/PyCounter', pyCls, new Map([['pkg/PyCounter', pyCls], ['pkg/PyCounter/ping', pyMeth]]));
+            const pyExpanded = collectExpandedDependencies(
+                'pkg/PyCounter',
+                pyCls,
+                new Map([
+                    ['pkg/PyCounter', pyCls],
+                    ['pkg/PyCounter/set_value', pySetter],
+                    ['pkg/PyCounter/value', pyGetter],
+                    ['pkg/PyCounter/ping', pyMeth],
+                ]),
+            );
             const pyClassVer = await runNodeVerification({
                 workspaceRoot: classVerifyWs,
                 node: pyCls,
@@ -1672,6 +1697,95 @@ describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec,
                     expect(normalizePythonDefaultExpr(`${a}`)).not.toBe('');
                 },
             ),
+            { seed: 20261229, numRuns: 50 },
+        );
+
+        // Property 4: AST-exact prelude splitting, `comparePreludeOrder` strict weak order, and `candidateLineMap` fidelity
+        fc.assert(
+            fc.property(
+                fc.array(fc.constantFrom('# header note', ''), { minLength: 0, maxLength: 3 }),
+                fc.constantFrom(
+                    null,
+                    ['"Module documentation."'],
+                    ['("Parenthesized documentation.")'],
+                    ['("Continued "', ' "documentation.")'],
+                ),
+                fc.constantFrom(
+                    ['from __future__ import annotations'],
+                    ['from __future__ import (', '    annotations,', ')'],
+                ),
+                fc.constantFrom('\n', '\r\n'),
+                fc.integer({ min: 1, max: 4 }),
+                (leadingNoise, docstringLines, futureLines, eol, bodyCount) => {
+                    const bodyLines = [
+                        ...Array.from({ length: bodyCount }, (_, i) => `VAL_${i} = ${i}`),
+                        'DOC_STR = """',
+                        'from __future__ import annotations',
+                        '"""',
+                    ];
+                    const fullLines = [
+                        ...leadingNoise,
+                        ...(docstringLines ?? []),
+                        ...futureLines,
+                        '',
+                        ...bodyLines,
+                    ];
+                    const raw = fullLines.join(eol);
+                    const split = splitLeadingFutureImportsAst(raw);
+                    expect(split.futures).toHaveLength(1);
+                    expect(split.futures[0].lines).toEqual(futureLines);
+                    // Triple-quoted string interior containing `from __future__` must never be stripped
+                    expect(split.remaining).toContain('DOC_STR = """\nfrom __future__ import annotations\n"""');
+
+                    // Build full lint harness with a helper dep (forces preamble insertion) and verify exact candidateLineMap
+                    const prelNode = makeNode({ name: '_prelude', kind: 'prelude', code: raw.split(eol) });
+                    const helperDep = makeNode({ name: 'helper', code: ['def helper(x: int) -> int:', '    return x'] });
+                    const h = buildPythonLintHarness(prelNode, 'ops/_prelude', new Map([['ops/helper', helperDep]]));
+                    const hLines = h.source.split('\n');
+                    // First lines of harness must be the intact future statement (even with parenthesized/continued docstrings!)
+                    expect(hLines.slice(0, futureLines.length)).toEqual(futureLines);
+                    // Every body assignment line remaps via `candidateLineMap` to its exact 1-based original line
+                    const lastAssign = `VAL_${bodyCount - 1} = ${bodyCount - 1}`;
+                    const expectedOrigLine = fullLines.indexOf(lastAssign) + 1;
+                    const harnessRow = hLines.indexOf(lastAssign) + 1;
+                    expect(harnessRow).toBeGreaterThan(0);
+                    expect(h.candidateLineMap?.get(harnessRow)).toBe(expectedOrigLine);
+
+                    // Misplaced `from __future__` after a real assignment must NEVER be hoisted
+                    const badRaw = ['X = 1', ...futureLines].join(eol);
+                    expect(splitLeadingFutureImportsAst(badRaw).futures).toEqual([]);
+                },
+            ),
+            { seed: 20261229, numRuns: 50 },
+        );
+
+        const preludeItemArb = fc.record({
+            id: fc.constantFrom('ops/_prelude', 'ops/a_init', 'ops/m_mid', 'ops/z_tail'),
+            order: fc.option(fc.integer({ min: 0, max: 3 }), { nil: undefined }),
+        });
+        fc.assert(
+            fc.property(preludeItemArb, preludeItemArb, preludeItemArb, (a, b, c) => {
+                const nA = makeNode({ name: 'p', kind: 'prelude', code: ['X = 1'], ...(a.order !== undefined ? { order: a.order } : {}) });
+                const nB = makeNode({ name: 'p', kind: 'prelude', code: ['X = 1'], ...(b.order !== undefined ? { order: b.order } : {}) });
+                const nC = makeNode({ name: 'p', kind: 'prelude', code: ['X = 1'], ...(c.order !== undefined ? { order: c.order } : {}) });
+                // Irreflexive
+                expect(comparePreludeOrder(a.id, nA, a.id, nA)).toBe(0);
+                // Antisymmetric
+                const ab = Math.sign(comparePreludeOrder(a.id, nA, b.id, nB));
+                const ba = Math.sign(comparePreludeOrder(b.id, nB, a.id, nA));
+                expect(ab + ba).toBe(0);
+                // Transitive
+                const bc = Math.sign(comparePreludeOrder(b.id, nB, c.id, nC));
+                const ac = Math.sign(comparePreludeOrder(a.id, nA, c.id, nC));
+                if (ab <= 0 && bc <= 0) expect(ac).toBeLessThanOrEqual(0);
+                // Explicit order always precedes undefined order; equal orders tie-break via localeCompare
+                if (a.order !== undefined && b.order === undefined) {
+                    expect(comparePreludeOrder(a.id, nA, b.id, nB)).toBeLessThan(0);
+                }
+                if (a.order === b.order) {
+                    expect(Math.sign(comparePreludeOrder(a.id, nA, b.id, nB))).toBe(Math.sign(a.id.localeCompare(b.id)));
+                }
+            }),
             { seed: 20261229, numRuns: 50 },
         );
     });

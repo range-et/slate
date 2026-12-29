@@ -159,11 +159,16 @@ export function collectExpandedDependencies(
 
 function sortPythonMethods(methods: Array<[string, SlateNode]>): Array<[string, SlateNode]> {
     return [...methods].sort(([leftId, left], [rightId, right]) => {
-        if (left.name === '__init__' && right.name !== '__init__') return -1;
-        if (right.name === '__init__' && left.name !== '__init__') return 1;
-        if (left.order !== undefined && right.order !== undefined && left.order !== right.order) {
-            return left.order - right.order;
+        const leftHasOrder = left.order !== undefined;
+        const rightHasOrder = right.order !== undefined;
+        if (leftHasOrder && rightHasOrder && left.order !== right.order) {
+            return left.order! - right.order!;
         }
+        if (!leftHasOrder && !rightHasOrder) {
+            if (left.name === '__init__' && right.name !== '__init__') return -1;
+            if (right.name === '__init__' && left.name !== '__init__') return 1;
+        }
+        if (leftHasOrder !== rightHasOrder) return leftHasOrder ? -1 : 1;
         return leftId.localeCompare(rightId);
     });
 }
