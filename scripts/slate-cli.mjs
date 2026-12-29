@@ -53,7 +53,7 @@ const SLATE_CLI_HELP = [
     '  find [query] [--scope <s>]          Search nodes, flows, and notes (slate_find)',
     '  stub                                Define typed atomic stub(s) (slate_define_stub)',
     '  class                               Define class-as-frame stub (slate_define_class)',
-    '  forge [nodeId...] [--all-stubs]     Batch-forge stub nodes with Tier-2 LLM (slate_forge_batch)',
+    '  forge [nodeId...] [--all-stubs]     Batch-forge stubs or patch existing nodes (--mode patch --patch <text>) (slate_forge_batch)',
     '  wire                                Wire a composable flow (slate_wire_flow)',
     '  run-flow <flow> [--inputs <json>]   Execute a flow and observe outputs/traces (slate_run_flow)',
     '  verify-flow [flow]                  Run flow-level regression cases (slate_verify_flow)',

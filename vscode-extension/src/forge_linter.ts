@@ -1,20 +1,22 @@
 /**
  * Optional, trust-gated async repository linter / typecheck gate (`ruff check`, `mypy`)
- * for Slate forge verification loops and `slate_verify_node` (#120).
+ * for Slate forge verification loops, `slate_verify_node`, and `slate_scratchpad` (#120).
  *
  * Security & runtime guarantees:
  * - Strictly allowlisted tool enum (`'ruff' | 'mypy' | 'ruff+mypy'`) — never arbitrary shell strings.
  * - Strictly trust-gated (`isTrusted === true` required; fails closed when untrusted).
  * - Strictly async `child_process.spawn` with `shell: false`, `windowsHide: true`, timeout, and `AbortSignal`.
+ * - Fail-closed on non-zero exit with empty stdout (e.g. `python -m ruff` when `ruff` is not installed).
  * - Temporary `mypy` files are written under `os.tmpdir()` (zero workspace symlink hazards) and always cleaned up.
- * - Candidate diagnostics are filtered strictly to `[candidateStartLine, candidateEndLine]` and remapped to
- *   1-based candidate line numbers, eliminating false `F821` / `mypy` noise from in-scope dependencies or class frames.
+ * - Target imports (`node.imports`) and candidate body lines `[candidateStartLine, candidateEndLine]` are both
+ *   checked and remapped, while synthetic dependency imports and stubs are excluded from diagnostics.
  */
 import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
+import { projectModuleName } from './compile/python';
 import { getLanguageAdapter } from './language_adapter';
 import { codeLines, codeText, tryNormalizeLanguage } from './language_types';
 import type { SlateNode, VerificationLinter } from './slate_model';
@@ -22,10 +24,12 @@ import type { SlateNode, VerificationLinter } from './slate_model';
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const DEFAULT_LINT_TIMEOUT_MS = 20_000;
 const PY_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FUTURE_IMPORT_RE = /^from\s+__future__\s+import\s+/;
 const MYPY_LINE_RE = /^((?:[A-Za-z]:)?[^:\r\n]+):(\d+)(?::(\d+))?:\s*(error|warning|note):\s*(.+?)(?:\s+\[([^\]]+)\])?\s*$/;
 
 export interface ForgeLintDiagnostic {
     tool: 'ruff' | 'mypy';
+    /** 1-based line inside candidate code, or `0` when reported on a target `node.imports` line. */
     line: number;
     column?: number;
     code?: string;
@@ -63,6 +67,9 @@ export interface RunForgeLinterOptions {
     language?: string;
     dependencies?: ReadonlyMap<string, SlateNode>;
     compileOutDir?: string;
+    projectName?: string;
+    /** Known workspace node IDs (or map of ID -> node) so `--stdin-filename` matches `compile/python.ts` `modulePath` (`__init__.py` vs `.py`). */
+    allNodeIds?: Iterable<string>;
     pythonPath?: string;
     isTrusted: boolean;
     timeoutMs?: number;
@@ -75,6 +82,8 @@ export interface PythonLintHarness {
     source: string;
     candidateStartLine: number;
     candidateEndLine: number;
+    /** 1-based harness line numbers holding target `node.imports` so Ruff/mypy import errors (e.g. F401) are reported. */
+    targetImportLines: ReadonlySet<number>;
     stdinFilename: string;
 }
 
@@ -126,7 +135,7 @@ export async function defaultForgeLinterExec(
         const timer = setTimeout(() => {
             timedOut = true;
             killChild();
-        }, Math.max(500, options.timeoutMs));
+        }, Math.max(50, options.timeoutMs));
 
         child.stdout?.on('data', chunk => {
             if (stdout.length < MAX_OUTPUT_BYTES) {
@@ -192,10 +201,43 @@ export function resolvePythonLinterInvocation(
     return { command: tool, prefixArgs: [] };
 }
 
-function compiledPythonStdinFilename(nodeId: string, compileOutDir?: string): string {
-    const cleanId = nodeId.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    const folder = cleanId.includes('/') ? cleanId.slice(0, cleanId.lastIndexOf('/')) : '';
-    const relModule = folder ? `${folder}.py` : `${cleanId || 'module'}.py`;
+function folderOfNodeId(nodeId: string): string {
+    const clean = nodeId.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    return clean.includes('/') ? clean.slice(0, clean.lastIndexOf('/')) : '';
+}
+
+/**
+ * Compute the compiled Python module path matching `compile/python.ts` `modulePath`:
+ * - Root-level nodes (`add`) -> `<outDir>/<projectModuleName(projectName)>.py`
+ * - Folder with child subfolders (`a/b` when `a/b/c/...` exists) -> `<outDir>/a/b/__init__.py`
+ * - Leaf folder (`a/b/fn`) -> `<outDir>/a/b.py`
+ * - Owned class methods compile into their `classOwner`'s module folder.
+ */
+export function compiledPythonStdinFilename(
+    nodeId: string,
+    compileOutDir?: string,
+    options?: { projectName?: string; classOwner?: string; allNodeIds?: Iterable<string>; ownedNodeIds?: ReadonlySet<string> },
+): string {
+    const effectiveId = options?.classOwner?.trim() || nodeId;
+    const folder = folderOfNodeId(effectiveId);
+    let relModule: string;
+    if (!folder) {
+        relModule = `${projectModuleName(options?.projectName || 'project')}.py`;
+    } else {
+        let hasChildFolder = false;
+        if (options?.allNodeIds) {
+            const prefix = `${folder}/`;
+            for (const otherId of options.allNodeIds) {
+                if (options.ownedNodeIds?.has(otherId)) continue;
+                const otherFolder = folderOfNodeId(otherId);
+                if (otherFolder.startsWith(prefix)) {
+                    hasChildFolder = true;
+                    break;
+                }
+            }
+        }
+        relModule = hasChildFolder ? `${folder}/__init__.py` : `${folder}.py`;
+    }
     if (compileOutDir && compileOutDir.trim()) {
         const normOut = compileOutDir.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
         return `${normOut}/${relModule}`;
@@ -223,58 +265,118 @@ function buildStubForDependency(depNode: SlateNode, fallbackName: string): strin
     return null;
 }
 
+/** Split leading/top-level `from __future__ import ...` lines out of Python prelude code. */
+function splitFutureImportsFromCode(raw: string): { futureLines: string[]; remaining: string } {
+    const futureLines: string[] = [];
+    const kept: string[] = [];
+    for (const line of codeLines(raw)) {
+        if (line === line.trimStart() && FUTURE_IMPORT_RE.test(line.trim())) {
+            futureLines.push(line.trim());
+        } else {
+            kept.push(line);
+        }
+    }
+    return { futureLines, remaining: kept.join('\n').trim() };
+}
+
 /**
- * Assemble an isolated Python lint buffer that hoists `from __future__` to line 1,
- * provides real typed signatures for in-scope dependencies & preludes, wraps owned
- * class methods inside their owning class frame (`self` + fields + sibling methods),
- * and records the exact 1-based `[candidateStartLine, candidateEndLine]` range.
+ * Assemble an isolated Python lint buffer that hoists `from __future__` to line 1 (including
+ * from `_prelude` nodes), tracks target `node.imports` lines separately from synthetic
+ * dependency imports so target import violations (e.g. Ruff `F401` / mypy) are caught,
+ * provides real typed signatures for in-scope dependencies & preludes, wraps owned class
+ * methods inside their owning class frame (`self` + fields + sibling methods), and records
+ * exact 1-based `[candidateStartLine, candidateEndLine]` bounds.
  */
 export function buildPythonLintHarness(
     node: SlateNode,
     nodeId: string,
     dependencies?: ReadonlyMap<string, SlateNode>,
     compileOutDir?: string,
+    pathOptions?: { projectName?: string; allNodeIds?: Iterable<string> },
 ): PythonLintHarness {
-    const futureImports = new Set<string>();
-    const normalImports = new Set<string>();
-    const addImport = (line: string): void => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        if (/^from\s+__future__\s+import\s+/.test(trimmed)) {
-            futureImports.add(trimmed);
-        } else {
-            normalImports.add(trimmed);
-        }
-    };
-
-    for (const imp of node.imports) addImport(imp);
     const deps = dependencies ?? new Map<string, SlateNode>();
-    for (const dep of deps.values()) {
-        for (const imp of dep.imports) addImport(imp);
+    const ownedNodeIds = new Set<string>();
+    for (const [depId, depNode] of deps) {
+        if (depNode.classOwner) ownedNodeIds.add(depId);
+    }
+    if (node.classOwner) ownedNodeIds.add(nodeId);
+
+    const stdinFilename = compiledPythonStdinFilename(nodeId, compileOutDir, {
+        projectName: pathOptions?.projectName,
+        classOwner: node.classOwner,
+        allNodeIds: pathOptions?.allNodeIds,
+        ownedNodeIds,
+    });
+
+    const rawCandidateLines = codeLines(codeText(node));
+    const candidateLineCount = Math.max(1, rawCandidateLines.length);
+
+    // If the candidate itself is a prelude containing `from __future__`, emit it at line 1
+    // without prepending synthetic `from typing import Any` above it (avoids Python SyntaxError).
+    if (node.kind === 'prelude' && rawCandidateLines.some(l => l === l.trimStart() && FUTURE_IMPORT_RE.test(l.trim()))) {
+        const targetFutureLines: string[] = [];
+        const targetNormalLines: string[] = [];
+        for (const imp of node.imports) {
+            const t = imp.trim();
+            if (!t) continue;
+            if (FUTURE_IMPORT_RE.test(t)) targetFutureLines.push(t);
+            else targetNormalLines.push(t);
+        }
+        const prefixLines = [...targetFutureLines];
+        const targetImportLines = new Set<number>();
+        const bodyStart = prefixLines.length + 1;
+        const suffixStart = bodyStart + candidateLineCount;
+        for (let i = 0; i < targetNormalLines.length; i++) {
+            targetImportLines.add(suffixStart + i);
+        }
+        const sourceLines = [...prefixLines, ...rawCandidateLines, ...targetNormalLines];
+        return {
+            source: `${sourceLines.join('\n')}\n`,
+            candidateStartLine: bodyStart,
+            candidateEndLine: bodyStart + candidateLineCount - 1,
+            targetImportLines,
+            stdinFilename,
+        };
     }
 
-    const preambleSections: string[] = [];
-    if (futureImports.size > 0) {
-        preambleSections.push([...futureImports].sort().join('\n'));
+    const futureImports = new Set<string>();
+    const targetNormalImports: string[] = [];
+    const targetNormalSet = new Set<string>();
+    const depOnlyNormalImports = new Set<string>();
+
+    for (const imp of node.imports) {
+        const trimmed = imp.trim();
+        if (!trimmed) continue;
+        if (FUTURE_IMPORT_RE.test(trimmed)) {
+            futureImports.add(trimmed);
+        } else if (!targetNormalSet.has(trimmed)) {
+            targetNormalSet.add(trimmed);
+            targetNormalImports.push(trimmed);
+        }
     }
-    normalImports.add('from typing import Any');
-    if (normalImports.size > 0) {
-        preambleSections.push([...normalImports].join('\n'));
+
+    const sortedDepEntries = [...deps.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    const preludeBodies: string[] = [];
+    for (const [, depNode] of sortedDepEntries) {
+        for (const imp of depNode.imports) {
+            const trimmed = imp.trim();
+            if (!trimmed) continue;
+            if (FUTURE_IMPORT_RE.test(trimmed)) {
+                futureImports.add(trimmed);
+            } else if (!targetNormalSet.has(trimmed)) {
+                depOnlyNormalImports.add(trimmed);
+            }
+        }
+        if (depNode.kind === 'prelude') {
+            const split = splitFutureImportsFromCode(codeText(depNode));
+            for (const f of split.futureLines) futureImports.add(f);
+            if (split.remaining) preludeBodies.push(split.remaining);
+        }
     }
 
     const definedNames = new Set<string>();
     if (node.name) definedNames.add(node.name);
 
-    // 1. Folder preludes
-    const sortedDepEntries = [...deps.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-    for (const [, depNode] of sortedDepEntries) {
-        if (depNode.kind === 'prelude') {
-            const preludeText = codeText(depNode).trim();
-            if (preludeText) preambleSections.push(preludeText);
-        }
-    }
-
-    // 2. Non-owner dependency classes and standalone functions
     const ownerId = node.classOwner?.trim() || undefined;
     const ownerMethodsByClass = new Map<string, SlateNode[]>();
     for (const [, depNode] of sortedDepEntries) {
@@ -285,6 +387,8 @@ export function buildPythonLintHarness(
         }
     }
 
+    const depStubSections: string[] = [];
+    let needsTypingAny = false;
     for (const [depId, depNode] of sortedDepEntries) {
         if (depNode.kind === 'prelude' || depNode.kind === 'epilogue') continue;
         if (depId === ownerId) continue;
@@ -295,22 +399,25 @@ export function buildPythonLintHarness(
             const methodStubs: string[] = [];
             for (const m of methods) {
                 const s = buildStubForDependency(m, m.name);
-                if (s) methodStubs.push(indentBlock(s, 4));
+                if (s) {
+                    if (s.includes(': Any = ...')) needsTypingAny = true;
+                    methodStubs.push(indentBlock(s, 4));
+                }
             }
             if (classCode) {
-                preambleSections.push(methodStubs.length > 0 ? `${classCode}\n${methodStubs.join('\n')}` : classCode);
+                depStubSections.push(methodStubs.length > 0 ? `${classCode}\n${methodStubs.join('\n')}` : classCode);
                 definedNames.add(depNode.name);
             }
             continue;
         }
         const stub = buildStubForDependency(depNode, depNode.name);
         if (stub) {
-            preambleSections.push(stub);
+            if (stub.includes(': Any = ...')) needsTypingAny = true;
+            depStubSections.push(stub);
             definedNames.add(depNode.name);
         }
     }
 
-    // 3. Fallback Any bindings for any unresolved `uses` names
     const fallbackBindings: string[] = [];
     for (const useId of node.uses) {
         if (deps.has(useId)) continue;
@@ -318,14 +425,66 @@ export function buildPythonLintHarness(
         if (PY_IDENT_RE.test(leaf) && !definedNames.has(leaf)) {
             fallbackBindings.push(`${leaf}: Any = ...`);
             definedNames.add(leaf);
+            needsTypingAny = true;
         }
     }
-    if (fallbackBindings.length > 0) {
-        preambleSections.push(fallbackBindings.join('\n'));
+    // Pre-compute owner sibling method stubs before finalizing `needsTypingAny` so any
+    // unparseable sibling fallback (`name: Any = ...`) also brings `from typing import Any` into scope.
+    const ownerSiblingBlocks: string[] = [];
+    if (ownerId) {
+        const siblingMethods = (ownerMethodsByClass.get(ownerId) ?? []).filter(m => m.name !== node.name);
+        for (const sib of siblingMethods) {
+            const s = buildStubForDependency(sib, sib.name);
+            if (s) {
+                if (s.includes(': Any = ...')) needsTypingAny = true;
+                ownerSiblingBlocks.push(indentBlock(s, 4));
+            }
+        }
     }
 
-    const rawCandidateLines = codeLines(codeText(node));
-    const candidateLineCount = Math.max(1, rawCandidateLines.length);
+    if (needsTypingAny && !targetNormalSet.has('from typing import Any')) {
+        depOnlyNormalImports.add('from typing import Any');
+    }
+
+    // Build preamble line-by-line so `targetImportLines` records exact 1-based line numbers.
+    const preambleLines: string[] = [];
+    const targetImportLines = new Set<number>();
+    const appendSection = (linesToAdd: readonly string[], trackAsTargetImport = false): void => {
+        if (linesToAdd.length === 0) return;
+        if (preambleLines.length > 0) preambleLines.push('');
+        for (const l of linesToAdd) {
+            preambleLines.push(l);
+            if (trackAsTargetImport) {
+                targetImportLines.add(preambleLines.length);
+            }
+        }
+    };
+
+    if (futureImports.size > 0) {
+        appendSection([...futureImports].sort(), false);
+    }
+    // Emit target + dependency normal imports as one contiguous block (no synthetic blank line
+    // between them) while tracking only `targetNormalImports` rows in `targetImportLines`.
+    const depNormalList = [...depOnlyNormalImports];
+    if (targetNormalImports.length > 0 || depNormalList.length > 0) {
+        if (preambleLines.length > 0) preambleLines.push('');
+        for (const l of targetNormalImports) {
+            preambleLines.push(l);
+            targetImportLines.add(preambleLines.length);
+        }
+        for (const l of depNormalList) {
+            preambleLines.push(l);
+        }
+    }
+    for (const prelude of preludeBodies) {
+        appendSection(prelude.split('\n'), false);
+    }
+    for (const stubSec of depStubSections) {
+        appendSection(stubSec.split('\n'), false);
+    }
+    if (fallbackBindings.length > 0) {
+        appendSection(fallbackBindings, false);
+    }
 
     let fullSource: string;
     let candidateStartLine: number;
@@ -333,7 +492,6 @@ export function buildPythonLintHarness(
     if (ownerId) {
         const ownerNode = deps.get(ownerId);
         const rawOwnerLines = ownerNode ? codeLines(codeText(ownerNode)) : ['class _SlateOwner:'];
-        // Strip trailing placeholder body (`pass` / `...`) on an empty class frame before appending methods
         const ownerLines = [...rawOwnerLines];
         while (ownerLines.length > 0 && ownerLines[ownerLines.length - 1].trim() === '') {
             ownerLines.pop();
@@ -349,42 +507,26 @@ export function buildPythonLintHarness(
         const ownerHasBodyLines = classHeaderIdx >= 0
             ? ownerLines.slice(classHeaderIdx + 1).some(line => line.trim().length > 0)
             : ownerLines.length > 1;
-        const siblingMethods = (ownerMethodsByClass.get(ownerId) ?? []).filter(m => m.name !== node.name);
-        const siblingBlocks: string[] = [];
-        for (const sib of siblingMethods) {
-            const s = buildStubForDependency(sib, sib.name);
-            if (s) siblingBlocks.push(indentBlock(s, 4));
-        }
-        const classPrefixParts: string[] = [ownerHeaderBlock];
-        if (siblingBlocks.length > 0) {
-            classPrefixParts.push(siblingBlocks.join('\n\n'));
-        }
-        const classPrefix = ownerHasBodyLines && siblingBlocks.length > 0
-            ? `${ownerHeaderBlock}\n\n${siblingBlocks.join('\n\n')}`
-            : classPrefixParts.join('\n');
-        const needsBlankLineBeforeMethod = ownerHasBodyLines || siblingBlocks.length > 0;
-        const preambleText = [...preambleSections, classPrefix].filter(Boolean).join('\n\n');
-        const prefixLines = preambleText ? preambleText.split('\n') : [];
+        const classPrefix = ownerHasBodyLines && ownerSiblingBlocks.length > 0
+            ? `${ownerHeaderBlock}\n\n${ownerSiblingBlocks.join('\n\n')}`
+            : [ownerHeaderBlock, ...(ownerSiblingBlocks.length > 0 ? [ownerSiblingBlocks.join('\n\n')] : [])].join('\n');
+        appendSection(classPrefix.split('\n'), false);
+        const needsBlankLineBeforeMethod = ownerHasBodyLines || ownerSiblingBlocks.length > 0;
         const indentedCandidate = indentBlock(rawCandidateLines.join('\n'), 4);
         if (needsBlankLineBeforeMethod) {
-            // One blank line before method avoids false Ruff E301 when class fields or sibling methods precede it
-            candidateStartLine = prefixLines.length + 2;
-            fullSource = `${preambleText}\n\n${indentedCandidate}\n`;
+            candidateStartLine = preambleLines.length + 2;
+            fullSource = `${preambleLines.join('\n')}\n\n${indentedCandidate}\n`;
         } else {
-            candidateStartLine = prefixLines.length + 1;
-            fullSource = `${preambleText}\n${indentedCandidate}\n`;
+            candidateStartLine = preambleLines.length + 1;
+            fullSource = `${preambleLines.join('\n')}\n${indentedCandidate}\n`;
         }
+    } else if (preambleLines.length > 0) {
+        // Two blank lines between preamble and top-level function (PEP 8 / Ruff E302 clean)
+        candidateStartLine = preambleLines.length + 3;
+        fullSource = `${preambleLines.join('\n')}\n\n\n${rawCandidateLines.join('\n')}\n`;
     } else {
-        const preambleText = preambleSections.filter(Boolean).join('\n\n');
-        if (preambleText) {
-            const prefixLines = preambleText.split('\n');
-            // Two blank lines between preamble and candidate (PEP 8 / ruff E302 clean!)
-            candidateStartLine = prefixLines.length + 3;
-            fullSource = `${preambleText}\n\n\n${rawCandidateLines.join('\n')}\n`;
-        } else {
-            candidateStartLine = 1;
-            fullSource = `${rawCandidateLines.join('\n')}\n`;
-        }
+        candidateStartLine = 1;
+        fullSource = `${rawCandidateLines.join('\n')}\n`;
     }
 
     const candidateEndLine = candidateStartLine + candidateLineCount - 1;
@@ -392,15 +534,21 @@ export function buildPythonLintHarness(
         source: fullSource,
         candidateStartLine,
         candidateEndLine,
-        stdinFilename: compiledPythonStdinFilename(nodeId, compileOutDir),
+        targetImportLines,
+        stdinFilename,
     };
 }
 
-/** Parse `ruff check --output-format json` stdout and filter to candidate line bounds. */
+// Module-level import ordering/placement rules belong to `compile/python.ts` + formatter,
+// not isolated single-atom lint harnesses that prepend synthetic dependency imports.
+const IGNORED_TARGET_IMPORT_RUFF_CODES = new Set(['I001', 'I002', 'E402']);
+
+/** Parse `ruff check --output-format json` stdout and filter to candidate body & target import lines. */
 export function parseRuffJsonOutput(
     stdout: string,
     candidateStartLine: number,
     candidateEndLine: number,
+    targetImportLines?: ReadonlySet<number>,
 ): { diagnostics: ForgeLintDiagnostic[]; parseError?: string } {
     const trimmed = stdout.trim();
     if (!trimmed) return { diagnostics: [] };
@@ -422,13 +570,18 @@ export function parseRuffJsonOutput(
         const rec = item as Record<string, unknown>;
         const loc = rec.location as { row?: unknown; column?: unknown } | undefined;
         const row = typeof loc?.row === 'number' ? loc.row : 0;
-        if (row < candidateStartLine || row > candidateEndLine) continue;
+        const inCandidate = row >= candidateStartLine && row <= candidateEndLine;
+        const inTargetImport = Boolean(targetImportLines?.has(row));
+        if (!inCandidate && !inTargetImport) continue;
         const col = typeof loc?.column === 'number' ? loc.column : undefined;
         const code = typeof rec.code === 'string' && rec.code ? rec.code : undefined;
+        if (!inCandidate && inTargetImport && code && IGNORED_TARGET_IMPORT_RUFF_CODES.has(code)) {
+            continue;
+        }
         const message = typeof rec.message === 'string' ? rec.message.trim() : 'Ruff violation';
         diagnostics.push({
             tool: 'ruff',
-            line: row - candidateStartLine + 1,
+            line: inCandidate ? row - candidateStartLine + 1 : 0,
             ...(col !== undefined ? { column: col } : {}),
             ...(code ? { code } : {}),
             message,
@@ -462,13 +615,14 @@ function mypyDiagnosticMatchesTargetFile(diagPath: string, expectedFilePath: str
     return normDiag === normExpected;
 }
 
-/** Parse `mypy --no-color-output --show-error-codes` stdout safely (Windows drive letters & target-file filtering). */
+/** Parse `mypy --no-color-output --show-error-codes` stdout safely (Windows drive letters, target-file & target-import filtering). */
 export function parseMypyOutput(
     stdout: string,
     candidateStartLine: number,
     candidateEndLine: number,
     expectedFilePath?: string,
     cwd?: string,
+    targetImportLines?: ReadonlySet<number>,
 ): ForgeLintDiagnostic[] {
     const diagnostics: ForgeLintDiagnostic[] = [];
     for (const rawLine of stdout.split(/\r?\n/)) {
@@ -484,10 +638,13 @@ export function parseMypyOutput(
         if (expectedFilePath && !mypyDiagnosticMatchesTargetFile(filePath, expectedFilePath, cwd)) {
             continue;
         }
-        if (!Number.isFinite(row) || row < candidateStartLine || row > candidateEndLine) continue;
+        if (!Number.isFinite(row)) continue;
+        const inCandidate = row >= candidateStartLine && row <= candidateEndLine;
+        const inTargetImport = Boolean(targetImportLines?.has(row));
+        if (!inCandidate && !inTargetImport) continue;
         diagnostics.push({
             tool: 'mypy',
-            line: row - candidateStartLine + 1,
+            line: inCandidate ? row - candidateStartLine + 1 : 0,
             ...(col !== undefined && Number.isFinite(col) ? { column: col } : {}),
             ...(code ? { code } : {}),
             message,
@@ -507,7 +664,8 @@ export function formatLintSummary(
     }
     for (const d of diagnostics.slice(0, 12)) {
         const tag = d.code ? `${d.tool} ${d.code}` : d.tool;
-        lines.push(`[${tag}] line ${d.line}: ${d.message}`);
+        const loc = d.line === 0 ? 'import' : `line ${d.line}`;
+        lines.push(`[${tag}] ${loc}: ${d.message}`);
     }
     if (diagnostics.length > 12) {
         lines.push(`... (${diagnostics.length - 12} more lint diagnostic(s))`);
@@ -536,7 +694,13 @@ export async function runForgeLinter(options: RunForgeLinterOptions): Promise<Fo
 
     const exec = options.exec ?? defaultForgeLinterExec;
     const timeoutMs = options.timeoutMs ?? DEFAULT_LINT_TIMEOUT_MS;
-    const harness = buildPythonLintHarness(options.node, options.nodeId, options.dependencies, options.compileOutDir);
+    const harness = buildPythonLintHarness(
+        options.node,
+        options.nodeId,
+        options.dependencies,
+        options.compileOutDir,
+        { projectName: options.projectName, allNodeIds: options.allNodeIds },
+    );
     const tools: Array<'ruff' | 'mypy'> = linter === 'ruff+mypy' ? ['ruff', 'mypy'] : [linter];
     const diagnostics: ForgeLintDiagnostic[] = [];
     const errors: string[] = [];
@@ -568,7 +732,18 @@ export async function runForgeLinter(options: RunForgeLinterOptions): Promise<Fo
                 errors.push(detail);
                 continue;
             }
-            const parsed = parseRuffJsonOutput(res.stdout, harness.candidateStartLine, harness.candidateEndLine);
+            // Fail closed when ruff (or `python -m ruff`) exits non-zero with empty stdout (e.g. `No module named ruff`).
+            if (res.exitCode !== 0 && res.stdout.trim() === '') {
+                const detail = (res.stderr || `exit code ${res.exitCode}`).trim();
+                errors.push(`ruff check failed: ${detail}`);
+                continue;
+            }
+            const parsed = parseRuffJsonOutput(
+                res.stdout,
+                harness.candidateStartLine,
+                harness.candidateEndLine,
+                harness.targetImportLines,
+            );
             if (parsed.parseError) {
                 const stderr = res.stderr.trim();
                 errors.push(stderr ? `${parsed.parseError} (${stderr})` : parsed.parseError);
@@ -607,7 +782,20 @@ export async function runForgeLinter(options: RunForgeLinterOptions): Promise<Fo
                     errors.push(detail);
                     continue;
                 }
-                const parsed = parseMypyOutput(res.stdout, harness.candidateStartLine, harness.candidateEndLine, tmpFile, options.workspaceRoot);
+                // Fail closed when mypy (or `python -m mypy`) exits non-zero with empty stdout (e.g. `No module named mypy`).
+                if (res.exitCode !== 0 && res.stdout.trim() === '') {
+                    const detail = (res.stderr || `exit code ${res.exitCode}`).trim();
+                    errors.push(`mypy failed: ${detail}`);
+                    continue;
+                }
+                const parsed = parseMypyOutput(
+                    res.stdout,
+                    harness.candidateStartLine,
+                    harness.candidateEndLine,
+                    tmpFile,
+                    options.workspaceRoot,
+                    harness.targetImportLines,
+                );
                 if (res.exitCode !== 0 && res.exitCode !== 1 && parsed.length === 0) {
                     const detail = (res.stderr || res.stdout || `exit code ${res.exitCode}`).trim();
                     errors.push(`mypy failed: ${detail}`);

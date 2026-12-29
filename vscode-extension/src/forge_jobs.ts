@@ -10,7 +10,7 @@ import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { writeFileAtomic } from './atomic_fs';
+import { readFileWithRetry, writeFileAtomic } from './atomic_fs';
 
 import {
     batchForgeWorkspace,
@@ -205,13 +205,13 @@ async function discoverCandidateStubIds(
                 const nodeId = nodeIdForPath(rel);
                 if (!nodeId) continue;
                 try {
-                    const text = await fs.promises.readFile(full, 'utf8');
+                    const text = await readFileWithRetry(full);
                     let pairedCodeText: string | undefined;
                     try {
                         const rawObj = JSON.parse(text) as { codeFile?: unknown };
                         if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
                             const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
-                            pairedCodeText = await fs.promises.readFile(path.join(workspaceRoot, ...codeRel.split('/')), 'utf8').catch(() => undefined);
+                            pairedCodeText = await readFileWithRetry(path.join(workspaceRoot, ...codeRel.split('/'))).catch(() => undefined);
                         }
                     } catch {
                         // Handled by indexNode
@@ -371,7 +371,7 @@ export class ForgeJobManager {
         const configPath = path.join(this.workspaceRoot, ...CONFIG_PATH.split('/'));
         let configText: string;
         try {
-            configText = await fs.promises.readFile(configPath, 'utf8');
+            configText = await readFileWithRetry(configPath);
         } catch (error) {
             throw new Error(`Cannot read ${CONFIG_PATH}: ${error instanceof Error ? error.message : String(error)}`);
         }

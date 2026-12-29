@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { writeFileAtomic } from './atomic_fs';
+import { readFileWithRetry, writeFileAtomic } from './atomic_fs';
 import { runForgeLinter, type ForgeLinterExec } from './forge_linter';
 
 import {
@@ -685,7 +685,7 @@ function buildBoundedForgePacket(
 }
 
 /** Validate upfront batch forge options shared between `batchForgeWorkspace` and `ForgeJobManager.submit`. */
-export function validateBatchForgeOptions(options: Pick<BatchForgeOptions, 'mode' | 'patchInstructions' | 'signature' | 'nodeIds' | 'inputBudgetTokens'>): void {
+export function validateBatchForgeOptions(options: Pick<BatchForgeOptions, 'mode' | 'overwrite' | 'patchInstructions' | 'signature' | 'nodeIds' | 'inputBudgetTokens'>): void {
     if (options.mode !== undefined && options.mode !== 'forge' && options.mode !== 'patch') {
         throw new Error(`Invalid forge mode "${String(options.mode)}": expected "forge" or "patch".`);
     }
@@ -707,7 +707,13 @@ export function validateBatchForgeOptions(options: Pick<BatchForgeOptions, 'mode
             if (trimmed && !requestedIds.includes(trimmed)) requestedIds.push(trimmed);
         }
     }
+    if (options.patchInstructions !== undefined && options.mode !== 'patch') {
+        throw new Error('Forge "patchInstructions" requires mode="patch" (remove overwrite or pass mode="patch").');
+    }
     if (options.mode === 'patch') {
+        if (options.overwrite === true) {
+            throw new Error('Forge mode="patch" cannot be combined with overwrite=true; use mode="patch" without overwrite.');
+        }
         if (requestedIds.length === 0) {
             throw new Error('Forge mode="patch" requires explicit non-empty "nodeIds".');
         }
@@ -875,7 +881,10 @@ export function detectContractSignatureMismatch(
     }
     if (closeIdx < 0) return null;
 
-    const contractParams = extractParamNamesFromParenList(contract.slice(openIdx + 1, closeIdx));
+    const rawParamSection = contract.slice(openIdx + 1, closeIdx).trim();
+    if (rawParamSection === '...') return null;
+
+    const contractParams = extractParamNamesFromParenList(rawParamSection);
     const actualParams = diskParams.map(p => p.name);
     if (contractParams.length === actualParams.length && contractParams.every((p, idx) => p === actualParams[idx])) {
         return null;
@@ -1201,6 +1210,34 @@ async function forgeSingleTarget(
             };
         }
 
+        if (options.preserveCheck === false && !candidate.check?.trim()) {
+            const reason = 'preserveCheck=false requires a non-empty ### Unit Check section to replace the existing check.';
+            return {
+                id,
+                passed: false,
+                scorecard: {
+                    id,
+                    gatesPassed: false,
+                    gates: { syntaxAndContract: false, jpl60: jpl60Ok, importsDeclared: importsOk, testsPassed: false },
+                    mutationScore: 0,
+                    complexity: Number.MAX_SAFE_INTEGER,
+                    loc: validation.lineCount,
+                    tokens: estTotalTokens,
+                    durationMs: Date.now() - candStartMs,
+                    workerId,
+                    model,
+                    failureReason: compactFailureReason(reason),
+                },
+                hoistedImports: [],
+                mergedTargetImports: [...target.node.imports],
+                estimatedInputTokens: estInputTokens,
+                workerId,
+                model,
+                failureReason: reason,
+                retryFeedback: reason,
+            };
+        }
+
         const normalizedImpl = validation.normalizedImplementation ?? candidate.implementation;
         const hoistedImports = validation.hoistedImports ?? [];
         const mergedTargetImports = Array.from(new Set([...target.node.imports, ...hoistedImports]));
@@ -1227,6 +1264,9 @@ async function forgeSingleTarget(
                 : 480;
 
             if (config.verification?.linter) {
+                const nonOwnedNodeIds = [...nodesById.entries()]
+                    .filter(([, n]) => !n.classOwner)
+                    .map(([id]) => id);
                 const lintRes = await waveContext.withVerifySlot(() => runForgeLinter({
                     workspaceRoot: options.workspaceRoot,
                     linter: config.verification?.linter,
@@ -1235,6 +1275,8 @@ async function forgeSingleTarget(
                     language: target.language,
                     dependencies,
                     compileOutDir: config.compile?.outDir,
+                    projectName: config.name,
+                    allNodeIds: nonOwnedNodeIds,
                     pythonPath: options.pythonPath ?? config.pythonPath,
                     isTrusted: options.isTrusted === true,
                     timeoutMs: options.verifyTimeoutMs ?? 20_000,
@@ -1416,12 +1458,13 @@ async function forgeSingleTarget(
                 break;
             }
             const baseFeedback = evaluated.find(e => e.retryFeedback)?.retryFeedback ?? lastReason;
+            const activeReviewSignature = activeValidationUnit.signature ?? target.requiredSignature ?? target.unit.signature ?? target.node.code[0] ?? '';
             let reviewerHint = '';
             if (reviewer && (reviewer.when === 'all-failed' || reviewer.when === 'always')) {
                 const sample = evaluated.find(e => e.normalizedImpl) ?? firstFail;
                 const verdict = await reviewForgedCandidate(reviewer, {
                     nodeId: target.nodeId,
-                    signature: target.unit.signature ?? target.node.code[0] ?? '',
+                    signature: activeReviewSignature,
                     intent: target.node.intent,
                     contract: target.node.contract,
                     body: sample?.normalizedImpl,
@@ -1439,6 +1482,7 @@ async function forgeSingleTarget(
             continue;
         }
 
+        const activeReviewSignature = activeValidationUnit.signature ?? target.requiredSignature ?? target.unit.signature ?? target.node.code[0] ?? '';
         let winnerId = rankedIds[0];
         let tieBreak: TieBreakVerdict | undefined;
         if (candidateCount > 1 && reviewer && (reviewer.when === 'tie' || reviewer.when === 'always')) {
@@ -1446,7 +1490,7 @@ async function forgeSingleTarget(
             if (tiedIds.length >= 2) {
                 const tb = await breakCandidateTieWithReviewer(reviewer, {
                     nodeId: target.nodeId,
-                    signature: target.unit.signature ?? target.node.code[0] ?? '',
+                    signature: activeReviewSignature,
                     intent: target.node.intent,
                     contract: target.node.contract,
                     candidates: tiedIds.map(id => {
@@ -1484,7 +1528,7 @@ async function forgeSingleTarget(
         if (reviewer && reviewer.when === 'always') {
             const verdict = await reviewForgedCandidate(reviewer, {
                 nodeId: target.nodeId,
-                signature: target.unit.signature ?? target.node.code[0] ?? '',
+                signature: activeReviewSignature,
                 intent: target.node.intent,
                 contract: target.node.contract,
                 body: normalizedImpl,
@@ -1617,7 +1661,7 @@ async function forgeSingleTarget(
                     let depNode: SlateNode;
                     try {
                         const safeDep = assertSafeNodeId(options.workspaceRoot, depId);
-                        const depText = await fs.promises.readFile(safeDep.fullPath, 'utf8');
+                        const depText = await readFileWithRetry(safeDep.fullPath);
                         const waveOwnedText = waveContext.waveWrittenText.get(depId);
                         const waveBaseline = waveContext.waveStartNodes.get(depId);
                         depNode = (waveOwnedText !== undefined && waveOwnedText === depText && waveBaseline)
@@ -1834,7 +1878,7 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
     const configPath = path.join(options.workspaceRoot, ...CONFIG_PATH.split('/'));
     let configText: string;
     try {
-        configText = await fs.promises.readFile(configPath, 'utf8');
+        configText = await readFileWithRetry(configPath);
     } catch (error) {
         throw new Error(`Cannot read ${CONFIG_PATH}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1887,13 +1931,13 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
         const nodeId = nodeIdForPath(relPath);
         if (!nodeId) continue;
         const fullPath = path.join(options.workspaceRoot, ...relPath.split('/'));
-        const text = await fs.promises.readFile(fullPath, 'utf8');
+        const text = await readFileWithRetry(fullPath);
         let pairedCodeText: string | undefined;
         try {
             const rawObj = JSON.parse(text) as { codeFile?: unknown };
             if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
                 const codeRel = pairedCodeRelPath(nodeId, rawObj.codeFile);
-                pairedCodeText = await fs.promises.readFile(path.join(options.workspaceRoot, ...codeRel.split('/')), 'utf8').catch(() => undefined);
+                pairedCodeText = await readFileWithRetry(path.join(options.workspaceRoot, ...codeRel.split('/'))).catch(() => undefined);
             }
         } catch {
             // Invalid JSON reported by indexNode
@@ -2202,18 +2246,18 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
                 let nextPairedCode: string | undefined;
                 if (options.write !== false && resolvedAutoMerge && res.written) {
                     try {
-                        nextText = await fs.promises.readFile(item.target.fullPath, 'utf8');
+                        nextText = await readFileWithRetry(item.target.fullPath);
                         const rawObj = JSON.parse(nextText) as { codeFile?: unknown };
                         if (typeof rawObj.codeFile === 'string' && rawObj.codeFile) {
                             const codeRel = pairedCodeRelPath(item.target.nodeId, rawObj.codeFile);
-                            nextPairedCode = await fs.promises.readFile(path.join(options.workspaceRoot, ...codeRel.split('/')), 'utf8').catch(() => undefined);
+                            nextPairedCode = await readFileWithRetry(path.join(options.workspaceRoot, ...codeRel.split('/'))).catch(() => undefined);
                         }
                     } catch {
                         nextText = null;
                     }
                 } else if (options.stagingDir) {
                     try {
-                        nextText = await fs.promises.readFile(path.join(options.stagingDir, 'nodes', `${item.target.nodeId}.json`), 'utf8');
+                        nextText = await readFileWithRetry(path.join(options.stagingDir, 'nodes', `${item.target.nodeId}.json`));
                     } catch {
                         nextText = null;
                     }

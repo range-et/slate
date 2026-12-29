@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import * as fc from 'fast-check';
 import * as fs from 'fs/promises';
 import * as http from 'http';
 import * as os from 'os';
@@ -10,8 +11,12 @@ import {
     detectContractSignatureMismatch,
 } from '../vscode-extension/src/batch_forge';
 import { PYTHON_BATCH_FORGE_SYSTEM_PROMPT } from '../vscode-extension/src/adapters/python_language_adapter';
+import type { ResolvedDecisionReviewer } from '../vscode-extension/src/decision_reviewer';
 import {
     buildPythonLintHarness,
+    compiledPythonStdinFilename,
+    defaultForgeLinterExec,
+    formatLintSummary,
     parseMypyOutput,
     parseRuffJsonOutput,
     resolvePythonLinterInvocation,
@@ -20,6 +25,7 @@ import {
 } from '../vscode-extension/src/forge_linter';
 import { ForgeJobManager } from '../vscode-extension/src/forge_jobs';
 import { buildForgePacket, PacketError } from '../vscode-extension/src/generation';
+import { getLanguageAdapter } from '../vscode-extension/src/language_adapter';
 import { SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
 import { readNodeFromDisk, writePairedNodeToDisk } from '../vscode-extension/src/node_storage';
 import { indexNode, parseConfig, serializeConfig, serializeNode, type SlateNode } from '../vscode-extension/src/slate_folder';
@@ -543,7 +549,7 @@ describe('Issue #120: optional trust-gated async repo linter/typecheck gate (ruf
             'src/app',
         );
         expect(harness.source.split('\n')[0]).toBe('from __future__ import annotations');
-        expect(harness.stdinFilename).toBe('src/app/pkg/Service.py');
+        expect(harness.stdinFilename).toBe('src/app/pkg.py');
         expect(harness.source).toContain('class Service:');
         expect(harness.source).toContain('    def compute(self, x: int) -> int:');
         const harnessLines = harness.source.split('\n');
@@ -697,7 +703,7 @@ describe('Issue #120: optional trust-gated async repo linter/typecheck gate (ruf
         });
         const fakeLinter: ForgeLinterExec = async (_cmd, args, opts) => {
             expect(args).toContain('check');
-            expect(args).toContain('src/lint_demo/classify.py');
+            expect(args).toContain('src/lint_demo/lint_demo.py');
             const src = opts.stdin ?? '';
             const lines = src.split('\n');
             const badIdx = lines.findIndex(l => l.includes('except Exception:'));
@@ -851,4 +857,549 @@ describe('Issue #121: accurate micro-packet token breakdown, contract advisory, 
             await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
         }
     }, 30_000);
+});
+
+describe('Holistic PR #122 regressions: linter fail-closed/imports/prelude/exec, Python signature parity, reviewer signature, preserveCheck:false, and fast-check properties', () => {
+    it('fails candidate omitting ### Unit Check when preserveCheck:false and succeeds once provided', async () => {
+        const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-regen-check-missing-'));
+        let call = 0;
+        const llm = await startFakeLlmServer(() => {
+            call += 1;
+            if (call === 1) {
+                return [
+                    '### Implementation',
+                    '```python',
+                    'def double_it(x: int) -> int:',
+                    '    return x * 2',
+                    '```',
+                ].join('\n');
+            }
+            return [
+                '### Implementation',
+                '```python',
+                'def double_it(x: int) -> int:',
+                '    return x * 2',
+                '```',
+                '### Unit Check',
+                '```python',
+                'def test_double_it_fresh():',
+                '    assert double_it(5) == 10',
+                '```',
+            ].join('\n');
+        });
+        try {
+            await fs.mkdir(path.join(ws, 'slate', 'nodes'), { recursive: true });
+            await fs.writeFile(
+                path.join(ws, 'slate', 'slate.json'),
+                serializeConfig({
+                    slate: 3,
+                    name: 'regen_missing_demo',
+                    language: 'python',
+                    llm: { provider: 'llama.cpp', endpoint: llm.url, model: 'local' },
+                }),
+                'utf8',
+            );
+            await writePairedNodeToDisk(ws, 'double_it', makeNode({
+                name: 'double_it',
+                intent: 'Double x',
+                contract: 'Return x * 2',
+                check: ['def test_old():', '    assert double_it(2) == 4'],
+                code: ['def double_it(x: int) -> int:', '    return x + x'],
+            }), 'python');
+
+            const res = await batchForgeWorkspace({
+                workspaceRoot: ws,
+                nodeIds: ['double_it'],
+                overwrite: true,
+                preserveCheck: false,
+                maxRevisions: 2,
+                isTrusted: true,
+            });
+            expect(res.forgedCount, JSON.stringify(res.results)).toBe(1);
+            expect(res.results[0].attempts).toBe(2);
+            expect(llm.prompts[1]).toContain('### Unit Check');
+            const after = await readNodeFromDisk(ws, 'double_it', 'python');
+            expect(after.node.check?.join('\n')).toContain('test_double_it_fresh');
+        } finally {
+            await llm.close();
+            await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
+        }
+    }, 30_000);
+
+    it('enforces Python async, decorators, param.kind, and param.default parity in validateForgeCandidate, ignores prose ellipsis, preserves TS `: {}` return types, and validates mode/patch/overwrite conflicts', async () => {
+        const pyAdapter = getLanguageAdapter('python');
+        const tsAdapter = getLanguageAdapter('typescript');
+
+        const parseTarget = (src: string) => {
+            const parsed = pyAdapter.parseModule(`${src}\n`, '<target>');
+            return parsed.units.find(u => u.parentId === null)!;
+        };
+
+        // 1. Dropped async rejected
+        const asyncTarget = parseTarget('async def fetch(x: int) -> int:\n    pass');
+        const asyncBad = pyAdapter.validateForgeCandidate(asyncTarget, { implementation: 'def fetch(x: int) -> int:\n    return x' });
+        expect(asyncBad.valid).toBe(false);
+        expect(asyncBad.diagnostics.join(' ')).toMatch(/async/i);
+        expect(pyAdapter.validateForgeCandidate(asyncTarget, { implementation: 'async def fetch(x: int) -> int:\n    return x' }).valid).toBe(true);
+
+        // 2. Dropped or altered decorator rejected
+        const decTarget = parseTarget('@staticmethod\ndef helper(x: int) -> int:\n    pass');
+        const decDrop = pyAdapter.validateForgeCandidate(decTarget, { implementation: 'def helper(x: int) -> int:\n    return x' });
+        expect(decDrop.valid).toBe(false);
+        expect(decDrop.diagnostics.join(' ')).toMatch(/decorator/i);
+        const decSwap = pyAdapter.validateForgeCandidate(decTarget, { implementation: '@classmethod\ndef helper(x: int) -> int:\n    return x' });
+        expect(decSwap.valid).toBe(false);
+        expect(decSwap.diagnostics.join(' ')).toMatch(/decorator/i);
+        expect(pyAdapter.validateForgeCandidate(decTarget, { implementation: '@staticmethod\ndef helper(x: int) -> int:\n    return x' }).valid).toBe(true);
+
+        // 3. Altered param.kind (positional-only `/`, `*args`, `**kwargs`) rejected
+        const kindTarget = parseTarget('def combine(x: int, /, *items: int, **opts: int) -> int:\n    pass');
+        const kindBad = pyAdapter.validateForgeCandidate(kindTarget, { implementation: 'def combine(x: int, items: int, opts: int) -> int:\n    return x' });
+        expect(kindBad.valid).toBe(false);
+        expect(kindBad.diagnostics.join(' ')).toMatch(/kind/i);
+        expect(pyAdapter.validateForgeCandidate(kindTarget, { implementation: 'def combine(x: int, /, *items: int, **opts: int) -> int:\n    return x' }).valid).toBe(true);
+
+        // 4. Dropped or altered param.default rejected
+        const defTarget = parseTarget('def calc(x: int, tax: int = 0) -> int:\n    pass');
+        const defDrop = pyAdapter.validateForgeCandidate(defTarget, { implementation: 'def calc(x: int, tax: int) -> int:\n    return x + tax' });
+        expect(defDrop.valid).toBe(false);
+        expect(defDrop.diagnostics.join(' ')).toMatch(/default/i);
+        const defAlter = pyAdapter.validateForgeCandidate(defTarget, { implementation: 'def calc(x: int, tax: int = 5) -> int:\n    return x + tax' });
+        expect(defAlter.valid).toBe(false);
+        expect(defAlter.diagnostics.join(' ')).toMatch(/default/i);
+        expect(pyAdapter.validateForgeCandidate(defTarget, { implementation: 'def calc(x: int, tax: int = 0) -> int:\n    return x + tax' }).valid).toBe(true);
+
+        // 5. Prose ellipsis `def fn(...)` does not trigger false signature mismatch
+        expect(detectContractSignatureMismatch(
+            'mod/fn',
+            'fn',
+            'Calls def fn(...) with validated arguments.',
+            [{ name: 'x' }, { name: 'y' }],
+            'python',
+        )).toBeNull();
+
+        // 6. TS signatureToStubSource preserves `: {}` return type while stripping trailing `{` or `{}` body
+        expect(tsAdapter.signatureToStubSource('export function makeEmpty(): {}')).toBe(
+            'export function makeEmpty(): {} {\n    throw new Error("TODO");\n}',
+        );
+        expect(tsAdapter.signatureToStubSource('export function makeEmpty(): {} {')).toBe(
+            'export function makeEmpty(): {} {\n    throw new Error("TODO");\n}',
+        );
+        expect(tsAdapter.signatureToStubSource('export function makeEmpty(): number {}')).toBe(
+            'export function makeEmpty(): number {\n    throw new Error("TODO");\n}',
+        );
+
+        // 7. Upfront rejection of patchInstructions without mode:'patch' AND mode:'patch' + overwrite:true
+        const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-opt-conflicts-'));
+        try {
+            await fs.mkdir(path.join(ws, 'slate', 'nodes'), { recursive: true });
+            await fs.writeFile(
+                path.join(ws, 'slate', 'slate.json'),
+                serializeConfig({ slate: 3, name: 'opt_conflicts', language: 'python' }),
+                'utf8',
+            );
+            await expect(batchForgeWorkspace({
+                workspaceRoot: ws,
+                nodeIds: ['a'],
+                patchInstructions: 'Forgot mode: patch',
+                isTrusted: true,
+            })).rejects.toThrow(/patchInstructions.*requires mode="patch"/i);
+
+            await expect(batchForgeWorkspace({
+                workspaceRoot: ws,
+                nodeIds: ['a'],
+                mode: 'patch',
+                overwrite: true,
+                patchInstructions: 'Cannot combine with overwrite',
+                isTrusted: true,
+            })).rejects.toThrow(/cannot be combined with overwrite/i);
+
+            const mgr = new ForgeJobManager(ws);
+            await expect(mgr.submit({
+                nodeIds: ['a'],
+                patchInstructions: 'Forgot mode: patch',
+                isTrusted: true,
+            })).rejects.toThrow(/patchInstructions.*requires mode="patch"/i);
+
+            await expect(mgr.submit({
+                nodeIds: ['a'],
+                mode: 'patch',
+                overwrite: true,
+                patchInstructions: 'Cannot combine with overwrite',
+                isTrusted: true,
+            })).rejects.toThrow(/cannot be combined with overwrite/i);
+        } finally {
+            await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
+        }
+    }, 30_000);
+
+    it('passes overridden signature (not stale disk signature) to decision reviewer on review and tie-break calls', async () => {
+        const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-reviewer-sig-'));
+        const seenSignatures: string[] = [];
+        const llm = await startFakeLlmServer(() => [
+            '### Implementation',
+            '```python',
+            'def add_bonus(x: int, bonus: int = 0) -> int:',
+            '    return x + bonus',
+            '```',
+        ].join('\n'));
+        const mockReviewer: ResolvedDecisionReviewer = {
+            when: 'always',
+            minConfidence: 0.7,
+            provider: {
+                provider: 'llama.cpp',
+                decide: async (state, questions) => {
+                    seenSignatures.push(state.signature);
+                    return questions.map(q => ({
+                        questionId: q.id,
+                        answer: q.id === 'winner' ? q.choices[0] : (q.choices.includes('yes') ? 'yes' : 'none'),
+                        probability: 0.95,
+                    }));
+                },
+            },
+        };
+        try {
+            await fs.mkdir(path.join(ws, 'slate', 'nodes'), { recursive: true });
+            await fs.writeFile(
+                path.join(ws, 'slate', 'slate.json'),
+                serializeConfig({
+                    slate: 3,
+                    name: 'reviewer_sig_demo',
+                    language: 'python',
+                    llm: { provider: 'llama.cpp', endpoint: llm.url, model: 'local' },
+                }),
+                'utf8',
+            );
+            await writePairedNodeToDisk(ws, 'add_bonus', makeNode({
+                name: 'add_bonus',
+                intent: 'Add optional bonus',
+                contract: 'Return x + bonus',
+                check: ['def test_add_bonus():', '    assert add_bonus(5) == 5'],
+                code: ['def add_bonus(x: int) -> int:', '    return x'],
+            }), 'python');
+
+            const res = await batchForgeWorkspace({
+                workspaceRoot: ws,
+                nodeIds: ['add_bonus'],
+                mode: 'patch',
+                patchInstructions: 'Add optional bonus parameter.',
+                signature: 'def add_bonus(x: int, bonus: int = 0) -> int:',
+                candidates: 2,
+                reviewer: mockReviewer,
+                isTrusted: true,
+            });
+            expect(res.forgedCount, JSON.stringify(res.results)).toBe(1);
+            expect(seenSignatures.length).toBeGreaterThanOrEqual(2);
+            for (const sig of seenSignatures) {
+                expect(sig).toContain('bonus: int = 0');
+            }
+        } finally {
+            await llm.close();
+            await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
+        }
+    }, 30_000);
+
+    it('covers forge_linter fail-closed missing modules, target node.imports diagnostics, _prelude __future__ hoisting, compiledPythonStdinFilename, resolvePythonLinterInvocation, formatLintSummary, parseRuffJsonOutput, and defaultForgeLinterExec', async () => {
+        // 1. compiledPythonStdinFilename matches compile/python.ts modulePath rules
+        expect(compiledPythonStdinFilename('classify', 'src/app', { projectName: 'My App!' })).toBe('src/app/my_app_.py');
+        expect(compiledPythonStdinFilename('a/b/fn', 'src/app', {
+            projectName: 'app',
+            allNodeIds: ['a/b/fn', 'a/b/sub/other'],
+        })).toBe('src/app/a/b/__init__.py');
+        expect(compiledPythonStdinFilename('pkg/Service/compute', 'src/app', {
+            projectName: 'app',
+            classOwner: 'pkg/Service',
+            allNodeIds: ['pkg/Service', 'pkg/Service/compute'],
+            ownedNodeIds: new Set(['pkg/Service/compute']),
+        })).toBe('src/app/pkg.py');
+
+        // 2. _prelude dependency containing `from __future__ import annotations` hoists to line 1 (no SyntaxError)
+        const preludeDep = makeNode({
+            name: '_prelude',
+            kind: 'prelude',
+            code: ['from __future__ import annotations', 'SCALE = 2'],
+        });
+        const fnNode = makeNode({
+            name: 'scale',
+            imports: ['import os'],
+            uses: ['pkg/_prelude'],
+            code: ['def scale(x: int) -> int:', '    return x * SCALE'],
+        });
+        const hWithDep = buildPythonLintHarness(fnNode, 'pkg/scale', new Map([['pkg/_prelude', preludeDep]]), 'src/app');
+        const depLines = hWithDep.source.split('\n');
+        expect(depLines[0]).toBe('from __future__ import annotations');
+        expect(depLines.filter(l => l.includes('from __future__')).length).toBe(1);
+        expect(hWithDep.targetImportLines.size).toBe(1);
+        const [targetImpRow] = [...hWithDep.targetImportLines];
+        expect(depLines[targetImpRow - 1]).toBe('import os');
+
+        // Prelude candidate itself containing `from __future__` must NOT have `from typing import Any` prepended above it
+        const hPrelCand = buildPythonLintHarness(preludeDep, 'pkg/_prelude');
+        expect(hPrelCand.source.split('\n')[0]).toBe('from __future__ import annotations');
+
+        // 3. Target node.imports F401/mypy errors reported with line=0, while synthetic dep imports and module-level isort (I001/I002/E402) are excluded
+        const depWithImport = makeNode({
+            name: 'helper',
+            imports: ['import json'],
+            code: ['def helper(x: int) -> int:', '    return x'],
+        });
+        const hImp = buildPythonLintHarness(fnNode, 'pkg/scale', new Map([['pkg/helper', depWithImport]]));
+        const hImpLines = hImp.source.split('\n');
+        const depJsonRow = hImpLines.findIndex(l => l.trim() === 'import json') + 1;
+        const [targetOsRow] = [...hImp.targetImportLines];
+        // Target & dependency imports form a single contiguous import block (no synthetic blank line between them)
+        expect(depJsonRow).toBe(targetOsRow + 1);
+        const ruffImpParsed = parseRuffJsonOutput(JSON.stringify([
+            { code: 'F401', message: '`json` unused in dep', location: { row: depJsonRow, column: 8 } },
+            { code: 'I001', message: 'Import block is un-sorted or un-formatted', location: { row: targetOsRow, column: 1 } },
+            { code: 'I002', message: 'Missing required import', location: { row: targetOsRow, column: 1 } },
+            { code: 'E402', message: 'Module level import not at top of file', location: { row: targetOsRow, column: 1 } },
+            { code: 'F401', message: '`os` unused in target', location: { row: targetOsRow, column: 8 } },
+        ]), hImp.candidateStartLine, hImp.candidateEndLine, hImp.targetImportLines);
+        expect(ruffImpParsed.diagnostics).toEqual([
+            { tool: 'ruff', line: 0, column: 8, code: 'F401', message: '`os` unused in target' },
+        ]);
+
+        const mypyImpOut = [
+            `scale.py:${depJsonRow}: error: Dep import error [import-not-found]`,
+            `scale.py:${targetOsRow}: error: Target import error [import-not-found]`,
+        ].join('\n');
+        expect(parseMypyOutput(mypyImpOut, hImp.candidateStartLine, hImp.candidateEndLine, 'scale.py', undefined, hImp.targetImportLines)).toEqual([
+            { tool: 'mypy', line: 0, code: 'import-not-found', message: 'Target import error' },
+        ]);
+
+        // 4. parseRuffJsonOutput rejects invalid JSON and non-array JSON
+        expect(parseRuffJsonOutput('{broken', 1, 5).parseError).toMatch(/Failed to parse ruff JSON output/i);
+        expect(parseRuffJsonOutput('{"not":"array"}', 1, 5).parseError).toMatch(/non-array JSON/i);
+
+        // 5. formatLintSummary formats line=0 as `import`, caps >12 diagnostics, and truncates to maxChars
+        const manyDiags = Array.from({ length: 15 }, (_, i) => ({
+            tool: 'ruff' as const,
+            line: i === 0 ? 0 : i,
+            code: `E${100 + i}`,
+            message: `Diagnostic number ${i}`,
+        }));
+        const fullSummary = formatLintSummary(manyDiags, [], 2000);
+        expect(fullSummary).toContain('[ruff E100] import: Diagnostic number 0');
+        expect(fullSummary).toContain('... (3 more lint diagnostic(s))');
+        const shortSummary = formatLintSummary(manyDiags, [], 60);
+        expect(shortSummary.length).toBeLessThanOrEqual(60);
+        expect(shortSummary.endsWith('...')).toBe(true);
+
+        // 6. Fail-closed on `python -m ruff` / `python -m mypy` exitCode=1 + empty stdout (No module named ...),
+        //    while exitCode=1 with non-empty preamble-only diagnostics still passes!
+        const missingModExec: ForgeLinterExec = async (_cmd, args) => ({
+            exitCode: 1,
+            stdout: '',
+            stderr: args.includes('check') ? 'python: No module named ruff' : 'python: No module named mypy',
+        });
+        const ruffMissing = await runForgeLinter({
+            workspaceRoot: process.cwd(),
+            linter: 'ruff',
+            node: fnNode,
+            nodeId: 'pkg/scale',
+            isTrusted: true,
+            exec: missingModExec,
+        });
+        expect(ruffMissing.ok).toBe(false);
+        expect(ruffMissing.errors[0]).toMatch(/No module named ruff/);
+
+        const mypyMissing = await runForgeLinter({
+            workspaceRoot: process.cwd(),
+            linter: 'mypy',
+            node: fnNode,
+            nodeId: 'pkg/scale',
+            isTrusted: true,
+            exec: missingModExec,
+        });
+        expect(mypyMissing.ok).toBe(false);
+        expect(mypyMissing.errors[0]).toMatch(/No module named mypy/);
+
+        const preambleOnlyExec: ForgeLinterExec = async (_cmd, args) => {
+            if (args.includes('check')) {
+                return { exitCode: 1, stdout: JSON.stringify([{ code: 'F401', message: 'preamble', location: { row: 1, column: 1 } }]), stderr: '' };
+            }
+            const tmpPath = args[args.length - 1];
+            return { exitCode: 1, stdout: `${tmpPath}:1: error: preamble only [misc]\n`, stderr: '' };
+        };
+        const preamblePass = await runForgeLinter({
+            workspaceRoot: process.cwd(),
+            linter: 'ruff+mypy',
+            node: makeNode({ name: 'clean', code: ['def clean(x: int) -> int:', '    return x'] }),
+            nodeId: 'pkg/clean',
+            dependencies: new Map([['pkg/helper', depWithImport]]),
+            isTrusted: true,
+            exec: preambleOnlyExec,
+        });
+        expect(preamblePass.ok, JSON.stringify(preamblePass)).toBe(true);
+
+        // 7. resolvePythonLinterInvocation with pythonPath (sibling binary, -m fallback, .bat/.cmd refusal)
+        const fakeVenv = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-venv-resolve-'));
+        try {
+            const pyBin = path.join(fakeVenv, process.platform === 'win32' ? 'python.exe' : 'python');
+            await fs.writeFile(pyBin, '', 'utf8');
+            // Without sibling ruff -> falls back to `[pythonPath, '-m', 'ruff']`
+            const fallbackInv = resolvePythonLinterInvocation('ruff', fakeVenv, pyBin);
+            expect(fallbackInv).toEqual({ command: pyBin, prefixArgs: ['-m', 'ruff'] });
+
+            // With sibling .bat only -> still falls back to `-m ruff` (refuses batch script)
+            await fs.writeFile(path.join(fakeVenv, 'ruff.bat'), '@echo pwn', 'utf8');
+            expect(resolvePythonLinterInvocation('ruff', fakeVenv, pyBin)).toEqual({ command: pyBin, prefixArgs: ['-m', 'ruff'] });
+
+            // With real sibling binary -> selects sibling directly
+            const sibBin = path.join(fakeVenv, process.platform === 'win32' ? 'ruff.exe' : 'ruff');
+            await fs.writeFile(sibBin, '', 'utf8');
+            expect(resolvePythonLinterInvocation('ruff', fakeVenv, pyBin)).toEqual({ command: sibBin, prefixArgs: [] });
+        } finally {
+            await fs.rm(fakeVenv, { recursive: true, force: true }).catch(() => {});
+        }
+
+        // 8. defaultForgeLinterExec real subprocess: stdout/stderr/stdin, pre-aborted & live AbortSignal, timeout, output cap
+        const okSub = await defaultForgeLinterExec(process.execPath, ['-e', 'process.stdout.write("out"); process.stderr.write("err");'], {
+            cwd: process.cwd(),
+            timeoutMs: 5000,
+        });
+        expect(okSub.exitCode).toBe(0);
+        expect(okSub.stdout).toBe('out');
+        expect(okSub.stderr).toBe('err');
+
+        const preAbort = new AbortController();
+        preAbort.abort();
+        const preAbortedRes = await defaultForgeLinterExec(process.execPath, ['-e', ''], {
+            cwd: process.cwd(),
+            timeoutMs: 5000,
+            signal: preAbort.signal,
+        });
+        expect(preAbortedRes.aborted).toBe(true);
+
+        const liveAbort = new AbortController();
+        setTimeout(() => liveAbort.abort(), 40);
+        const liveAbortedRes = await defaultForgeLinterExec(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+            cwd: process.cwd(),
+            timeoutMs: 5000,
+            signal: liveAbort.signal,
+        });
+        expect(liveAbortedRes.aborted).toBe(true);
+
+        const timedOutRes = await defaultForgeLinterExec(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+            cwd: process.cwd(),
+            timeoutMs: 80,
+        });
+        expect(timedOutRes.timedOut).toBe(true);
+
+        const cappedRes = await defaultForgeLinterExec(process.execPath, ['-e', 'process.stdout.write("A".repeat(400000))'], {
+            cwd: process.cwd(),
+            timeoutMs: 5000,
+        });
+        expect(cappedRes.exitCode).toBe(0);
+        expect(Buffer.byteLength(cappedRes.stdout, 'utf8')).toBeLessThanOrEqual(256 * 1024);
+    }, 30_000);
+
+    it('property-tests detectContractSignatureMismatch and buildPythonLintHarness line-offset remapping with seeded fast-check', () => {
+        const pyIdentArb = fc.stringMatching(/^[a-z][a-z0-9_]{1,8}$/)
+            .filter(s => !['def', 'for', 'in', 'if', 'as', 'is', 'or', 'and', 'not', 'return', 'pass', 'class', 'none', 'true', 'false'].includes(s));
+
+        // Property 1: balanced-paren parameter parser handles arbitrary nested brackets/parens/quoted strings containing commas/parens
+        fc.assert(
+            fc.property(
+                fc.uniqueArray(pyIdentArb, { minLength: 1, maxLength: 4 }),
+                fc.constantFrom(
+                    'Callable[[int, str], tuple[int, int]]',
+                    'dict[str, tuple[int, str]]',
+                    'int = (1, 2)[0]',
+                    'str = "a, (b), c"',
+                    "str = 'x, )y(, z'",
+                ),
+                (paramNames, typeOrDefault) => {
+                    const decl = `def target_fn(${paramNames.map(p => `${p}: ${typeOrDefault}`).join(', ')}) -> None`;
+                    expect(detectContractSignatureMismatch(
+                        'mod/target_fn',
+                        'target_fn',
+                        decl,
+                        paramNames.map(name => ({ name })),
+                        'python',
+                    )).toBeNull();
+
+                    // Adding an extra param in the contract must ALWAYS be flagged
+                    const extraDecl = `def target_fn(${[...paramNames, 'extra_param'].map(p => `${p}: ${typeOrDefault}`).join(', ')}) -> None`;
+                    const mismatch = detectContractSignatureMismatch(
+                        'mod/target_fn',
+                        'target_fn',
+                        extraDecl,
+                        paramNames.map(name => ({ name })),
+                        'python',
+                    );
+                    expect(mismatch).not.toBeNull();
+                    expect(mismatch!).toContain('extra_param');
+                },
+            ),
+            { seed: 20261229, numRuns: 50 },
+        );
+
+        // Property 2: buildPythonLintHarness + parseRuffJsonOutput/parseMypyOutput line remapping invariants
+        fc.assert(
+            fc.property(
+                fc.uniqueArray(fc.constantFrom('import math', 'import os', 'import re', 'import sys'), { minLength: 0, maxLength: 3 }),
+                fc.uniqueArray(fc.constantFrom('import json', 'import time'), { minLength: 0, maxLength: 2 }),
+                fc.integer({ min: 1, max: 6 }),
+                (targetImports, depImports, extraBodyLines) => {
+                    const body = [
+                        'def sample(x: int) -> int:',
+                        ...Array.from({ length: extraBodyLines }, (_, i) => `    v${i} = x + ${i}`),
+                        '    return x',
+                    ];
+                    const node = makeNode({ name: 'sample', imports: targetImports, code: body });
+                    const dep = makeNode({ name: 'dep_fn', imports: depImports, code: ['def dep_fn(a: int) -> int:', '    return a'] });
+                    const harness = buildPythonLintHarness(node, 'pkg/sample', new Map([['pkg/dep_fn', dep]]));
+
+                    // Candidate span length MUST equal body.length
+                    expect(harness.candidateEndLine - harness.candidateStartLine + 1).toBe(body.length);
+
+                    // Every candidate line k in [0..body.length-1] remaps to exact 1-based k+1 in both ruff and mypy
+                    const k = extraBodyLines; // last line (`return x`)
+                    const targetRow = harness.candidateStartLine + k;
+                    const ruffHit = parseRuffJsonOutput(
+                        JSON.stringify([{ code: 'E999', message: 'hit', location: { row: targetRow, column: 1 } }]),
+                        harness.candidateStartLine,
+                        harness.candidateEndLine,
+                        harness.targetImportLines,
+                    );
+                    expect(ruffHit.diagnostics).toHaveLength(1);
+                    expect(ruffHit.diagnostics[0].line).toBe(k + 1);
+
+                    const mypyHit = parseMypyOutput(
+                        `sample.py:${targetRow}: error: hit [misc]`,
+                        harness.candidateStartLine,
+                        harness.candidateEndLine,
+                        'sample.py',
+                        undefined,
+                        harness.targetImportLines,
+                    );
+                    expect(mypyHit).toHaveLength(1);
+                    expect(mypyHit[0].line).toBe(k + 1);
+
+                    // Every target import row remaps to line=0, while non-target preamble row 1 is excluded
+                    for (const impRow of harness.targetImportLines) {
+                        const impHit = parseRuffJsonOutput(
+                            JSON.stringify([{ code: 'F401', message: 'unused', location: { row: impRow, column: 1 } }]),
+                            harness.candidateStartLine,
+                            harness.candidateEndLine,
+                            harness.targetImportLines,
+                        );
+                        expect(impHit.diagnostics).toEqual([{ tool: 'ruff', line: 0, column: 1, code: 'F401', message: 'unused' }]);
+                    }
+                    if (!harness.targetImportLines.has(1) && harness.candidateStartLine > 1) {
+                        const preambleIgnored = parseRuffJsonOutput(
+                            JSON.stringify([{ code: 'F401', message: 'noise', location: { row: 1, column: 1 } }]),
+                            harness.candidateStartLine,
+                            harness.candidateEndLine,
+                            harness.targetImportLines,
+                        );
+                        expect(preambleIgnored.diagnostics).toEqual([]);
+                    }
+                },
+            ),
+            { seed: 20261229, numRuns: 50 },
+        );
+    });
 });

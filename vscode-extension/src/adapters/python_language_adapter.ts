@@ -1780,6 +1780,19 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
 
         if (implUnits.length === 1 && implUnits[0].name === targetUnit.name) {
             const generatedUnit = implUnits[0];
+            if (Boolean(generatedUnit.async) !== Boolean(targetUnit.async)) {
+                diagnostics.push(`Candidate async modifier (${Boolean(generatedUnit.async)}) does not match target (${Boolean(targetUnit.async)}).`);
+            }
+            const expectedDecorators = (targetUnit.decorators ?? []).map(d => d.trim()).filter(Boolean);
+            const actualDecorators = (generatedUnit.decorators ?? []).map(d => d.trim()).filter(Boolean);
+            if (
+                expectedDecorators.length !== actualDecorators.length
+                || expectedDecorators.some((dec, idx) => dec !== actualDecorators[idx])
+            ) {
+                diagnostics.push(
+                    `Candidate decorators (${actualDecorators.join(', ') || 'none'}) do not match target (${expectedDecorators.join(', ') || 'none'}).`,
+                );
+            }
             if (targetUnit.params && generatedUnit.params) {
                 if (generatedUnit.params.length !== targetUnit.params.length) {
                     diagnostics.push(`Candidate parameter count does not match target stub (expected ${targetUnit.params.length}, got ${generatedUnit.params.length}).`);
@@ -1789,6 +1802,12 @@ export class PythonLanguageAdapter extends BaseLanguageAdapter {
                         const gp = generatedUnit.params[i];
                         if (gp.name !== tp.name) {
                             diagnostics.push(`Candidate parameter ${i + 1} named "${gp.name}" does not match target parameter "${tp.name}".`);
+                        }
+                        if ((gp.kind ?? 'keyword') !== (tp.kind ?? 'keyword')) {
+                            diagnostics.push(`Candidate parameter "${tp.name}" kind "${gp.kind ?? 'keyword'}" does not match target "${tp.kind ?? 'keyword'}".`);
+                        }
+                        if ((gp.default ?? '').trim() !== (tp.default ?? '').trim()) {
+                            diagnostics.push(`Candidate parameter "${tp.name}" default value "${gp.default ?? ''}" does not match target "${tp.default ?? ''}".`);
                         }
                         if ((gp.annotation ?? '').trim() !== (tp.annotation ?? '').trim()) {
                             diagnostics.push(`Candidate parameter "${tp.name}" type annotation "${gp.annotation ?? ''}" does not match target "${tp.annotation ?? ''}".`);

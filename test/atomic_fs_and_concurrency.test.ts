@@ -122,12 +122,11 @@ describe('Issue #117: Windows UNKNOWN (-4094) retries, paired rollback, and conc
             expect(fails).toBe(0);
 
             vi.restoreAllMocks();
-            // Persistent codeless errno -4094 when lock file doesn't exist must fast-fail (not hang until timeoutMs)
-            vi.spyOn(fsp, 'open').mockRejectedValue(makeErrnoError(undefined, -4094, 'open'));
+            // Persistent codeless errno -4094 when lock file doesn't exist must fast-fail after 4 retries (not hang until timeoutMs)
+            const openSpy = vi.spyOn(fsp, 'open').mockRejectedValue(makeErrnoError(undefined, -4094, 'open'));
             const lockPath = path.join(dir, 'test.lock');
-            const started = Date.now();
             await expect(withFileLock(lockPath, async () => 'nope', { timeoutMs: 4000, retryDelayMs: 5 })).rejects.toThrow(/-4094/);
-            expect(Date.now() - started).toBeLessThan(2000);
+            expect(openSpy).toHaveBeenCalledTimes(4);
         } finally {
             await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
         }

@@ -19,10 +19,10 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/slate-baseline.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 npm run verify:static
+npm --prefix vscode-extension run compile
 npm test
 npm run test:mutation
 npm run build
-npm --prefix vscode-extension run compile
 npm run verify:contracts
 npm run verify:pii
 

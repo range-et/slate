@@ -1093,7 +1093,12 @@ export class TypeScriptLanguageAdapter extends BaseLanguageAdapter {
     }
 
     override signatureToStubSource(rawSignature: string): string {
-        const cleanHeader = rawSignature.trim().replace(/;\s*$/, '').replace(/\{\s*\}?\s*$/, '').trim();
+        let cleanHeader = rawSignature.trim().replace(/;\s*$/, '').trim();
+        if (cleanHeader.endsWith('{') && !cleanHeader.endsWith('{}')) {
+            cleanHeader = cleanHeader.slice(0, -1).trimEnd();
+        } else if (/\{\s*\}$/.test(cleanHeader) && !/:\s*\{\s*\}$/.test(cleanHeader)) {
+            cleanHeader = cleanHeader.replace(/\{\s*\}$/, '').trimEnd();
+        }
         return `${cleanHeader} {\n    throw new Error("TODO");\n}`;
     }
 
@@ -1181,21 +1186,23 @@ export class TypeScriptLanguageAdapter extends BaseLanguageAdapter {
             errors.push(`${relativePath}: atomic unit "${nodeName}" must be a function, but is "${definition.kind}"`);
         }
 
-        if (definition.params) {
-            definition.params.forEach(param => {
-                if (!param.annotation || param.annotation.trim().length === 0) {
-                    errors.push(`${relativePath}: [STRICT_TYPING] Parameter "${param.name}" in function "${nodeName}" is missing a type annotation`);
-                }
-            });
-        }
+        if (this.language === 'typescript') {
+            if (definition.params) {
+                definition.params.forEach(param => {
+                    if (!param.annotation || param.annotation.trim().length === 0) {
+                        errors.push(`${relativePath}: [STRICT_TYPING] Parameter "${param.name}" in function "${nodeName}" is missing a type annotation`);
+                    }
+                });
+            }
 
-        const tsMethodMods = isOwnedMethod ? extractTsMethodModifiers(text, tsDocPath) : null;
-        const exemptReturnType = Boolean(
-            isOwnedMethod
-            && (nodeName === 'constructor' || tsMethodMods?.isConstructor || tsMethodMods?.accessor === 'set'),
-        );
-        if (!exemptReturnType && (!definition.returnAnnotation || definition.returnAnnotation.trim().length === 0)) {
-            errors.push(`${relativePath}: [STRICT_TYPING] Function "${nodeName}" is missing a return type annotation (-> ReturnType)`);
+            const tsMethodMods = isOwnedMethod ? extractTsMethodModifiers(text, tsDocPath) : null;
+            const exemptReturnType = Boolean(
+                isOwnedMethod
+                && (nodeName === 'constructor' || tsMethodMods?.isConstructor || tsMethodMods?.accessor === 'set'),
+            );
+            if (!exemptReturnType && (!definition.returnAnnotation || definition.returnAnnotation.trim().length === 0)) {
+                errors.push(`${relativePath}: [STRICT_TYPING] Function "${nodeName}" is missing a return type annotation (-> ReturnType)`);
+            }
         }
 
         if (lines.length > JPL60_MAX_LINES) {

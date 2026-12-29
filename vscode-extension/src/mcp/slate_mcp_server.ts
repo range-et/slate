@@ -5,10 +5,10 @@ import * as readline from 'readline';
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
 
-import { withFileLock, writeFileAtomic } from '../atomic_fs';
+import { readFileWithRetry, withFileLock, writeFileAtomic } from '../atomic_fs';
 import { batchForgeWorkspace, compactBatchForgeResult } from '../batch_forge';
 import { formatCompiledFiles } from '../compile_formatter';
-import { runForgeLinter } from '../forge_linter';
+import { runForgeLinter, type ForgeLinterExec } from '../forge_linter';
 import { exportContractTests, forgeBlindTests } from '../contract_tests';
 import {
     computeCodeHash,
@@ -113,6 +113,7 @@ export interface SlateMcpServerOptions {
     versionManifestUrl?: string;
     bridgeDir?: string;
     activityHeartbeatMs?: number;
+    linterExec?: ForgeLinterExec;
 }
 
 export interface SlateMcpBridge {
@@ -793,11 +794,46 @@ export class SlateMcpServer {
     /** Read a file's text; returns null only when the file is missing, throws on any other failure. */
     private async readTextIfExists(rel: string): Promise<string | null> {
         try {
-            return await fs.readFile(this.absPath(rel), 'utf8');
+            return await readFileWithRetry(this.absPath(rel));
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
             throw new Error(`Cannot read "${rel}": ${(error as Error).message}`);
         }
+    }
+
+    /** Capture current disk contents of a node's JSON + paired code file for TOCTOU write-conflict detection. */
+    private async snapshotNodeDiskState(nodeId: string): Promise<{
+        jsonText: string | null;
+        codeRel: string | null;
+        codeText: string | null;
+    }> {
+        const nodeRelPath = pathForNodeId(nodeId);
+        const jsonText = await this.readTextIfExists(nodeRelPath);
+        let codeRel: string | null = null;
+        let codeText: string | null = null;
+        if (jsonText !== null) {
+            try {
+                const raw = JSON.parse(jsonText) as { codeFile?: unknown };
+                if (typeof raw.codeFile === 'string' && raw.codeFile) {
+                    codeRel = pairedCodeRelPath(nodeId, raw.codeFile);
+                    codeText = await this.readTextIfExists(codeRel);
+                }
+            } catch {
+                // Invalid JSON will surface when parsing or via raw jsonText comparison
+            }
+        }
+        return { jsonText, codeRel, codeText };
+    }
+
+    /** Return true if a node's JSON or paired code file changed on disk since `before` (including lock toggles or deletion). */
+    private async hasNodeDiskStateChanged(
+        nodeId: string,
+        before: { jsonText: string | null; codeRel: string | null; codeText: string | null },
+    ): Promise<boolean> {
+        const current = await this.snapshotNodeDiskState(nodeId);
+        return current.jsonText !== before.jsonText
+            || current.codeRel !== before.codeRel
+            || current.codeText !== before.codeText;
     }
 
     /** Read + parse + hydrate an existing node (paired or legacy inline); null if missing. */
@@ -2128,7 +2164,8 @@ export class SlateMcpServer {
                     if (!existingValidation.valid) {
                         throw new Error(
                             `Node "${nodeId}" already has an active implementation and cannot be overwritten with a stub. ` +
-                            `Frontier Architect only authors stubs for unimplemented nodes. Existing implementation: ${existingValidation.reason}`
+                            `To fix or update an existing implementation, edit its paired source file directly and run slate_verify_node, ` +
+                            `call slate_scratchpad, or run slate_forge_batch with mode="patch". Existing implementation: ${existingValidation.reason}`
                         );
                     }
                 }
@@ -3224,7 +3261,7 @@ export class SlateMcpServer {
             const id = nodeIdForPath(file);
             if (!id) continue;
             try {
-                const text = await fs.readFile(this.absPath(file), 'utf8');
+                const text = await readFileWithRetry(this.absPath(file));
                 let pairedCodeText: string | undefined;
                 try {
                     const rawObj = JSON.parse(text) as { codeFile?: unknown };
@@ -3251,7 +3288,7 @@ export class SlateMcpServer {
             const id = flowIdForPath(file);
             if (!id) continue;
             try {
-                const text = await fs.readFile(this.absPath(file), 'utf8');
+                const text = await readFileWithRetry(this.absPath(file));
                 flows.push({ id, flow: parseFlow(text) });
             } catch {
                 // Skip unreadable flow files
@@ -4291,6 +4328,7 @@ export class SlateMcpServer {
         for (const nodeId of uniqueIds) {
             const nodeRelPath = pathForNodeId(nodeId);
             this.assertSafePath(nodeRelPath, NODES_DIR);
+            const diskSnapshot = shouldWrite ? await this.snapshotNodeDiskState(nodeId) : null;
             let hydrated;
             try {
                 hydrated = await readNodeFromDisk(this.workspaceRoot, nodeId, defaultLanguage);
@@ -4367,6 +4405,16 @@ export class SlateMcpServer {
                 };
                 let codeHash = computeCodeHash(codeText(sealedNode));
                 if (shouldWrite) {
+                    if (diskSnapshot && await this.hasNodeDiskStateChanged(nodeId, diskSnapshot)) {
+                        results.push({
+                            nodeId,
+                            ok: false,
+                            state: 'conflict',
+                            diagnostics: [`Node "${nodeId}" changed on disk while verification was running; aborted write to avoid overwriting newer edits. Re-run slate_verify_node.`],
+                            written: false,
+                        });
+                        continue;
+                    }
                     const pair = await this.writeNodePaired(nodeId, sealedNode);
                     codeHash = pair.codeHash;
                     allNodes.set(nodeId, sealedNode);
@@ -4397,9 +4445,12 @@ export class SlateMcpServer {
                         language: lang,
                         dependencies,
                         compileOutDir: config?.compile?.outDir,
+                        projectName: config?.name,
+                        allNodeIds: [...allNodes.entries()].filter(([, n]) => !n.classOwner).map(([id]) => id),
                         pythonPath: config?.pythonPath,
                         isTrusted: this.isWorkspaceTrusted(),
                         timeoutMs,
+                        exec: this.options?.linterExec,
                     });
                     if (!lintRes.ok) {
                         results.push({
@@ -4408,7 +4459,7 @@ export class SlateMcpServer {
                             state: 'failed',
                             diagnostics: [
                                 ...lintRes.errors,
-                                ...lintRes.diagnostics.map(d => `[${d.code ? `${d.tool} ${d.code}` : d.tool}] line ${d.line}: ${d.message}`),
+                                ...lintRes.diagnostics.map(d => `[${d.code ? `${d.tool} ${d.code}` : d.tool}] ${d.line === 0 ? 'import' : `line ${d.line}`}: ${d.message}`),
                             ],
                             ...(lintRes.diagnostics.length > 0 ? { lintDiagnostics: lintRes.diagnostics } : {}),
                             written: false,
@@ -4422,6 +4473,16 @@ export class SlateMcpServer {
                 };
                 let codeHash = computeCodeHash(codeText(sealedNode));
                 if (shouldWrite) {
+                    if (diskSnapshot && await this.hasNodeDiskStateChanged(nodeId, diskSnapshot)) {
+                        results.push({
+                            nodeId,
+                            ok: false,
+                            state: 'conflict',
+                            diagnostics: [`Node "${nodeId}" changed on disk while verification was running; aborted write to avoid overwriting newer edits. Re-run slate_verify_node.`],
+                            written: false,
+                        });
+                        continue;
+                    }
                     const pair = await this.writeNodePaired(nodeId, sealedNode);
                     codeHash = pair.codeHash;
                     allNodes.set(nodeId, sealedNode);
@@ -4460,9 +4521,12 @@ export class SlateMcpServer {
                     language: lang,
                     dependencies,
                     compileOutDir: config?.compile?.outDir,
+                    projectName: config?.name,
+                    allNodeIds: [...allNodes.entries()].filter(([, n]) => !n.classOwner).map(([id]) => id),
                     pythonPath: config?.pythonPath,
                     isTrusted: true,
                     timeoutMs,
+                    exec: this.options?.linterExec,
                 });
                 if (!lintRes.ok) {
                     results.push({
@@ -4471,7 +4535,7 @@ export class SlateMcpServer {
                         state: 'failed',
                         diagnostics: [
                             ...lintRes.errors,
-                            ...lintRes.diagnostics.map(d => `[${d.code ? `${d.tool} ${d.code}` : d.tool}] line ${d.line}: ${d.message}`),
+                            ...lintRes.diagnostics.map(d => `[${d.code ? `${d.tool} ${d.code}` : d.tool}] ${d.line === 0 ? 'import' : `line ${d.line}`}: ${d.message}`),
                         ],
                         ...(lintRes.diagnostics.length > 0 ? { lintDiagnostics: lintRes.diagnostics } : {}),
                         written: false,
@@ -4528,6 +4592,16 @@ export class SlateMcpServer {
             };
             let codeHash = computeCodeHash(codeText(sealedNode));
             if (shouldWrite) {
+                if (diskSnapshot && await this.hasNodeDiskStateChanged(nodeId, diskSnapshot)) {
+                    results.push({
+                        nodeId,
+                        ok: false,
+                        state: 'conflict',
+                        diagnostics: [`Node "${nodeId}" changed on disk while verification was running; aborted write to avoid overwriting newer edits. Re-run slate_verify_node.`],
+                        written: false,
+                    });
+                    continue;
+                }
                 const pair = await this.writeNodePaired(nodeId, sealedNode);
                 codeHash = pair.codeHash;
                 allNodes.set(nodeId, sealedNode);
@@ -4623,6 +4697,7 @@ export class SlateMcpServer {
         const nodeId = assertSafeNodeId(args.nodeId);
         const nodeRelPath = pathForNodeId(nodeId);
         this.assertSafePath(nodeRelPath, NODES_DIR);
+        const diskSnapshot = await this.snapshotNodeDiskState(nodeId);
         const existing = await this.readExistingNode(nodeRelPath);
         if (!existing) {
             throw new Error(`Node "${nodeId}" does not exist under "${NODES_DIR}".`);
@@ -4707,8 +4782,11 @@ export class SlateMcpServer {
                     language: canonicalLang,
                     dependencies,
                     compileOutDir: config.compile?.outDir,
+                    projectName: config.name,
+                    allNodeIds: [...allNodes.entries()].filter(([, n]) => !n.classOwner).map(([id]) => id),
                     pythonPath: config.pythonPath,
                     isTrusted: this.isWorkspaceTrusted(),
+                    exec: this.options?.linterExec,
                 });
                 if (!lintRes.ok) {
                     throw new Error(`Scratchpad override failed linter (${config.verification.linter}): ${lintRes.summary ?? lintRes.errors.join(' | ')}`);
@@ -4729,8 +4807,11 @@ export class SlateMcpServer {
                         language: canonicalLang,
                         dependencies,
                         compileOutDir: config.compile?.outDir,
+                        projectName: config.name,
+                        allNodeIds: [...allNodes.entries()].filter(([, n]) => !n.classOwner).map(([id]) => id),
                         pythonPath: config.pythonPath,
                         isTrusted: true,
+                        exec: this.options?.linterExec,
                     });
                     if (!lintRes.ok) {
                         throw new Error(`Scratchpad override failed linter (${config.verification.linter}): ${lintRes.summary ?? lintRes.errors.join(' | ')}`);
@@ -4759,6 +4840,11 @@ export class SlateMcpServer {
             }
         }
 
+        if (await this.hasNodeDiskStateChanged(nodeId, diskSnapshot)) {
+            throw new Error(
+                `Conflict: node "${nodeId}" changed on disk while scratchpad verification was running; aborted write to avoid overwriting newer edits. Re-run slate_scratchpad.`,
+            );
+        }
         await this.writeNodePaired(nodeId, nextNode);
         await this.bridge?.onStubDefined?.(nodeId);
 

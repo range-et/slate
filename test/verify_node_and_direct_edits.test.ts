@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 
 import { verifyProjectCi } from '../vscode-extension/src/ci_verifier';
+import type { ForgeLinterExec } from '../vscode-extension/src/forge_linter';
 import { SLATE_MCP_INSTRUCTIONS } from '../vscode-extension/src/mcp/slate_instructions';
 import { runSlateMcpCli, SlateMcpServer } from '../vscode-extension/src/mcp/slate_mcp_server';
 import { readNodeFromDisk, writePairedNodeToDisk } from '../vscode-extension/src/node_storage';
@@ -486,6 +487,229 @@ describe('Phase 1: Direct-edit workflow, slate_verify_node, and upgraded slate_s
                 lint: false,
                 timeoutMs: 5000,
             });
+        } finally {
+            await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
+        }
+    }, 30_000);
+
+    it('accepts untyped JavaScript functions in slate_verify_node and slate_scratchpad (strict typing enforced only on TypeScript)', async () => {
+        const ws = await makeTempWorkspace('javascript');
+        try {
+            await writePairedNodeToDisk(ws, 'core/mul', makeNode({
+                name: 'mul',
+                language: 'javascript',
+                cases: [{ inputs: { a: 3, b: 4 }, expected: 12 }],
+                code: ['export function mul(a, b) {', '    return a + b;', '}'],
+            }), 'javascript');
+
+            // Direct native edit fixing the JS function with untyped params/return
+            await fs.writeFile(
+                path.join(ws, 'slate', 'nodes', 'core', 'mul.js'),
+                'export function mul(a, b) {\n    return a * b;\n}\n',
+                'utf8',
+            );
+
+            const server = new SlateMcpServer(ws, undefined, { isTrusted: true });
+            const verifyRes = JSON.parse((await server.callTool('slate_verify_node', { nodeId: 'core/mul' })).content[0].text);
+            expect(verifyRes.ok, JSON.stringify(verifyRes)).toBe(true);
+            expect(verifyRes.results[0].state).toBe('passed');
+
+            const scratchRes = await server.callTool('slate_scratchpad', {
+                mode: 'override',
+                nodeId: 'core/mul',
+                code: 'export function mul(a, b) {\n    return Number(a) * Number(b);\n}',
+                reason: 'coerce inputs cleanly',
+            });
+            expect(scratchRes.isError, scratchRes.content[0].text).toBe(false);
+            expect(JSON.parse(scratchRes.content[0].text).verified).toBe(true);
+
+            // Meanwhile, slate_define_stub overwrite refusal points to direct edit + verify-node, scratchpad, and patch mode
+            const stubRefusal = await server.callTool('slate_define_stub', {
+                name: 'core/mul',
+                signature: 'export function mul(a, b)',
+                intent: 'Multiply numbers',
+            });
+            expect(stubRefusal.isError).toBe(true);
+            expect(stubRefusal.content[0].text).toContain('slate_verify_node');
+            expect(stubRefusal.content[0].text).toContain('slate_scratchpad');
+            expect(stubRefusal.content[0].text).toContain('mode="patch"');
+        } finally {
+            await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
+        }
+    }, 30_000);
+
+    it('detects TOCTOU concurrent edits and concurrent lock toggles during slate_verify_node and slate_scratchpad without overwriting newer disk state', async () => {
+        const ws = await makeTempWorkspace('python');
+        try {
+            await fs.writeFile(
+                path.join(ws, 'slate', 'slate.json'),
+                serializeConfig({
+                    slate: 3,
+                    name: 'toctou_demo',
+                    language: 'python',
+                    compile: { outDir: 'src/toctou_demo' },
+                    verification: { linter: 'ruff' },
+                }),
+                'utf8',
+            );
+            await writePairedNodeToDisk(ws, 'ops/inc', makeNode({
+                name: 'inc',
+                cases: [{ inputs: { x: 2 }, expected: 3 }],
+                code: ['def inc(x: int) -> int:', '    return x + 1'],
+            }), 'python');
+
+            const pyPath = path.join(ws, 'slate', 'nodes', 'ops', 'inc.py');
+            const jsonPath = path.join(ws, 'slate', 'nodes', 'ops', 'inc.json');
+
+            // 1. Concurrent code edit during slate_verify_node aborts write with state='conflict' and preserves newer edit
+            const concurrentEditLinter: ForgeLinterExec = async () => {
+                await fs.writeFile(pyPath, 'def inc(x: int) -> int:\n    return x + 100  # newer concurrent edit\n', 'utf8');
+                return { exitCode: 0, stdout: '[]', stderr: '' };
+            };
+            const srvEdit = new SlateMcpServer(ws, undefined, { isTrusted: true, linterExec: concurrentEditLinter });
+            const conflictEditRes = JSON.parse((await srvEdit.callTool('slate_verify_node', { nodeId: 'ops/inc' })).content[0].text);
+            expect(conflictEditRes.ok).toBe(false);
+            expect(conflictEditRes.results[0].state).toBe('conflict');
+            expect(conflictEditRes.results[0].written).toBe(false);
+            expect(await fs.readFile(pyPath, 'utf8')).toContain('return x + 100');
+
+            // Reset valid file and test 2. Concurrent lock toggle during slate_verify_node aborts and preserves locked:true
+            await writePairedNodeToDisk(ws, 'ops/inc', makeNode({
+                name: 'inc',
+                cases: [{ inputs: { x: 2 }, expected: 3 }],
+                code: ['def inc(x: int) -> int:', '    return x + 1'],
+            }), 'python');
+            const concurrentLockLinter: ForgeLinterExec = async () => {
+                const raw = JSON.parse(await fs.readFile(jsonPath, 'utf8'));
+                raw.locked = true;
+                await fs.writeFile(jsonPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+                return { exitCode: 0, stdout: '[]', stderr: '' };
+            };
+            const srvLock = new SlateMcpServer(ws, undefined, { isTrusted: true, linterExec: concurrentLockLinter });
+            const conflictLockRes = JSON.parse((await srvLock.callTool('slate_verify_node', { nodeId: 'ops/inc' })).content[0].text);
+            expect(conflictLockRes.ok).toBe(false);
+            expect(conflictLockRes.results[0].state).toBe('conflict');
+            expect(conflictLockRes.results[0].written).toBe(false);
+            expect(JSON.parse(await fs.readFile(jsonPath, 'utf8')).locked).toBe(true);
+
+            // Reset unlocked node and test 3. Concurrent edit during slate_scratchpad aborts with Conflict error and preserves newer disk edit
+            await writePairedNodeToDisk(ws, 'ops/inc', makeNode({
+                name: 'inc',
+                cases: [{ inputs: { x: 2 }, expected: 3 }],
+                code: ['def inc(x: int) -> int:', '    return x + 1'],
+            }), 'python');
+            const scratchConflict = await srvEdit.callTool('slate_scratchpad', {
+                mode: 'override',
+                nodeId: 'ops/inc',
+                code: 'def inc(x: int) -> int:\n    return x + 1',
+                reason: 'noop check',
+            });
+            expect(scratchConflict.isError).toBe(true);
+            expect(scratchConflict.content[0].text).toMatch(/Conflict:.*changed on disk/i);
+            expect(await fs.readFile(pyPath, 'utf8')).toContain('return x + 100');
+        } finally {
+            await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
+        }
+    }, 30_000);
+
+    it('enforces real failing linter diagnostics and untrusted linter refusal in both slate_verify_node and slate_scratchpad with zero disk writes', async () => {
+        const ws = await makeTempWorkspace('python');
+        try {
+            await fs.writeFile(
+                path.join(ws, 'slate', 'slate.json'),
+                serializeConfig({
+                    slate: 3,
+                    name: 'mcp_lint_demo',
+                    language: 'python',
+                    compile: { outDir: 'src/mcp_lint_demo' },
+                    verification: { linter: 'ruff' },
+                }),
+                'utf8',
+            );
+            await writePairedNodeToDisk(ws, 'ops/fn', makeNode({
+                name: 'fn',
+                imports: ['import os'],
+                cases: [{ inputs: { x: 2 }, expected: 4 }],
+                code: ['def fn(x: int) -> int:', '    return x * 2'],
+            }), 'python');
+            await writePairedNodeToDisk(ws, 'ops/_prelude', makeNode({
+                name: '_prelude',
+                kind: 'prelude',
+                code: ['LIMIT = 10'],
+            }), 'python');
+
+            const fnJsonPath = path.join(ws, 'slate', 'nodes', 'ops', 'fn.json');
+            const preludeJsonPath = path.join(ws, 'slate', 'nodes', 'ops', '_prelude.json');
+            const fnJsonBefore = await fs.readFile(fnJsonPath, 'utf8');
+            const preludeJsonBefore = await fs.readFile(preludeJsonPath, 'utf8');
+
+            const failingRuffExec: ForgeLinterExec = async (_cmd, _args, opts) => {
+                const lines = (opts.stdin ?? '').split('\n');
+                const importRow = lines.findIndex(l => l.trim() === 'import os') + 1;
+                const fnBodyRow = lines.findIndex(l => l.includes('return x * 2')) + 1;
+                const bodyRow = fnBodyRow > 0 ? fnBodyRow : (lines.findIndex(l => l.includes('LIMIT = 10')) + 1);
+                const items: Array<Record<string, unknown>> = [];
+                if (importRow > 0) {
+                    items.push({ code: 'F401', message: '`os` imported but unused', location: { row: importRow, column: 8 } });
+                }
+                if (bodyRow > 0) {
+                    items.push({ code: 'S110', message: 'synthetic lint failure', location: { row: bodyRow, column: 1 } });
+                }
+                return { exitCode: 1, stdout: JSON.stringify(items), stderr: '' };
+            };
+
+            const trusted = new SlateMcpServer(ws, undefined, { isTrusted: true, linterExec: failingRuffExec });
+
+            // 1. Executable node failing lint in slate_verify_node: reports import (line 0) + line error, zero writes
+            const vExec = JSON.parse((await trusted.callTool('slate_verify_node', { nodeId: 'ops/fn' })).content[0].text);
+            expect(vExec.ok).toBe(false);
+            expect(vExec.results[0].written).toBe(false);
+            expect(vExec.results[0].diagnostics.join('\n')).toContain('[ruff F401] import: `os` imported but unused');
+            expect(vExec.results[0].diagnostics.join('\n')).toContain('[ruff S110] line 2: synthetic lint failure');
+            expect(await fs.readFile(fnJsonPath, 'utf8')).toBe(fnJsonBefore);
+
+            // 2. Structural prelude failing lint in slate_verify_node: zero writes
+            const vPrel = JSON.parse((await trusted.callTool('slate_verify_node', { nodeId: 'ops/_prelude' })).content[0].text);
+            expect(vPrel.ok).toBe(false);
+            expect(vPrel.results[0].written).toBe(false);
+            expect(vPrel.results[0].diagnostics.join('\n')).toContain('[ruff S110] line 1: synthetic lint failure');
+            expect(await fs.readFile(preludeJsonPath, 'utf8')).toBe(preludeJsonBefore);
+
+            // 3. Failing lint in slate_scratchpad (executable AND structural): rejects with zero writes
+            const sExec = await trusted.callTool('slate_scratchpad', {
+                mode: 'override',
+                nodeId: 'ops/fn',
+                code: 'def fn(x: int) -> int:\n    return x * 2',
+            });
+            expect(sExec.isError).toBe(true);
+            expect(sExec.content[0].text).toContain('failed linter (ruff)');
+            expect(sExec.content[0].text).toContain('F401');
+            expect(await fs.readFile(fnJsonPath, 'utf8')).toBe(fnJsonBefore);
+
+            const sPrel = await trusted.callTool('slate_scratchpad', {
+                mode: 'override',
+                nodeId: 'ops/_prelude',
+                code: 'LIMIT = 10',
+            });
+            expect(sPrel.isError).toBe(true);
+            expect(sPrel.content[0].text).toContain('failed linter (ruff)');
+            expect(await fs.readFile(preludeJsonPath, 'utf8')).toBe(preludeJsonBefore);
+
+            // 4. Untrusted workspace refuses linter on structural prelude in BOTH slate_verify_node and slate_scratchpad
+            const untrusted = new SlateMcpServer(ws, undefined, { isTrusted: false, linterExec: failingRuffExec });
+            const uVerify = JSON.parse((await untrusted.callTool('slate_verify_node', { nodeId: 'ops/_prelude' })).content[0].text);
+            expect(uVerify.ok).toBe(false);
+            expect(uVerify.results[0].written).toBe(false);
+            expect(uVerify.results[0].diagnostics.join(' ')).toMatch(/trusted workspace/i);
+
+            const uScratch = await untrusted.callTool('slate_scratchpad', {
+                mode: 'override',
+                nodeId: 'ops/_prelude',
+                code: 'LIMIT = 20',
+            });
+            expect(uScratch.isError).toBe(true);
+            expect(uScratch.content[0].text).toMatch(/trusted workspace/i);
+            expect(await fs.readFile(preludeJsonPath, 'utf8')).toBe(preludeJsonBefore);
         } finally {
             await fs.rm(ws, { recursive: true, force: true }).catch(() => {});
         }
