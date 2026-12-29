@@ -11,6 +11,8 @@
  * - Target imports (`node.imports`) and candidate body lines `[candidateStartLine, candidateEndLine]` are both
  *   checked and remapped, while synthetic dependency imports and stubs are excluded from diagnostics.
  */
+import { parser as pythonParser } from '@lezer/python';
+import type { SyntaxNode } from '@lezer/common';
 import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -267,18 +269,97 @@ function buildStubForDependency(depNode: SlateNode, fallbackName: string): strin
     return null;
 }
 
-/** Split leading/top-level `from __future__ import ...` lines out of Python prelude code. */
-function splitFutureImportsFromCode(raw: string): { futureLines: string[]; remaining: string } {
-    const futureLines: string[] = [];
-    const kept: string[] = [];
-    for (const line of codeLines(raw)) {
-        if (line === line.trimStart() && FUTURE_IMPORT_RE.test(line.trim())) {
-            futureLines.push(line.trim());
-        } else {
-            kept.push(line);
+interface HoistedFutureStmt {
+    key: string;
+    lines: string[];
+    origLines: number[];
+}
+
+function lineNumberAtOffset(text: string, offset: number): number {
+    let line = 1;
+    const limit = Math.min(offset, text.length);
+    for (let i = 0; i < limit; i++) {
+        if (text.charCodeAt(i) === 10) line += 1;
+    }
+    return line;
+}
+
+/**
+ * Use `@lezer/python` AST to split ONLY genuine leading top-level `from __future__ import ...`
+ * statements (including multiline parenthesized imports, ignoring string literal interiors and
+ * stopping immediately at the first non-future code statement so misplaced `from __future__`
+ * statements stay in place and are still caught by Ruff/Python).
+ */
+function splitLeadingFutureImportsAst(raw: string): {
+    futures: HoistedFutureStmt[];
+    bodyEntries: Array<{ text: string; origLine: number }>;
+    remaining: string;
+} {
+    const normalized = raw.replace(/\r\n?/g, '\n');
+    const allLines = normalized.split('\n');
+    if (allLines.length > 1 && allLines[allLines.length - 1] === '') {
+        allLines.pop();
+    }
+    const tree = pythonParser.parse(`${normalized}\n`);
+    const futures: HoistedFutureStmt[] = [];
+    const hoistedLineNums = new Set<number>();
+    let seenDocstring = false;
+
+    for (let child: SyntaxNode | null = tree.topNode.firstChild; child; child = child.nextSibling) {
+        if (child.name === 'Comment') continue;
+        // Python PEP 236 allows an optional module docstring before `from __future__`
+        if (!seenDocstring && child.name === 'ExpressionStatement') {
+            const exprChild = child.firstChild;
+            if (exprChild && exprChild.name === 'String' && !exprChild.nextSibling) {
+                seenDocstring = true;
+                continue;
+            }
+        }
+        if (child.name === 'ImportStatement') {
+            const stmtText = normalized.slice(child.from, child.to).trim();
+            if (FUTURE_IMPORT_RE.test(stmtText)) {
+                const startLine = lineNumberAtOffset(normalized, child.from);
+                const endLine = lineNumberAtOffset(normalized, Math.max(child.from, child.to - 1));
+                const stmtLines: string[] = [];
+                const origLines: number[] = [];
+                for (let ln = startLine; ln <= endLine && ln <= allLines.length; ln++) {
+                    stmtLines.push(allLines[ln - 1]);
+                    origLines.push(ln);
+                    hoistedLineNums.add(ln);
+                }
+                futures.push({
+                    key: stmtText.replace(/\s+/g, ' '),
+                    lines: stmtLines,
+                    origLines,
+                });
+                continue;
+            }
+        }
+        // First non-future code statement: stop immediately so misplaced `from __future__` stays untouched!
+        break;
+    }
+
+    const bodyEntries: Array<{ text: string; origLine: number }> = [];
+    for (let i = 0; i < allLines.length; i++) {
+        if (!hoistedLineNums.has(i + 1)) {
+            bodyEntries.push({ text: allLines[i], origLine: i + 1 });
         }
     }
-    return { futureLines, remaining: kept.join('\n').trim() };
+    if (futures.length > 0) {
+        while (bodyEntries.length > 0 && bodyEntries[0].text.trim() === '') {
+            bodyEntries.shift();
+        }
+    }
+    return {
+        futures,
+        bodyEntries,
+        remaining: bodyEntries.map(e => e.text).join('\n').trim(),
+    };
+}
+
+function comparePreludeOrder(leftId: string, left: SlateNode, rightId: string, right: SlateNode): number {
+    return (left.order ?? Number.MAX_SAFE_INTEGER) - (right.order ?? Number.MAX_SAFE_INTEGER)
+        || leftId.localeCompare(rightId);
 }
 
 /**
@@ -310,35 +391,36 @@ export function buildPythonLintHarness(
         ownedNodeIds,
     });
 
-    const rawCandidateLines = codeLines(codeText(node));
-    const futureImports = new Set<string>();
+    const rawCandidateText = codeText(node);
+    const rawCandidateLines = codeLines(rawCandidateText);
+    const futureStmtsByKey = new Map<string, { lines: string[]; origLines?: number[] }>();
+    const addFutureStmt = (stmt: HoistedFutureStmt, isCandidate: boolean): void => {
+        const existing = futureStmtsByKey.get(stmt.key);
+        if (!existing) {
+            futureStmtsByKey.set(stmt.key, {
+                lines: stmt.lines,
+                ...(isCandidate ? { origLines: stmt.origLines } : {}),
+            });
+        } else if (isCandidate && !existing.origLines) {
+            existing.origLines = stmt.origLines;
+        }
+    };
     const targetNormalImports: string[] = [];
     const targetNormalSet = new Set<string>();
     const depOnlyNormalImports = new Set<string>();
 
-    // For prelude candidates containing top-level `from __future__` lines, hoist those lines into
-    // `futureImports` while recording their exact original 1-based candidate line numbers so all
-    // sibling preludes, dependency stubs, and `from typing import Any` stay in scope without SyntaxError.
-    const hoistedCandidateFutures = new Map<string, number>();
+    // For prelude candidates, use AST-exact splitting so ONLY genuine leading `from __future__`
+    // statements (including multiline `from __future__ import (...)`) are hoisted while string
+    // interiors and misplaced `from __future__` statements remain intact for Ruff/Python to check.
     let candidateBodyEntries: Array<{ text: string; origLine: number }>;
-    if (node.kind === 'prelude' && rawCandidateLines.some(l => l === l.trimStart() && FUTURE_IMPORT_RE.test(l.trim()))) {
-        candidateBodyEntries = [];
-        for (let i = 0; i < rawCandidateLines.length; i++) {
-            const line = rawCandidateLines[i];
-            if (line === line.trimStart() && FUTURE_IMPORT_RE.test(line.trim())) {
-                const trimmed = line.trim();
-                futureImports.add(trimmed);
-                if (!hoistedCandidateFutures.has(trimmed)) {
-                    hoistedCandidateFutures.set(trimmed, i + 1);
-                }
-            } else {
-                candidateBodyEntries.push({ text: line, origLine: i + 1 });
-            }
+    let hasHoistedCandidateFuture = false;
+    if (node.kind === 'prelude') {
+        const split = splitLeadingFutureImportsAst(rawCandidateText);
+        if (split.futures.length > 0) {
+            hasHoistedCandidateFuture = true;
+            for (const f of split.futures) addFutureStmt(f, true);
         }
-        // Drop leading blank separator lines right after hoisted `from __future__` while preserving origLine numbers
-        while (candidateBodyEntries.length > 0 && candidateBodyEntries[0].text.trim() === '') {
-            candidateBodyEntries.shift();
-        }
+        candidateBodyEntries = split.bodyEntries;
     } else {
         candidateBodyEntries = rawCandidateLines.map((text, idx) => ({ text, origLine: idx + 1 }));
     }
@@ -349,7 +431,7 @@ export function buildPythonLintHarness(
         const trimmed = imp.trim();
         if (!trimmed) continue;
         if (FUTURE_IMPORT_RE.test(trimmed)) {
-            futureImports.add(trimmed);
+            addFutureStmt({ key: trimmed.replace(/\s+/g, ' '), lines: [trimmed], origLines: [] }, false);
         } else if (!targetNormalSet.has(trimmed)) {
             targetNormalSet.add(trimmed);
             targetNormalImports.push(trimmed);
@@ -357,21 +439,40 @@ export function buildPythonLintHarness(
     }
 
     const sortedDepEntries = [...deps.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-    const preludeBodies: string[] = [];
-    for (const [, depNode] of sortedDepEntries) {
+    const depPreludeEntries: Array<[string, SlateNode]> = [];
+    for (const [depId, depNode] of sortedDepEntries) {
         for (const imp of depNode.imports) {
             const trimmed = imp.trim();
             if (!trimmed) continue;
             if (FUTURE_IMPORT_RE.test(trimmed)) {
-                futureImports.add(trimmed);
+                addFutureStmt({ key: trimmed.replace(/\s+/g, ' '), lines: [trimmed], origLines: [] }, false);
             } else if (!targetNormalSet.has(trimmed)) {
                 depOnlyNormalImports.add(trimmed);
             }
         }
         if (depNode.kind === 'prelude') {
-            const split = splitFutureImportsFromCode(codeText(depNode));
-            for (const f of split.futureLines) futureImports.add(f);
-            if (split.remaining) preludeBodies.push(split.remaining);
+            depPreludeEntries.push([depId, depNode]);
+        }
+    }
+    // Sort dependency preludes matching `compile/python.ts` `(order, nodeId)` order.
+    // When linting a prelude candidate, same-folder sibling preludes that compile AFTER it are
+    // emitted AFTER the candidate so import-time NameErrors are caught while deferred function
+    // references remain valid.
+    depPreludeEntries.sort(([leftId, left], [rightId, right]) => comparePreludeOrder(leftId, left, rightId, right));
+    const preCandidatePreludeBodies: string[] = [];
+    const postCandidatePreludeBodies: string[] = [];
+    const targetFolder = folderOfNodeId(nodeId);
+    for (const [depId, depNode] of depPreludeEntries) {
+        const split = splitLeadingFutureImportsAst(codeText(depNode));
+        for (const f of split.futures) addFutureStmt(f, false);
+        if (!split.remaining) continue;
+        const emitsAfterCandidate = node.kind === 'prelude'
+            && folderOfNodeId(depId) === targetFolder
+            && comparePreludeOrder(depId, depNode, nodeId, node) > 0;
+        if (emitsAfterCandidate) {
+            postCandidatePreludeBodies.push(split.remaining);
+        } else {
+            preCandidatePreludeBodies.push(split.remaining);
         }
     }
 
@@ -462,13 +563,15 @@ export function buildPythonLintHarness(
         }
     };
 
-    if (futureImports.size > 0) {
-        const sortedFutures = [...futureImports].sort();
-        appendSection(sortedFutures, false);
-        for (let i = 0; i < sortedFutures.length; i++) {
-            const origLine = hoistedCandidateFutures.get(sortedFutures[i]);
-            if (origLine !== undefined) {
-                candidateLineMap.set(i + 1, origLine);
+    if (futureStmtsByKey.size > 0) {
+        const sortedKeys = [...futureStmtsByKey.keys()].sort();
+        for (const key of sortedKeys) {
+            const entry = futureStmtsByKey.get(key)!;
+            for (let i = 0; i < entry.lines.length; i++) {
+                preambleLines.push(entry.lines[i]);
+                if (entry.origLines && entry.origLines[i] !== undefined) {
+                    candidateLineMap.set(preambleLines.length, entry.origLines[i]);
+                }
             }
         }
     }
@@ -485,7 +588,7 @@ export function buildPythonLintHarness(
             preambleLines.push(l);
         }
     }
-    for (const prelude of preludeBodies) {
+    for (const prelude of preCandidatePreludeBodies) {
         appendSection(prelude.split('\n'), false);
     }
     for (const stubSec of depStubSections) {
@@ -561,11 +664,15 @@ export function buildPythonLintHarness(
         }
     }
 
+    if (postCandidatePreludeBodies.length > 0) {
+        fullSource = `${fullSource.replace(/\n+$/, '')}\n\n\n${postCandidatePreludeBodies.join('\n\n')}\n`;
+    }
+
     return {
         source: fullSource,
         candidateStartLine,
         candidateEndLine,
-        ...(hoistedCandidateFutures.size > 0 ? { candidateLineMap } : {}),
+        ...(hasHoistedCandidateFuture ? { candidateLineMap } : {}),
         targetImportLines,
         stdinFilename,
     };

@@ -969,7 +969,7 @@ export class PythonSemanticProvider implements SemanticProvider {
  * reformats (e.g. `(1,2)` vs `(1, 2)`) match while preserving string literal contents verbatim
  * and distinguishing absent defaults from explicit defaults.
  */
-function normalizePythonDefaultExpr(raw: string | null | undefined): string {
+export function normalizePythonDefaultExpr(raw: string | null | undefined): string {
     const trimmed = (raw ?? '').trim();
     if (!trimmed) return '';
     const prefix = '_x = ';

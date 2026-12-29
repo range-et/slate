@@ -1905,15 +1905,9 @@ export async function batchForgeWorkspace(options: BatchForgeOptions): Promise<B
         : defaultConcurrency;
     const maxRevisions = clampInt(options.maxRevisions, 1, 5, 3);
 
-    if (options.nodeIds !== undefined && !Array.isArray(options.nodeIds)) {
-        throw new Error('Forge "nodeIds" must be an array of non-empty strings.');
-    }
     const requestedIds: string[] = [];
     if (Array.isArray(options.nodeIds)) {
         for (const raw of options.nodeIds) {
-            if (typeof raw !== 'string') {
-                throw new Error(`Invalid nodeId entry (${String(raw)}): expected a non-empty string.`);
-            }
             const trimmed = raw.trim();
             if (trimmed && !requestedIds.includes(trimmed)) requestedIds.push(trimmed);
         }
