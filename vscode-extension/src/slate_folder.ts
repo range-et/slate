@@ -40,6 +40,7 @@ import {
     type SlateNode,
     type SlateVerificationConfig,
     type ValidateCallMode,
+    type VerificationLinter,
 } from './slate_model';
 
 export {
@@ -78,6 +79,7 @@ export {
     type SlateVerificationConfig,
     type StubValidationResult,
     type ValidateCallMode,
+    type VerificationLinter,
 };
 
 const ZERO_RANGE = { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };

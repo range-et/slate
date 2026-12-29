@@ -4,41 +4,56 @@
  * `slate/layout.json` or `.slate/usage.json` in the same workspace).
  */
 import * as fs from 'fs';
-import * as fsp from 'fs/promises';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 
-const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RETRYABLE_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES', 'UNKNOWN']);
+const WINDOWS_UNKNOWN_ERRNO = -4094;
+const FS_RETRY_DELAYS_MS = [15, 30, 60, 120, 240] as const;
 
 function sleepMs(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-/** Write UTF-8 content via temp file + rename (with Windows EPERM/EBUSY retry). */
+/** True for transient Windows/NTFS sharing, antivirus, or indexer errors (`EPERM`, `EBUSY`, `EACCES`, `UNKNOWN` / errno `-4094`). */
+export function isRetryableFsError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as NodeJS.ErrnoException;
+    return (typeof e.code === 'string' && RETRYABLE_FS_CODES.has(e.code)) || e.errno === WINDOWS_UNKNOWN_ERRNO;
+}
+
+async function withFsRetry<T>(operation: () => Promise<T>): Promise<T> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= FS_RETRY_DELAYS_MS.length; attempt++) {
+        try {
+            return await operation();
+        } catch (err) {
+            lastErr = err;
+            if (isRetryableFsError(err) && attempt < FS_RETRY_DELAYS_MS.length) {
+                await sleepMs(FS_RETRY_DELAYS_MS[attempt]);
+                continue;
+            }
+            throw err;
+        }
+    }
+    throw lastErr;
+}
+
+/** Read a UTF-8 file with bounded backoff retries on transient Windows FS errors. */
+export async function readFileWithRetry(filePath: string): Promise<string> {
+    return withFsRetry(() => fs.promises.readFile(filePath, 'utf8'));
+}
+
+/** Write UTF-8 content via temp file + rename (retrying transient Windows open/write/rename errors including UNKNOWN -4094). */
 export async function writeFileAtomic(targetPath: string, content: string): Promise<void> {
     const dir = path.dirname(targetPath);
-    await fsp.mkdir(dir, { recursive: true });
+    await fs.promises.mkdir(dir, { recursive: true });
     const tmpPath = path.join(dir, `.${path.basename(targetPath)}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`);
     try {
-        await fsp.writeFile(tmpPath, content, 'utf8');
-        let lastErr: unknown;
-        for (let attempt = 0; attempt < 5; attempt++) {
-            try {
-                await fsp.rename(tmpPath, targetPath);
-                return;
-            } catch (err) {
-                lastErr = err;
-                const code = (err as NodeJS.ErrnoException)?.code;
-                if (code && RETRYABLE_RENAME_CODES.has(code) && attempt < 4) {
-                    await sleepMs(15 * (attempt + 1));
-                    continue;
-                }
-                throw err;
-            }
-        }
-        throw lastErr;
+        await withFsRetry(() => fs.promises.writeFile(tmpPath, content, 'utf8'));
+        await withFsRetry(() => fs.promises.rename(tmpPath, targetPath));
     } catch (err) {
-        await fsp.unlink(tmpPath).catch(() => {});
+        await fs.promises.unlink(tmpPath).catch(() => {});
         throw err;
     }
 }
@@ -77,29 +92,29 @@ export async function withFileLock<T>(
     const retryDelayMs = options?.retryDelayMs ?? 25;
     const deadline = Date.now() + timeoutMs;
 
-    await fsp.mkdir(path.dirname(lockFilePath), { recursive: true });
-    let handle: fsp.FileHandle | null = null;
+    await fs.promises.mkdir(path.dirname(lockFilePath), { recursive: true });
+    let handle: fs.promises.FileHandle | null = null;
     let consecutiveMissingPermissionErrors = 0;
     while (!handle) {
         try {
-            handle = await fsp.open(lockFilePath, 'wx');
+            handle = await fs.promises.open(lockFilePath, 'wx');
             try {
                 await handle.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8');
             } catch (writeErr) {
                 await handle.close().catch(() => {});
                 handle = null;
-                await fsp.unlink(lockFilePath).catch(() => {});
+                await fs.promises.unlink(lockFilePath).catch(() => {});
                 throw writeErr;
             }
         } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code;
-            if (code !== 'EEXIST' && !RETRYABLE_RENAME_CODES.has(code ?? '')) throw err;
+            if (code !== 'EEXIST' && !isRetryableFsError(err)) throw err;
             let lockMissing = false;
             try {
-                const stat = await fsp.stat(lockFilePath);
+                const stat = await fs.promises.stat(lockFilePath);
                 consecutiveMissingPermissionErrors = 0;
                 if (Date.now() - stat.mtimeMs > staleLockMs) {
-                    await fsp.unlink(lockFilePath).catch(() => {});
+                    await fs.promises.unlink(lockFilePath).catch(() => {});
                 }
             } catch (statErr) {
                 const statCode = (statErr as NodeJS.ErrnoException)?.code;
@@ -107,7 +122,7 @@ export async function withFileLock<T>(
                     lockMissing = true;
                 }
             }
-            if (lockMissing && code && code !== 'EEXIST') {
+            if (lockMissing && code !== 'EEXIST') {
                 consecutiveMissingPermissionErrors += 1;
                 if (consecutiveMissingPermissionErrors >= 4) {
                     throw err;
@@ -124,6 +139,6 @@ export async function withFileLock<T>(
         return await fn();
     } finally {
         await handle.close().catch(() => {});
-        await fsp.unlink(lockFilePath).catch(() => {});
+        await fs.promises.unlink(lockFilePath).catch(() => {});
     }
 }

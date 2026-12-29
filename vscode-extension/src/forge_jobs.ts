@@ -10,11 +10,14 @@ import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { writeFileAtomic } from './atomic_fs';
+
 import {
     batchForgeWorkspace,
     compactBatchForgeResult,
     compactFailureReason,
     isAutoForgeCandidate,
+    validateBatchForgeOptions,
     type BatchForgeNodeResult,
     type BatchForgeOptions,
     type BatchForgeResult,
@@ -319,13 +322,11 @@ export class ForgeJobManager {
 
     private persistManifest(record: ActiveJobRecord): void {
         const manifestPath = path.join(record.stagingDir, JOB_MANIFEST_FILENAME);
-        const tmpPath = `${manifestPath}.tmp`;
         const payload = JSON.stringify(record.manifest, null, 2);
         record.writeQueue = record.writeQueue
             .then(async () => {
                 if (!fs.existsSync(record.stagingDir)) return;
-                await fs.promises.writeFile(tmpPath, payload, 'utf8');
-                await fs.promises.rename(tmpPath, manifestPath);
+                await writeFileAtomic(manifestPath, payload);
                 record.manifest.persistError = undefined;
             })
             .catch(error => {
@@ -387,6 +388,7 @@ export class ForgeJobManager {
         if (options.verify !== false && !trusted) {
             throw new Error('Workspace is not trusted; refusing to run forge job verification in an untrusted workspace.');
         }
+        validateBatchForgeOptions(options);
 
         const targetIds = await discoverCandidateStubIds(
             this.workspaceRoot,

@@ -12,7 +12,7 @@ import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 
-import { writeFileAtomic } from './atomic_fs';
+import { readFileWithRetry, writeFileAtomic } from './atomic_fs';
 import {
     codeLines,
     codeText,
@@ -323,6 +323,25 @@ function assertSafePairedReadTargetSync(realRoot: string, targetPath: string): v
     }
 }
 
+const pairedWriteQueues = new Map<string, Promise<void>>();
+
+async function serializePairedWrite<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = pairedWriteQueues.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>(resolve => { release = resolve; });
+    const tail = prev.then(() => next);
+    pairedWriteQueues.set(key, tail);
+    await prev;
+    try {
+        return await fn();
+    } finally {
+        release();
+        if (pairedWriteQueues.get(key) === tail) {
+            pairedWriteQueues.delete(key);
+        }
+    }
+}
+
 /** Write a node as canonical paired `<id>.<ext>` + `<id>.json` safely inside the real workspace root. */
 export async function writePairedNodeToDisk(
     workspaceRoot: string,
@@ -332,16 +351,38 @@ export async function writePairedNodeToDisk(
 ): Promise<SerializedPairedNode> {
     const serialized = serializePairedNode(node, nodeId, defaultLanguage);
     const realRoot = await fsp.realpath(path.resolve(workspaceRoot));
-    const absCode = path.join(realRoot, ...serialized.codeRelPath.split('/'));
-    const absJson = path.join(realRoot, ...serialized.jsonRelPath.split('/'));
-    await assertSafePairedWriteTarget(realRoot, absCode);
-    await assertSafePairedWriteTarget(realRoot, absJson);
-    await fsp.mkdir(path.dirname(absJson), { recursive: true });
-    await assertSafePairedWriteTarget(realRoot, absCode);
-    await assertSafePairedWriteTarget(realRoot, absJson);
-    await writeFileAtomic(absCode, serialized.codeText);
-    await writeFileAtomic(absJson, serialized.jsonText);
-    return serialized;
+    const rawQueueKey = `${realRoot}\0${assertSafeNodeId(nodeId)}`;
+    const queueKey = process.platform === 'win32' ? rawQueueKey.toLowerCase() : rawQueueKey;
+    return serializePairedWrite(queueKey, async () => {
+        const absCode = path.join(realRoot, ...serialized.codeRelPath.split('/'));
+        const absJson = path.join(realRoot, ...serialized.jsonRelPath.split('/'));
+        await assertSafePairedWriteTarget(realRoot, absCode);
+        await assertSafePairedWriteTarget(realRoot, absJson);
+        await fsp.mkdir(path.dirname(absJson), { recursive: true });
+        await assertSafePairedWriteTarget(realRoot, absCode);
+        await assertSafePairedWriteTarget(realRoot, absJson);
+
+        let previousCode: string | null = null;
+        try {
+            previousCode = await readFileWithRetry(absCode);
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+        }
+
+        await writeFileAtomic(absCode, serialized.codeText);
+        try {
+            await writeFileAtomic(absJson, serialized.jsonText);
+        } catch (jsonErr) {
+            // Best-effort rollback so `<id>.<ext>` never diverges from `<id>.json` codeHash on disk.
+            if (previousCode !== null) {
+                await writeFileAtomic(absCode, previousCode).catch(() => {});
+            } else {
+                await fsp.unlink(absCode).catch(() => {});
+            }
+            throw jsonErr;
+        }
+        return serialized;
+    });
 }
 
 /** Synchronously load & hydrate a node (paired or legacy inline) from disk. */
@@ -380,7 +421,7 @@ export async function readNodeFromDisk(
     const jsonRel = pathForNodeId(nodeId);
     const absJson = path.join(realRoot, ...jsonRel.split('/'));
     await assertSafePairedReadTarget(realRoot, absJson);
-    const parsed = parseNode(await fsp.readFile(absJson, 'utf8'));
+    const parsed = parseNode(await readFileWithRetry(absJson));
     if (!parsed.codeFile) {
         return hydratePairedNode(parsed, undefined, defaultLanguage);
     }
@@ -389,7 +430,7 @@ export async function readNodeFromDisk(
     let rawCode: string | undefined;
     try {
         await assertSafePairedReadTarget(realRoot, absCode);
-        rawCode = await fsp.readFile(absCode, 'utf8');
+        rawCode = await readFileWithRetry(absCode);
     } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
@@ -503,7 +544,7 @@ export async function migrateWorkspaceNodesToPaired(
                         codeHash: hydrated.actualCodeHash,
                         ...(parsed.verification ? { verification: { ...parsed.verification, state: 'stale' } } : {}),
                     };
-                    await fsp.writeFile(absJson, serializeNode(repaired, { paired: true }), 'utf8');
+                    await writeFileAtomic(absJson, serializeNode(repaired, { paired: true }));
                 }
                 migrated.push(nodeId);
                 continue;

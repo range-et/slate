@@ -193,6 +193,10 @@ export interface LanguageAdapter {
         options?: CheckNodeCodeOptions,
     ): Jpl60CheckResult;
     validateEditedNodeCode(node: SlateNode, nodeId: string, code: string, options?: { enforceJpl60?: boolean }): Jpl60CheckResult;
+    validateNodeDecorators(code: string, options?: { isMethod?: boolean; extension?: string }): string[];
+    verifyStaticRubric(node: SlateNode, nodeId: string): { valid: boolean; diagnostics: string[]; errors: string[] } | null;
+    signatureToStubSource(rawSignature: string): string;
+    buildContractDeclarationPattern(nodeName: string): RegExp | null;
     validateNodeAst(
         node: Partial<SlateNode> & { name?: string; kind?: string; code?: unknown[]; language?: string; classOwner?: string },
         relativePath: string,
@@ -254,6 +258,9 @@ export interface LanguageAdapter {
         signatureOnlySection: string;
         promptTargetSource: string;
         targetUnit: ParsedUnit;
+        omitUnitCheck?: boolean;
+        patchInstructions?: string;
+        requiredSignature?: string;
     }): string;
     buildCompactedOwnerFrame(ownerSource: string, ownerClassName: string, relevanceText: string, maxBodyLines?: number): string;
     isForgeReturnAnnotationOptional(unit: ParsedUnit): boolean;
@@ -348,6 +355,22 @@ export abstract class BaseLanguageAdapter implements LanguageAdapter {
             throw new SlateFormatError(result.diagnostics[0]?.message ?? `Invalid ${this.displayName} node code for "${nodeId}".`);
         }
         return result;
+    }
+
+    validateNodeDecorators(_code: string, _options?: { isMethod?: boolean; extension?: string }): string[] {
+        return [];
+    }
+
+    verifyStaticRubric(_node: SlateNode, _nodeId: string): { valid: boolean; diagnostics: string[]; errors: string[] } | null {
+        return null;
+    }
+
+    signatureToStubSource(rawSignature: string): string {
+        return rawSignature.trim();
+    }
+
+    buildContractDeclarationPattern(_nodeName: string): RegExp | null {
+        return null;
     }
 
     validateNodeAst(
@@ -496,6 +519,9 @@ export abstract class BaseLanguageAdapter implements LanguageAdapter {
         signatureOnlySection: string;
         promptTargetSource: string;
         targetUnit: ParsedUnit;
+        omitUnitCheck?: boolean;
+        patchInstructions?: string;
+        requiredSignature?: string;
     }): string {
         return `### Target stub: ${params.targetUnit.qualifiedName}\n\`\`\`${this.forgeCodeFenceTag}\n${params.promptTargetSource}\n\`\`\``;
     }

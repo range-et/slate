@@ -2,7 +2,7 @@
   "slate": 3,
   "name": "slate-selfhost",
   "language": "typescript",
-  "slateToolVersion": "0.3.2",
+  "slateToolVersion": "0.3.3",
   "compile": {
     "outDir": "vscode-extension/src/generated"
   },

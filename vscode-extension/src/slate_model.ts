@@ -62,9 +62,11 @@ export interface SlateCiConfig {
 }
 
 export type ValidateCallMode = 'strict' | 'lax' | 'off';
+export type VerificationLinter = 'ruff' | 'mypy' | 'ruff+mypy';
 
 export interface SlateVerificationConfig {
     validateCall?: ValidateCallMode;
+    linter?: VerificationLinter;
 }
 
 export interface SlateConfig {
@@ -397,6 +399,7 @@ function parseCiConfig(value: unknown): SlateCiConfig {
 }
 
 const VALIDATE_CALL_MODES = new Set<ValidateCallMode>(['strict', 'lax', 'off']);
+const VERIFICATION_LINTERS = new Set<VerificationLinter>(['ruff', 'mypy', 'ruff+mypy']);
 
 function parseVerificationConfig(value: unknown): SlateVerificationConfig {
     if (!isRecord(value)) throw new SlateFormatError('slate.json verification must be an object');
@@ -406,6 +409,12 @@ function parseVerificationConfig(value: unknown): SlateVerificationConfig {
             throw new SlateFormatError('slate.json verification.validateCall must be "strict", "lax", or "off"');
         }
         verification.validateCall = value.validateCall as ValidateCallMode;
+    }
+    if (value.linter !== undefined) {
+        if (typeof value.linter !== 'string' || !VERIFICATION_LINTERS.has(value.linter as VerificationLinter)) {
+            throw new SlateFormatError('slate.json verification.linter must be "ruff", "mypy", or "ruff+mypy"');
+        }
+        verification.linter = value.linter as VerificationLinter;
     }
     return verification;
 }
